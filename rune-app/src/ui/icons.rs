@@ -1,0 +1,242 @@
+//! Crisp 16x16 SVG vector icons ported directly from `ui/index.html`.
+
+use rune::{Color, El, LineCap, Shape, canvas};
+
+fn svg_stroke(d: &str, size: f32, color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .stroke_svg(d, 1.5, LineCap::Round, color);
+    canvas(shape).size(size, size)
+}
+
+pub fn pulse(size: f32, color: Color) -> El {
+    svg_stroke("M1.5 8.5h3l2-5 3 9 2-4h3", size, color)
+}
+
+pub fn drive(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.25 4h9.5a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5v-5A1.5 1.5 0 0 1 3.25 4Z M4.5 9.5h.01 M7 9.5h4.5",
+        size,
+        color,
+    )
+}
+
+pub fn history(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.25 5.25V1.75m0 3.5h3.5M2.4 5.1A6.25 6.25 0 1 1 1.75 9 M8 4.75V8l2.25 1.5",
+        size,
+        color,
+    )
+}
+
+pub fn alert(size: f32, color: Color) -> El {
+    svg_stroke("M8 1.75 14.25 13H1.75Z M8 6v3.25 M8 11.5h.01", size, color)
+}
+
+pub fn theme(size: f32, color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .stroke_svg("M14.25 8A6.25 6.25 0 1 1 1.75 8a6.25 6.25 0 0 1 12.5 0Z", 1.5, LineCap::Round, color)
+        .fill_svg("M8 1.75a6.25 6.25 0 0 1 0 12.5Z", color);
+    canvas(shape).size(size, size)
+}
+
+pub fn panel(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.25 2.5h9.5a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5V4a1.5 1.5 0 0 1 1.5-1.5Z M6 2.5v11",
+        size,
+        color,
+    )
+}
+
+pub fn pc(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3 2.5h10a1.25 1.25 0 0 1 1.25 1.25v6a1.25 1.25 0 0 1-1.25 1.25H3A1.25 1.25 0 0 1 1.75 9.75v-6A1.25 1.25 0 0 1 3 2.5Z M5.5 13.75h5 M8 11v2.75",
+        size,
+        color,
+    )
+}
+
+pub fn server(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.2 2.5h9.6a1.2 1.2 0 0 1 1.2 1.2v2.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 5.8V3.7a1.2 1.2 0 0 1 1.2-1.2Z M3.2 9h9.6a1.2 1.2 0 0 1 1.2 1.2v2.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3v-2.1A1.2 1.2 0 0 1 3.2 9Z M4.5 4.75h.01 M4.5 11.25h.01",
+        size,
+        color,
+    )
+}
+
+pub fn folder(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M1.75 4.25c0-.83.67-1.5 1.5-1.5h3l1.5 1.75h5c.83 0 1.5.67 1.5 1.5v5.75c0 .83-.67 1.5-1.5 1.5H3.25c-.83 0-1.5-.67-1.5-1.5Z",
+        size,
+        color,
+    )
+}
+
+pub fn scan(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2 5V3.25C2 2.56 2.56 2 3.25 2H5 M11 2h1.75c.69 0 1.25.56 1.25 1.25V5 M14 11v1.75c0 .69-.56 1.25-1.25 1.25H11 M5 14H3.25C2.56 14 2 13.44 2 12.75V11 M5 8h6",
+        size,
+        color,
+    )
+}
+
+pub fn shield(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4Z M8 5.25v3 M8 10.75h.01",
+        size,
+        color,
+    )
+}
+
+pub fn lock(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M4.5 7h7a1.5 1.5 0 0 1 1.5 1.5v4a1.5 1.5 0 0 1-1.5 1.5h-7A1.5 1.5 0 0 1 3 12.5v-4A1.5 1.5 0 0 1 4.5 7Z M5.25 7V5a2.75 2.75 0 0 1 5.5 0v2",
+        size,
+        color,
+    )
+}
+
+pub fn cpu(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M5 3.5h6a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 11V5A1.5 1.5 0 0 1 5 3.5Z M6.5 6h3a.5.5 0 0 1 .5.5v3a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-3a.5.5 0 0 1 .5-.5Z M6 1.5v2 M10 1.5v2 M6 12.5v2 M10 12.5v2 M1.5 6h2 M1.5 10h2 M12.5 6h2 M12.5 10h2",
+        size,
+        color,
+    )
+}
+
+pub fn mem(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.75 4.5h10.5a1 1 0 0 1 1 1v4a1 1 0 0 1-1 1H2.75a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1Z M4.5 10.5v2 M7 10.5v2 M9.5 10.5v2 M12 10.5v2 M4.5 6.75v1.5 M7 6.75v1.5 M9.5 6.75v1.5",
+        size,
+        color,
+    )
+}
+
+pub fn gpu(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3 4h10a1.25 1.25 0 0 1 1.25 1.25v5a1.25 1.25 0 0 1-1.25 1.25H3a1.25 1.25 0 0 1-1.25-1.25v-5A1.25 1.25 0 0 1 3 4Z M11.5 7.75a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z M4 6.5v2.5 M3.5 11.5v2",
+        size,
+        color,
+    )
+}
+
+pub fn net(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M5 2.5v10 M2.5 10 5 12.5 7.5 10 M11 13.5v-10 M8.5 6 11 3.5 13.5 6",
+        size,
+        color,
+    )
+}
+
+pub fn list(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M5.5 4h8 M5.5 8h8 M5.5 12h8 M2.5 4h.01 M2.5 8h.01 M2.5 12h.01",
+        size,
+        color,
+    )
+}
+
+pub fn search(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M11.25 7a4.25 4.25 0 1 1-8.5 0 4.25 4.25 0 0 1 8.5 0Z M10.25 10.25 13.5 13.5",
+        size,
+        color,
+    )
+}
+
+pub fn stop(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M5.25 3.75h5.5a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5h-5.5a1.5 1.5 0 0 1-1.5-1.5v-5.5a1.5 1.5 0 0 1 1.5-1.5Z",
+        size,
+        color,
+    )
+}
+
+pub fn check(size: f32, color: Color) -> El {
+    let shape = Shape::new()
+        .view_box(16.0, 16.0)
+        .stroke_svg("M3.5 8.5 6.5 11.5 12.5 4.5", 2.1, LineCap::Round, color);
+    canvas(shape).size(size, size)
+}
+
+pub fn logo_mark() -> El {
+    let tile_bg = crate::theme::hex_color("#252830");
+    let tile_border = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 };
+    let blue = crate::theme::hex_color("#4392f7");
+    let coral = crate::theme::hex_color("#f07554");
+    let green = crate::theme::hex_color("#58c97d");
+    let shape = Shape::new()
+        .view_box(24.0, 24.0)
+        .rounded_rect([1.0, 1.0, 22.0, 22.0], 5.0, tile_bg)
+        .rounded_rect([4.3, 4.3, 7.83, 15.4], 0.8, blue)
+        .rounded_rect([13.03, 4.3, 6.67, 7.25], 0.8, coral)
+        .rounded_rect([13.03, 12.45, 6.67, 7.25], 0.8, green)
+        .stroke_svg(
+            "M6 1.5h12a4.5 4.5 0 0 1 4.5 4.5v12a4.5 4.5 0 0 1-4.5 4.5H6A4.5 4.5 0 0 1 1.5 18V6A4.5 4.5 0 0 1 6 1.5Z",
+            1.0,
+            LineCap::Round,
+            tile_border,
+        );
+    canvas(shape).size(20.0, 20.0)
+}
+
+pub fn sun(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M10.75 8a2.75 2.75 0 1 1-5.5 0 2.75 2.75 0 0 1 5.5 0Z M8 1.5v1.25 M8 13.25v1.25 M1.5 8h1.25 M13.25 8h1.25 M3.4 3.4l.9.9 M11.7 11.7l.9.9 M3.4 12.6l.9-.9 M11.7 4.3l.9-.9",
+        size,
+        color,
+    )
+}
+
+pub fn moon(size: f32, color: Color) -> El {
+    svg_stroke("M13.25 9.5A5.75 5.75 0 0 1 6.5 2.75a5.75 5.75 0 1 0 6.75 6.75Z", size, color)
+}
+
+pub fn close_x(size: f32, color: Color) -> El {
+    svg_stroke("M4 4l8 8 M12 4l-8 8", size, color)
+}
+
+pub fn plus(size: f32, color: Color) -> El {
+    svg_stroke("M8 3.25v9.5 M3.25 8h9.5", size, color)
+}
+
+pub fn import(size: f32, color: Color) -> El {
+    svg_stroke("M8 10.75v-8.5 M4.75 5.5 8 2.25l3.25 3.25 M2.75 13.25h10.5", size, color)
+}
+
+pub fn download(size: f32, color: Color) -> El {
+    svg_stroke("M8 2.5v8 M4.75 7.5 8 10.75l3.25-3.25 M2.75 13.25h10.5", size, color)
+}
+
+pub fn chev_right(size: f32, color: Color) -> El {
+    svg_stroke("m6 3.5 4.5 4.5L6 12.5", size, color)
+}
+
+pub fn chev_left(size: f32, color: Color) -> El {
+    svg_stroke("m10 3.5-4.5 4.5 4.5 4.5", size, color)
+}
+
+pub fn up(size: f32, color: Color) -> El {
+    svg_stroke("M8 13V3.5M3.75 7.5 8 3.25l4.25 4.25", size, color)
+}
+
+pub fn map(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.25 1.75h9.5a1.5 1.5 0 0 1 1.5 1.5v9.5a1.5 1.5 0 0 1-1.5 1.5h-9.5a1.5 1.5 0 0 1-1.5-1.5v-9.5a1.5 1.5 0 0 1 1.5-1.5Z M8.5 1.75v12.5 M8.5 8h5.75 M1.75 9.5H8.5 M11.5 8v6.25",
+        size,
+        color,
+    )
+}
+
+pub fn x(size: f32, color: Color) -> El {
+    svg_stroke("m4 4 8 8M12 4l-8 8", size, color)
+}
+
+pub fn broom(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M13.75 2.25 8.5 7.5 M7.25 6.75 9.25 8.75 8.5 9.5c-.4 1.9-1.7 3.4-3.6 4.25H1.75c.1-2.4 1.1-4.3 3.1-5.35Z M4.25 11.5 6 9.75",
+        size,
+        color,
+    )
+}

@@ -1,0 +1,81 @@
+pub mod activity;
+pub mod dialogs;
+pub mod history_view;
+pub mod icons;
+pub mod sidebar;
+pub mod state;
+pub mod storage;
+pub mod titlebar;
+pub mod treemap;
+
+use crate::ui::state::{AppState, ViewTab};
+use rune::{Color, Cx, El, TextStyle, col, el, row, text};
+
+pub const fn fs(size: f32) -> TextStyle {
+    TextStyle::new(size, 400.0)
+}
+
+pub const fn fs_medium(size: f32) -> TextStyle {
+    TextStyle::new(size, 550.0)
+}
+
+pub const fn fs_bold(size: f32) -> TextStyle {
+    TextStyle::new(size, 650.0)
+}
+
+pub fn h_div(c: Color) -> El {
+    el().w_full().h(1.0).fill(c)
+}
+
+pub fn v_div(c: Color) -> El {
+    el().w(1.0).h_full().fill(c)
+}
+
+pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    s.last_system_dark.set(cx.system_dark());
+    let p = s.palette(cx.system_dark());
+    let insets = cx.chrome_insets();
+    let mut main_row = row().w_full().grow(1.0).min_h(0.0);
+    if s.settings.sidebar_open {
+        main_row = main_row.child(sidebar::view(s, p)).child(v_div(p.border));
+    }
+
+    let content = match s.active_tab {
+        ViewTab::Activity => activity::view(s, p).key("view-activity"),
+        ViewTab::Storage => storage::view(s, p).key("view-storage"),
+        ViewTab::History => history_view::view_history(s, p).key("view-history"),
+        ViewTab::Events => history_view::view_events(s, p).key("view-events"),
+    };
+    main_row = main_row.child(content);
+
+    let mut root = el().w_full().h_full().fill(p.canvas).child(
+        col()
+            .w_full()
+            .h_full()
+            .child(titlebar::view(s, p, insets))
+            .child(h_div(p.border))
+            .child(main_row)
+            .child(h_div(p.border))
+            .child(
+                row()
+                    .key("statusbar")
+                    .w_full()
+                    .h(26.0)
+                    .px(12.0)
+                    .center_y()
+                    .fill(p.chrome)
+                    .child(
+                        text(s.footer_line())
+                            .font(fs(11.5))
+                            .color(p.text_muted)
+                            .truncate(),
+                    ),
+            ),
+    );
+
+    if let Some(overlay) = dialogs::view_overlays(s, p) {
+        root = root.child(overlay);
+    }
+
+    root
+}
