@@ -182,6 +182,37 @@ pub fn parse_color_rgb(value: &str) -> Option<(f64, f64, f64, f64)> {
         };
         return Some((r, g, b, a));
     }
+    if let Some(inner) = s
+        .strip_prefix("rgba(")
+        .or_else(|| s.strip_prefix("rgb("))
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
+            .filter(|x| !x.is_empty())
+            .collect();
+        if parts.len() != 3 && parts.len() != 4 {
+            return None;
+        }
+        let num = |t: &str, scale: f64| -> Option<f64> {
+            let v = if t == "none" {
+                0.0
+            } else if let Some(p) = t.strip_suffix('%') {
+                p.parse::<f64>().ok()? / 100.0 * scale
+            } else {
+                t.parse::<f64>().ok()?
+            };
+            v.is_finite().then_some(v)
+        };
+        let r = num(parts[0], 255.0)?;
+        let g = num(parts[1], 255.0)?;
+        let b = num(parts[2], 255.0)?;
+        let a = match parts.get(3) {
+            Some(t) => num(t, 1.0)?,
+            None => 1.0,
+        };
+        return Some((clamp(r, 0.0, 255.0), clamp(g, 0.0, 255.0), clamp(b, 0.0, 255.0), clamp(a, 0.0, 1.0)));
+    }
     if let Some(inner) = s.strip_prefix("oklch(").and_then(|x| x.strip_suffix(')')) {
         let mut split = inner.split('/');
         let main = split.next()?.trim();
@@ -525,6 +556,44 @@ pub fn resolve_palette(theme: &ThemeDef, dark: bool) -> Palette {
     let scrollbar = mix(surface, text, if dark { 0.2 } else { 0.22 });
     let scrollbar_hover = mix(surface, text, if dark { 0.34 } else { 0.38 });
 
+    // Colours a theme names explicitly win over the derived ones; translucent ones are mixed
+    // over the canvas, as resolve() in theme.js does.
+    let ov = |role: &str, cur: Rgb| -> Rgb {
+        match spec.get(role).and_then(|v| parse_color_rgb(v)) {
+            Some((r, g, b, a)) => mix(canvas, Rgb { r, g, b }, a),
+            None => cur,
+        }
+    };
+    let chrome = ov("chrome", chrome);
+    let surface = ov("surface", surface);
+    let surface_raised = ov("surfaceRaised", surface_raised);
+    let surface_overlay = ov("surfaceOverlay", surface_overlay);
+    let hover = ov("hover", hover);
+    let border = ov("border", border);
+    let border_strong = ov("borderStrong", border_strong);
+    let input = ov("input", input);
+    let input_bg = ov("inputBackground", input_bg);
+    let text = ov("text", text);
+    let text_muted = ov("textMuted", text_muted);
+    let text_faint = ov("textFaint", text_faint);
+    let accent_hover = ov("accentHover", accent_hover);
+    let accent_fg = ov("accentForeground", accent_fg);
+    let accent_text = ov("accentText", accent_text);
+    let accent_surface = ov("accentSurface", accent_surface);
+    let focus = ov("focus", focus);
+    let success = ov("success", success);
+    let warning = ov("warning", warning);
+    let warning_fg = ov("warningForeground", warning_fg);
+    let warning_surface = ov("warningSurface", warning_surface);
+    let error = ov("error", error);
+    let error_fg = ov("errorForeground", error_fg);
+    let error_surface = ov("errorSurface", error_surface);
+    let chart1 = ov("chart1", chart1);
+    let chart2 = ov("chart2", chart2);
+    let map_bg = ov("mapBackground", map_bg);
+    let scrollbar = ov("scrollbar", scrollbar);
+    let scrollbar_hover = ov("scrollbarHover", scrollbar_hover);
+
     Palette {
         dark,
         canvas: to_rune(canvas),
@@ -561,9 +630,252 @@ pub fn resolve_palette(theme: &ThemeDef, dark: bool) -> Palette {
     }
 }
 
+// ---- Theme files and custom themes, as parseFile / toFile / storedTheme in theme.js ----
+
+/// The colour roles a theme may name.
+pub const ROLES: [&str; 31] = [
+    "canvas", "chrome", "surface", "surfaceRaised", "surfaceOverlay", "hover", "border", "borderStrong",
+    "input", "inputBackground", "text", "textMuted", "textFaint", "accent", "accentHover",
+    "accentForeground", "accentText", "accentSurface", "focus", "success", "warning", "warningForeground",
+    "warningSurface", "error", "errorForeground", "errorSurface", "chart1", "chart2", "mapBackground",
+    "scrollbar", "scrollbarHover",
+];
+const FILE_VERSION: u64 = 1;
+/// Ids no custom theme may take.
+pub const RESERVED: [&str; 9] = ["system", "light", "dark", "graphite", "mono", "grove", "ocean", "ember", "iris"];
+
+/// T3 Code roles with the same meaning under another name.
+fn t3_alias(key: &str) -> Option<&'static str> {
+    match key {
+        "sidebar" => Some("chrome"),
+        "placeholder" => Some("textFaint"),
+        "terminalScrollbar" => Some("scrollbar"),
+        "terminalScrollbarHover" => Some("scrollbarHover"),
+        _ => None,
+    }
+}
+
+/// `#rrggbb` for a parsed colour.
+pub fn rgb_hex(r: f64, g: f64, b: f64) -> String {
+    let c = |v: f64| clamp(v.round(), 0.0, 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}", c(r), c(g), c(b))
+}
+
+/// A colour in any form the theme engine reads, normalised to `#rrggbb`, or None.
+pub fn normalize_hex(value: &str) -> Option<String> {
+    parse_color_rgb(value).map(|(r, g, b, _)| rgb_hex(r, g, b))
+}
+
+fn clean_colors(colors: &serde_json::Value, strict: bool) -> Result<BTreeMap<String, String>, String> {
+    let obj = colors.as_object().ok_or("Theme colours must be an object.")?;
+    let mut out = BTreeMap::new();
+    for (key, value) in obj {
+        let direct = ROLES.contains(&key.as_str());
+        let role = if direct { Some(key.as_str()) } else { t3_alias(key) };
+        let Some(role) = role else {
+            if strict {
+                return Err(format!("\"{key}\" is not a theme colour."));
+            }
+            continue;
+        };
+        let text = value.as_str().unwrap_or("");
+        let Some((r, g, b, a)) = parse_color_rgb(text) else {
+            return Err(format!(
+                "The colour for \"{key}\" is not a CSS colour such as #3b82f6 or oklch(0.62 0.2 260)."
+            ));
+        };
+        if direct || !out.contains_key(role) {
+            out.insert(role.to_string(), if a < 1.0 { text.trim().to_string() } else { rgb_hex(r, g, b) });
+        }
+    }
+    Ok(out)
+}
+
+/// A theme id made from a name: lower case letters, digits and dashes.
+pub fn id_from_name(name: &str) -> String {
+    let mut id = String::new();
+    for ch in name.trim().to_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            id.push(ch);
+        } else if !id.ends_with('-') {
+            id.push('-');
+        }
+    }
+    let id: String = id.trim_matches('-').chars().take(48).collect();
+    let id = id.trim_end_matches('-').to_string();
+    if id.is_empty() { "custom-theme".into() } else { id }
+}
+
+fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    !b.is_empty()
+        && b.len() <= 48
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Reads a theme file from this app or from T3 Code. Roles this app does not use are ignored.
+pub fn parse_theme_file(input: &str) -> Result<ThemeDef, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(input).map_err(|_| "This is not a theme file: it is not valid JSON.".to_string())?;
+    let obj = v.as_object().ok_or("Theme files contain a JSON object.")?;
+    if obj.get("version").and_then(|x| x.as_u64()) != Some(FILE_VERSION) {
+        return Err(format!("This theme file uses an unsupported version. Expected version {FILE_VERSION}."));
+    }
+    let name = obj.get("name").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+    if name.is_empty() || name.chars().count() > 48 {
+        return Err("Theme files need a name of 48 characters or fewer.".into());
+    }
+    let appearance = obj.get("appearance").and_then(|x| x.as_str()).unwrap_or("");
+    if appearance != "light" && appearance != "dark" {
+        return Err("Theme files need an appearance of \"light\" or \"dark\".".into());
+    }
+    let mut theme = ThemeDef { id: String::new(), label: name.to_string(), light: BTreeMap::new(), dark: BTreeMap::new() };
+    let base = clean_colors(obj.get("colors").unwrap_or(&serde_json::Value::Null), false)?;
+    if appearance == "dark" {
+        theme.dark = base;
+    } else {
+        theme.light = base;
+    }
+    if let Some(variants) = obj.get("variants") {
+        let vobj = variants.as_object().ok_or("Theme variants must be an object.")?;
+        for (ap, colors) in vobj {
+            if ap != "light" && ap != "dark" {
+                return Err("Theme variants are named \"light\" or \"dark\".".into());
+            }
+            if ap != appearance {
+                let c = clean_colors(colors, false)?;
+                if ap == "dark" {
+                    theme.dark = c;
+                } else {
+                    theme.light = c;
+                }
+            }
+        }
+    }
+    if theme.light.is_empty() && theme.dark.is_empty() {
+        return Err("This theme file has no colours this app can use.".into());
+    }
+    let mut id = match obj.get("id").and_then(|x| x.as_str()) {
+        Some(i) if valid_id(i) => i.to_string(),
+        _ => id_from_name(name),
+    };
+    if RESERVED.contains(&id.as_str()) {
+        id = format!("custom-{id}");
+    }
+    theme.id = id;
+    Ok(theme)
+}
+
+/// The theme as a T3 Code theme file.
+pub fn theme_to_file(theme: &ThemeDef) -> String {
+    let dark = !theme.dark.is_empty() || theme.light.is_empty();
+    let (base_name, base, other_name, other) = if dark {
+        ("dark", &theme.dark, "light", &theme.light)
+    } else {
+        ("light", &theme.light, "dark", &theme.dark)
+    };
+    let mut file = serde_json::Map::new();
+    file.insert("version".into(), FILE_VERSION.into());
+    file.insert("id".into(), theme.id.clone().into());
+    file.insert("name".into(), theme.label.clone().into());
+    file.insert("appearance".into(), base_name.into());
+    file.insert("colors".into(), serde_json::to_value(base).unwrap_or_default());
+    if !other.is_empty() {
+        let mut variants = serde_json::Map::new();
+        variants.insert(other_name.into(), serde_json::to_value(other).unwrap_or_default());
+        file.insert("variants".into(), variants.into());
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(file)).unwrap_or_default() + "\n"
+}
+
+/// A custom theme checked like a file, so a damaged settings file cannot break the app.
+pub fn stored_theme(t: &ThemeDef) -> Option<ThemeDef> {
+    if !valid_id(&t.id) || RESERVED.contains(&t.id.as_str()) {
+        return None;
+    }
+    let label: String = t.label.trim().chars().take(48).collect();
+    if label.is_empty() {
+        return None;
+    }
+    let clean = |m: &BTreeMap<String, String>| clean_colors(&serde_json::to_value(m).ok()?, true).ok();
+    Some(ThemeDef { id: t.id.clone(), label, light: clean(&t.light)?, dark: clean(&t.dark)? })
+}
+
+/// One accent serves both appearances; it is lightened for dark and darkened for light only
+/// as far as buttons and links need (accentFor in appearance.js).
+pub fn accent_for(value: &str, dark: bool) -> String {
+    let Some(rgb) = parse_rgb(value) else { return value.to_string() };
+    let o = rgb_to_oklch(rgb);
+    let l = if dark { o.l.max(0.5) } else { o.l.min(0.6) };
+    if (l - o.l).abs() < 1e-12 {
+        rgb_hex(rgb.r, rgb.g, rgb.b)
+    } else {
+        let c = oklch_to_rgb(Oklch { l, ..o });
+        rgb_hex(c.r, c.g, c.b)
+    }
+}
+
+/// A rune colour as `#rrggbb` (rune colours are linear).
+pub fn color_hex(c: Color) -> String {
+    let s = |v: f32| from_linear(v as f64);
+    rgb_hex(s(c.r), s(c.g), s(c.b))
+}
+
+/// The resolved canvas and accent of a theme for one appearance, as `#rrggbb`.
+pub fn seed_hexes(theme: &ThemeDef, dark: bool) -> (String, String) {
+    let p = resolve_palette(theme, dark);
+    (color_hex(p.canvas), color_hex(p.accent))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_files_round_trip_and_reject_bad_input() {
+        let t = ThemeDef {
+            id: "sunset".into(),
+            label: "Sunset".into(),
+            light: BTreeMap::from([("canvas".into(), "#fafafa".into()), ("accent".into(), "#c2410c".into())]),
+            dark: BTreeMap::from([("canvas".into(), "#1a1412".into()), ("accent".into(), "#fb923c".into())]),
+        };
+        let back = parse_theme_file(&theme_to_file(&t)).unwrap();
+        assert_eq!(back.id, "sunset");
+        assert_eq!(back.label, "Sunset");
+        assert_eq!(back.dark.get("accent").unwrap(), "#fb923c");
+        assert_eq!(back.light.get("canvas").unwrap(), "#fafafa");
+
+        // T3 Code aliases and unknown roles.
+        let t3 = r##"{"version":1,"name":"Ocean","appearance":"dark","colors":{"sidebar":"rgb(10, 20, 30)","accent":"oklch(0.7 0.1 240)","terminalBell":"#fff"}}"##;
+        let o = parse_theme_file(t3).unwrap();
+        assert_eq!(o.id, "custom-ocean");
+        assert_eq!(o.dark.get("chrome").unwrap(), "#0a141e");
+        assert!(!o.dark.contains_key("terminalBell"));
+
+        assert!(parse_theme_file("nope").unwrap_err().contains("not valid JSON"));
+        let v2 = r#"{"version":2,"name":"x","appearance":"dark","colors":{}}"#;
+        assert!(parse_theme_file(v2).unwrap_err().contains("version"));
+        let bad = r#"{"version":1,"name":"x","appearance":"dark","colors":{"accent":"blue-ish"}}"#;
+        assert!(parse_theme_file(bad).unwrap_err().contains("accent"));
+        let empty = r#"{"version":1,"name":"x","appearance":"dark","colors":{}}"#;
+        assert!(parse_theme_file(empty).unwrap_err().contains("no colours"));
+    }
+
+    #[test]
+    fn explicit_roles_override_derived_colours() {
+        let t = ThemeDef {
+            id: "x".into(),
+            label: "X".into(),
+            light: BTreeMap::new(),
+            dark: BTreeMap::from([("surface".into(), "#ff0000".into())]),
+        };
+        let p = resolve_palette(&t, true);
+        assert!(p.surface.r > 0.9 && p.surface.g < 0.05);
+        assert_eq!(id_from_name("  My Theme!! 2 "), "my-theme-2");
+        assert_eq!(accent_for("#ffffff", false).len(), 7);
+        assert_eq!(color_hex(hex_color("#3b82f6")), "#3b82f6");
+    }
 
     #[test]
     fn resolves_all_built_in_themes() {

@@ -168,6 +168,14 @@ impl HistoryStore {
         q.iter().filter(|p| p.timestamp_ms >= cutoff).cloned().collect()
     }
 
+    /// Machines with recorded history: "local" first, then SSH machines by name.
+    pub fn machines(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.series.keys().filter(|k| *k != "local").cloned().collect();
+        out.sort();
+        out.insert(0, "local".to_string());
+        out
+    }
+
     pub fn clear_machine(&mut self, machine: &str) {
         self.series.remove(machine);
         self.events.retain(|e| e.machine != machine);

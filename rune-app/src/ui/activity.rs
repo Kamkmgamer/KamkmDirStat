@@ -338,6 +338,21 @@ pub fn view(s: &AppState, p: Palette) -> El {
             }),
         );
     }
+    if ws.monitor_sample.is_some() {
+        let editing = s.layout_editing;
+        let mut b = icon_btn(
+            "btn-layout",
+            if editing { "Done customizing" } else { "Customize layout" },
+            icons::layout(15.0, if editing { p.text } else { p.text_muted }),
+            p,
+        )
+        .checked(editing)
+        .on_press(|s: &mut AppState| s.layout_editing = !s.layout_editing);
+        if editing {
+            b = b.fill(p.hover);
+        }
+        head_actions = head_actions.child(b);
+    }
     head_actions = head_actions.child(
         icon_btn(
             "btn-toggle-monitor",
@@ -421,10 +436,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
         0.0
     };
 
-    let mut kpis = row()
-        .w_full()
-        .gap(12.0)
-        .child(kpi_card(
+    // Every section, keyed as the original's `activityLayout` names them; laid out below.
+    let mut cards: Vec<(&'static str, El)> = Vec::new();
+    cards.push((
+        "tile-cpu",
+        kpi_card(
             "kpi-cpu",
             icons::cpu(15.0, p.text_faint),
             "CPU",
@@ -432,8 +448,11 @@ pub fn view(s: &AppState, p: Palette) -> El {
             format!("{} logical processors", sample.per_core.len()),
             sparkline_single(&cpu_series, 100.0, p.chart1, p.border, 86.0),
             p,
-        ))
-        .child(kpi_card(
+        ),
+    ));
+    cards.push((
+        "tile-mem",
+        kpi_card(
             "kpi-mem",
             icons::mem(15.0, p.text_faint),
             "Memory",
@@ -441,11 +460,12 @@ pub fn view(s: &AppState, p: Palette) -> El {
             format!("{} of {} in use", format_bytes(sample.mem_used), format_bytes(sample.mem_total)),
             sparkline_single(&mem_series, 100.0, p.chart1, p.border, 86.0),
             p,
-        ));
+        ),
+    ));
 
     if let Some(gpu) = sample.gpus.first() {
         let vram_bytes = gpu.mem_used_mb * 1024 * 1024;
-        kpis = kpis.child(kpi_card(
+        cards.push(("tile-gpu", kpi_card(
             "kpi-gpu",
             icons::gpu(15.0, p.text_faint),
             "GPU",
@@ -453,7 +473,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
             format!("{} · {} VRAM", gpu.name, format_bytes(vram_bytes)),
             sparkline_single(&gpu_series, 100.0, p.chart1, p.border, 86.0),
             p,
-        ));
+        )));
     }
 
     let net_big = row()
@@ -473,7 +493,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
                 .child(text("↑").font(fs_bold(13.0)).color(p.chart2))
                 .child(text(format_rate(sample.net_tx_bps)).font(fs_bold(13.5)).color(p.text)),
         );
-    kpis = kpis.child(kpi_card(
+    cards.push(("tile-net", kpi_card(
         "kpi-net",
         icons::net(15.0, p.text_faint),
         "",
@@ -481,7 +501,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
         format!("{} interfaces", sample.interfaces.len()),
         sparkline_dual(&rx_series, &tx_series, net_max, p.chart1, p.chart2, p.border, 86.0),
         p,
-    ));
+    )));
 
     // Processor panel
     let cpu_body = col()
@@ -595,10 +615,10 @@ pub fn view(s: &AppState, p: Palette) -> El {
 
     let mem_panel = panel_card(icons::mem(15.0, p.text_faint), "Memory", None, None, mem_body, p);
 
-    let mid_row = row().w_full().gap(12.0).child(cpu_panel).child(mem_panel);
+    cards.push(("cpu", cpu_panel));
+    cards.push(("mem", mem_panel));
 
     // Lower 2-column row: Graphics + Network interfaces
-    let mut lower_row = row().w_full().gap(12.0);
     if !sample.gpus.is_empty() {
         let mut gpu_body = col().w_full().padding(14.0).gap(12.0);
         for (gi, g) in sample.gpus.iter().enumerate() {
@@ -640,14 +660,14 @@ pub fn view(s: &AppState, p: Palette) -> El {
                         .child(kv_col("Vendor", vendor_str, p)),
                 );
         }
-        lower_row = lower_row.child(panel_card(
+        cards.push(("gpu", panel_card(
             icons::gpu(15.0, p.text_faint),
             "Graphics",
             None,
             None,
             gpu_body,
             p,
-        ));
+        )));
     }
 
     let mut net_body = col().w_full().padding(14.0).gap(0.0);
@@ -680,14 +700,14 @@ pub fn view(s: &AppState, p: Palette) -> El {
             );
         }
     }
-    lower_row = lower_row.child(panel_card(
+    cards.push(("net", panel_card(
         icons::net(15.0, p.text_faint),
         "Network interfaces",
         None,
         None,
         net_body,
         p,
-    ));
+    )));
 
     // Processes panel
     let filter_q = s.proc_filter_edit.text.trim().to_ascii_lowercase();
@@ -853,14 +873,14 @@ pub fn view(s: &AppState, p: Palette) -> El {
         .child(h_div(p.border))
         .child(proc_rows);
 
-    let proc_panel = panel_card(
+    cards.push(("procs", panel_card(
         icons::list(15.0, p.text_faint),
         "Processes",
         Some(proc_sub),
         Some(proc_filter_box),
         proc_body,
         p,
-    );
+    )));
 
     let mut content = col().w_full().px(16.0).py(10.0).gap(12.0);
     if let Some(msg) = &s.notice {
@@ -883,11 +903,10 @@ pub fn view(s: &AppState, p: Palette) -> El {
                 ),
         );
     }
-    content = content
-        .child(kpis)
-        .child(mid_row)
-        .child(lower_row)
-        .child(proc_panel);
+    if s.layout_editing {
+        content = content.child(layout_bar(s, p));
+    }
+    content = content.child(dashboard(s, cards, !sample.gpus.is_empty(), p));
 
     col()
         .grow(1.0)
@@ -897,4 +916,261 @@ pub fn view(s: &AppState, p: Palette) -> El {
         .fill(p.canvas)
         .child(head)
         .child(content.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+}
+
+// ---- Section layout, as the original's ui/layout.js ----
+
+/// The sections in their default order.
+pub const CARD_IDS: [&str; 9] = ["tile-cpu", "tile-mem", "tile-gpu", "tile-net", "cpu", "mem", "gpu", "net", "procs"];
+
+pub fn card_title(id: &str) -> &'static str {
+    match id {
+        "tile-cpu" => "CPU usage",
+        "tile-mem" => "Memory usage",
+        "tile-gpu" => "GPU usage",
+        "tile-net" => "Network traffic",
+        "cpu" => "Processor",
+        "mem" => "Memory",
+        "gpu" => "Graphics",
+        "net" => "Network interfaces",
+        _ => "Processes",
+    }
+}
+
+/// Columns of 12 a section spans by default, so each row is full with or without a GPU.
+fn card_span(id: &str, has_gpu: bool) -> u32 {
+    match id {
+        "tile-cpu" | "tile-mem" | "tile-net" => {
+            if has_gpu { 3 } else { 4 }
+        }
+        "tile-gpu" => 3,
+        "net" => {
+            if has_gpu { 6 } else { 12 }
+        }
+        "procs" => 12,
+        _ => 6,
+    }
+}
+
+/// The saved order with unknown sections dropped and new ones added at the end.
+pub fn card_order(s: &AppState) -> Vec<&'static str> {
+    let saved = &s.settings.activity_layout.order;
+    let mut order: Vec<&'static str> =
+        saved.iter().filter_map(|id| CARD_IDS.iter().copied().find(|c| c == id)).collect();
+    for id in CARD_IDS {
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    order
+}
+
+fn is_hidden(s: &AppState, id: &str) -> bool {
+    s.settings.activity_layout.hidden.iter().any(|h| h == id)
+}
+
+/// Sections on screen, in order: those the machine has (GPU ones only with a GPU), not hidden.
+pub fn visible_cards(s: &AppState) -> Vec<&'static str> {
+    let has_gpu = s.active_ws().monitor_sample.as_ref().is_some_and(|m| !m.gpus.is_empty());
+    card_order(s)
+        .into_iter()
+        .filter(|id| has_gpu || !matches!(*id, "tile-gpu" | "gpu"))
+        .filter(|id| !is_hidden(s, id))
+        .collect()
+}
+
+/// Moves a section one place earlier (`step` -1) or later (+1) among the visible ones.
+pub fn move_card(s: &mut AppState, id: &str, step: i32) {
+    let visible = visible_cards(s);
+    let Some(i) = visible.iter().position(|v| *v == id) else { return };
+    let j = i as i32 + step;
+    if j < 0 || j as usize >= visible.len() {
+        return;
+    }
+    let other = visible[j as usize];
+    let mut order = card_order(s);
+    let (Some(a), Some(b)) = (order.iter().position(|v| *v == id), order.iter().position(|v| *v == other)) else {
+        return;
+    };
+    order.swap(a, b);
+    s.settings.activity_layout.order = order.into_iter().map(String::from).collect();
+    s.save_prefs();
+}
+
+pub fn hide_card(s: &mut AppState, id: &str) {
+    if !is_hidden(s, id) {
+        s.settings.activity_layout.hidden.push(id.to_string());
+        s.save_prefs();
+    }
+}
+
+pub fn reveal_card(s: &mut AppState, id: &str) {
+    s.settings.activity_layout.hidden.retain(|h| h != id);
+    s.save_prefs();
+}
+
+pub fn reset_layout(s: &mut AppState) {
+    s.settings.activity_layout = Default::default();
+    s.save_prefs();
+}
+
+fn tool_btn(key: String, label: String, icon: El, enabled: bool, p: Palette) -> El {
+    let b = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .size(26.0, 24.0)
+        .center()
+        .radius(4.0)
+        .child(icon);
+    if enabled { b.hover(p.hover) } else { b.opacity(0.35) }
+}
+
+/// The small toolbar in a section's top-right corner while the layout is being edited.
+fn card_tools(id: &'static str, first: bool, last: bool, p: Palette) -> El {
+    let title = card_title(id);
+    let mut earlier = tool_btn(
+        format!("card-earlier-{id}"),
+        format!("Move {title} earlier"),
+        icons::chev_left(14.0, p.text_muted),
+        !first,
+        p,
+    );
+    if !first {
+        earlier = earlier.on_press(move |s: &mut AppState| move_card(s, id, -1));
+    }
+    let mut later = tool_btn(
+        format!("card-later-{id}"),
+        format!("Move {title} later"),
+        icons::chev_right(14.0, p.text_muted),
+        !last,
+        p,
+    );
+    if !last {
+        later = later.on_press(move |s: &mut AppState| move_card(s, id, 1));
+    }
+    let hide = tool_btn(format!("card-hide-{id}"), format!("Hide {title}"), icons::eye_off(14.0, p.text_muted), true, p)
+        .on_press(move |s: &mut AppState| hide_card(s, id));
+    row()
+        .padding(2.0)
+        .gap(1.0)
+        .radius(6.0)
+        .fill(p.surface_overlay)
+        .border(1.0, p.border_strong)
+        .shadow(2.0, 10.0, Color { r: 0.0, g: 0.0, b: 0.0, a: 0.18 })
+        .child(earlier)
+        .child(later)
+        .child(hide)
+}
+
+/// Lays the visible sections out in rows of 12 columns, each as wide as its default span, as
+/// the original's grid places them: a row ends where the next section doesn't fit.
+fn dashboard(s: &AppState, cards: Vec<(&'static str, El)>, has_gpu: bool, p: Palette) -> El {
+    let mut cards: Vec<Option<(&'static str, El)>> = cards.into_iter().map(Some).collect();
+    let visible = visible_cards(s);
+    let mut grid = col().key("dash").w_full().gap(12.0);
+    let mut line = row().w_full().gap(12.0);
+    let mut used = 0;
+    for (i, id) in visible.iter().enumerate() {
+        let Some((_, card)) =
+            cards.iter_mut().find(|c| c.as_ref().is_some_and(|(k, _)| k == id)).and_then(Option::take)
+        else {
+            continue;
+        };
+        let span = card_span(id, has_gpu);
+        if used > 0 && used + span > 12 {
+            grid = grid.child(line);
+            line = row().w_full().gap(12.0);
+            used = 0;
+        }
+        used += span;
+        let mut cell = el().key(format!("card-{id}")).grow(span as f32).min_w(0.0).child(card.w_full());
+        if s.layout_editing {
+            cell = cell.child(
+                row()
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .pt(7.0)
+                    .pr(7.0)
+                    .justify_end()
+                    .child(card_tools(id, i == 0, i + 1 == visible.len(), p)),
+            );
+        }
+        line = line.child(cell);
+    }
+    grid.child(line)
+}
+
+/// The bar above the sections while the layout is being edited, as `.layout-bar`.
+fn layout_bar(s: &AppState, p: Palette) -> El {
+    let mut bar = row()
+        .key("layout-bar")
+        .w_full()
+        .min_h(42.0)
+        .pl(12.0)
+        .pr(8.0)
+        .py(7.0)
+        .gap(10.0)
+        .center_y()
+        .radius(9.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .child(
+            text("Move sections with the arrows · hide the ones you don't need")
+                .font(fs(12.5))
+                .color(p.text_muted),
+        );
+    let hidden: Vec<&'static str> = card_order(s).into_iter().filter(|id| is_hidden(s, id)).collect();
+    if !hidden.is_empty() {
+        let mut chips = row().gap(6.0).center_y().child(text("Hidden:").font(fs(12.0)).color(p.text_faint));
+        for id in hidden {
+            chips = chips.child(
+                row()
+                    .key(format!("reveal-{id}"))
+                    .role("button")
+                    .label(format!("Show {} again", card_title(id)))
+                    .focusable(true)
+                    .h(24.0)
+                    .pl(6.0)
+                    .pr(9.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(12.0)
+                    .border(1.0, p.border_strong)
+                    .border_dash(3.0, 2.0)
+                    .hover(p.hover)
+                    .on_press(move |s: &mut AppState| reveal_card(s, id))
+                    .child(icons::plus(13.0, p.text_muted))
+                    .child(text(card_title(id)).font(fs(12.0)).color(p.text)),
+            );
+        }
+        bar = bar.child(chips);
+    }
+    let reset = row()
+        .key("layout-reset")
+        .role("button")
+        .label("Reset")
+        .focusable(true)
+        .h(26.0)
+        .px(9.0)
+        .center_y()
+        .radius(6.0)
+        .hover(p.hover)
+        .on_press(reset_layout)
+        .child(text("Reset").font(fs_medium(12.0)).color(p.text));
+    let done = row()
+        .key("layout-done")
+        .role("button")
+        .label("Done")
+        .focusable(true)
+        .h(26.0)
+        .px(9.0)
+        .center_y()
+        .radius(6.0)
+        .fill(p.accent)
+        .hover(p.accent_hover)
+        .on_press(|s: &mut AppState| s.layout_editing = false)
+        .child(text("Done").font(fs_bold(12.0)).color(p.accent_fg));
+    bar.child(el().grow(1.0)).child(reset).child(done)
 }

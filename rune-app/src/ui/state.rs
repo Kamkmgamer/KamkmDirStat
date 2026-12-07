@@ -62,6 +62,23 @@ pub enum ConfirmAction {
     DeletePermanent { node_id: usize, name: String, path: String, size: u64 },
     EndProcess { pid: u32, name: String, force: bool },
     ExecuteCleanup { total_size: u64, count: usize },
+    DeleteTheme { id: String, label: String },
+    ClearHistory { machine: String, label: String },
+}
+
+impl ConfirmAction {
+    /// Title, body and confirm-button label for the variants the shared confirm dialog
+    /// words generically; `None` for the ones it words itself.
+    pub fn confirm_text(&self) -> Option<(String, String, &'static str)> {
+        match self {
+            ConfirmAction::ClearHistory { label, .. } => Some((
+                format!("Clear the monitoring history of {label}?"),
+                "Its recorded CPU, memory, GPU and network samples and its events are removed. Monitoring keeps recording new ones.".to_string(),
+                "Clear history",
+            )),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -194,6 +211,15 @@ impl MachineWorkspace {
 
 pub struct AppState {
     pub handle: Option<AppHandle<AppState>>,
+    /// Whether the Activity sections show their move and hide tools.
+    pub layout_editing: bool,
+    /// The machine whose history the History tab shows ("local" or an SSH machine key);
+    /// `None` follows the machine selected in the sidebar.
+    pub history_machine: Option<String>,
+    /// When the history was last reloaded, so the chart ends at that moment.
+    pub history_refreshed_ms: i64,
+    /// A pop-up menu Rune hands the app to draw itself, where there are no native menus (Linux).
+    pub popup_request: Option<rune::PopupMenuRequest>,
     /// The system appearance the last frame was drawn with, so event handlers can redraw
     /// the treemap in the palette that is on screen.
     pub last_system_dark: std::cell::Cell<bool>,
@@ -232,6 +258,10 @@ pub struct AppState {
 
     // Dialogs & notices
     pub appearance_open: bool,
+    pub theme_pane: crate::ui::theme_edit::ThemePane,
+    pub theme_draft: crate::ui::theme_edit::ThemeDraft,
+    pub theme_file_edit: TextEdit,
+    pub theme_file_msg: Option<crate::ui::theme_edit::PaneMsg>,
     pub confirm: Option<ConfirmAction>,
     pub notice: Option<String>,
 }
@@ -246,7 +276,18 @@ impl AppState {
     pub fn new(handle: Option<AppHandle<AppState>>) -> Self {
         let settings = settings::load_settings();
         let mut themes = theme::built_in_themes();
+        let mut settings = settings;
+        // Stored themes are checked like files, so a damaged settings file cannot break the app.
+        settings.custom_themes = settings
+            .custom_themes
+            .iter()
+            .filter_map(theme::stored_theme)
+            .filter(|t| !themes.iter().any(|b| b.id == t.id))
+            .collect();
         themes.extend(settings.custom_themes.clone());
+        if !themes.iter().any(|t| t.id == settings.theme) {
+            settings.theme = "graphite".into();
+        }
         let drives = drives::list_drives();
         let is_elevated = drives::is_elevated();
         let mut ssh = SshConfig::default();
@@ -258,6 +299,10 @@ impl AppState {
         ssh_path_edit.text = "/".to_string();
 
         Self {
+            layout_editing: false,
+            history_machine: None,
+            history_refreshed_ms: chrono::Utc::now().timestamp_millis(),
+            popup_request: None,
             last_system_dark: std::cell::Cell::new(true),
             handle,
             settings,
@@ -283,6 +328,10 @@ impl AppState {
             event_filter_kind: None,
             event_filter_severity: None,
             appearance_open: false,
+            theme_pane: Default::default(),
+            theme_draft: Default::default(),
+            theme_file_edit: TextEdit::default(),
+            theme_file_msg: None,
             confirm: None,
             notice: None,
         }
@@ -317,12 +366,7 @@ impl AppState {
 
     pub fn palette(&self, system_dark: bool) -> Palette {
         let dark = self.is_dark(system_dark);
-        let def = self
-            .themes
-            .iter()
-            .find(|t| t.id == self.settings.theme)
-            .unwrap_or(&self.themes[0]);
-        theme::resolve_palette(def, dark)
+        theme::resolve_palette(&self.shown_theme(), dark)
     }
 
     pub fn save_prefs(&self) {
@@ -645,6 +689,14 @@ impl AppState {
                         ));
                     }
                 }
+            }
+            ConfirmAction::ClearHistory { machine, label } => {
+                self.history.clear_machine(&machine);
+                self.history_refreshed_ms = chrono::Utc::now().timestamp_millis();
+                self.notice = Some(format!("Cleared the history of {label}."));
+            }
+            ConfirmAction::DeleteTheme { id, .. } => {
+                self.delete_custom_theme(&id);
             }
         }
     }

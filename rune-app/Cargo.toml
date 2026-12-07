@@ -5,10 +5,10 @@ edition = "2024"
 description = "KamkmDirStat ported to Rust + Rune native GPU UI"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
 sysinfo = "0.33"
 rayon = "1.10"
 trash = "5.2"

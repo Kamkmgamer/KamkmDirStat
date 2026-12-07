@@ -3,9 +3,9 @@
 use crate::backend::history::{EventKind, EventSeverity, HistoryPoint};
 use crate::format::{format_bytes, format_rate};
 use crate::theme::{Palette, with_alpha};
-use crate::ui::state::{AppState, HistoryMetric, MachineTab};
+use crate::ui::state::{AppState, ConfirmAction, HistoryMetric, MachineTab};
 use crate::ui::{fs, fs_bold, fs_medium, h_div, icons};
-use rune::{Color, El, LineCap, ScrollSpec, Shape, ShapeGradient, canvas, col, el, row, text};
+use rune::{Color, El, LineCap, PopupMenu, ScrollSpec, Shape, ShapeGradient, Tx, canvas, col, el, row, text};
 
 fn pill(key: &str, label: &str, active: bool, p: Palette) -> El {
     row()
@@ -87,25 +87,84 @@ fn time_ticks(from_ms: i64, to_ms: i64, count: usize) -> Vec<(f32, String)> {
     out
 }
 
-pub fn view_history(s: &AppState, p: Palette) -> El {
-    let machine_key = match s.machine_tab {
+/// The machine the History tab shows: the one picked in its menu, or else the one selected
+/// in the sidebar.
+pub fn history_machine(s: &AppState) -> String {
+    s.history_machine.clone().unwrap_or_else(|| match s.machine_tab {
         MachineTab::Local => "local".to_string(),
         MachineTab::Remote => s.ssh.machine_key(),
-    };
+    })
+}
+
+/// Whether `machine` is being monitored right now.
+fn is_monitored(s: &AppState, machine: &str) -> bool {
+    if machine == "local" {
+        s.local.monitor_running
+    } else {
+        s.remote.monitor_running && s.ssh.machine_key() == machine
+    }
+}
+
+fn machine_name(machine: &str) -> String {
+    if machine == "local" { "This computer".to_string() } else { machine.to_string() }
+}
+
+/// A machine's name as the picker shows it, with "· monitoring" while it is monitored.
+pub fn machine_label(s: &AppState, machine: &str) -> String {
+    let who = machine_name(machine);
+    if is_monitored(s, machine) { format!("{who} · monitoring") } else { who }
+}
+
+/// The machines the picker offers: this computer, machines with recorded history, and the
+/// SSH machine being monitored now.
+pub fn history_machines(s: &AppState) -> Vec<String> {
+    let mut list = s.history.machines();
+    if s.remote.monitor_running {
+        let key = s.ssh.machine_key();
+        if !list.contains(&key) {
+            list.push(key);
+        }
+    }
+    list
+}
+
+fn open_machine_menu(s: &mut AppState, tx: &mut Tx) {
+    let current = history_machine(s);
+    let options: Vec<(String, String)> =
+        history_machines(s).into_iter().map(|m| (m.clone(), machine_label(s, &m))).collect();
+    tx.popup_menu(PopupMenu::picker(options, &current), "hist-machine", |s: &mut AppState, picked, _| {
+        if let Some(id) = picked {
+            s.history_machine = Some(id.to_string());
+            s.history_refreshed_ms = chrono::Utc::now().timestamp_millis();
+        }
+    });
+}
+
+/// A dashed horizontal rule, as the original's `setLineDash([2,4])` gridlines: a dashed ring
+/// clipped to its top edge.
+fn dashed_rule(c: Color) -> El {
+    el().w_full()
+        .h(1.0)
+        .clip_rounded(0.0)
+        .child(el().w_full().h(6.0).border(1.0, c).border_dash(2.0, 4.0))
+}
+
+pub fn view_history(s: &AppState, p: Palette) -> El {
+    let machine_key = history_machine(s);
     let points = s.history.points_for(&machine_key, s.history_range_secs);
     let is_local = machine_key == "local";
-    let who = if is_local { "This computer".to_string() } else { machine_key.clone() };
+    let who = machine_name(&machine_key);
+    let monitored = is_monitored(s, &machine_key);
 
     // ---- Toolbar ----
-    let machine_label = if s.active_ws().monitor_running {
-        format!("{who} · monitoring")
-    } else {
-        who.clone()
-    };
+    let machine_label = machine_label(s, &machine_key);
     let machine_box = row()
         .key("hist-machine")
         .role("button")
         .label("Computer whose history is shown")
+        .focusable(true)
+        .hover(p.hover)
+        .on_press_tx(open_machine_menu)
         .h(28.0)
         .min_w(228.0)
         .pl(10.0)
@@ -127,9 +186,10 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
         .center()
         .radius(6.0)
         .hover(p.hover)
-        .on_press(|_s: &mut AppState| {})
+        .on_press(|s: &mut AppState| s.history_refreshed_ms = chrono::Utc::now().timestamp_millis())
         .child(svg_icon(ICON_REFRESH, 15.0, p.text_muted));
     let clear_key = machine_key.clone();
+    let clear_label = if is_local { "this computer".to_string() } else { machine_key.clone() };
     let clear_btn = row()
         .key("hist-clear")
         .role("button")
@@ -141,7 +201,12 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
         .center_y()
         .radius(6.0)
         .hover(p.error_surface)
-        .on_press(move |s: &mut AppState| s.history.clear_machine(&clear_key))
+        .on_press(move |s: &mut AppState| {
+            s.confirm = Some(ConfirmAction::ClearHistory {
+                machine: clear_key.clone(),
+                label: clear_label.clone(),
+            })
+        })
         .child(svg_icon(ICON_TRASH, 15.0, p.error_fg))
         .child(text("Clear").font(fs_medium(12.0)).color(p.error_fg));
 
@@ -180,7 +245,7 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
             last.map(|l| format!("↓{} ↑{}", format_rate(l.net_rx_bps), format_rate(l.net_tx_bps))),
         ),
     ];
-    let mut metric_row = row().gap(4.0).center_y().grow(1.0).min_w(0.0).clip_rounded(0.0);
+    let mut metric_row = row().gap(4.0).center_y().flex_wrap();
     for (lbl, m, value) in metrics {
         let on = s.history_metric == m;
         metric_row = metric_row.child(
@@ -258,6 +323,8 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
         .py(6.0)
         .gap(14.0)
         .center_y()
+        .flex_wrap()
+        .justify_between()
         .child(metric_row)
         .child(range_row);
 
@@ -296,7 +363,10 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
     };
 
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let to_ms = points.last().map(|l| l.timestamp_ms).unwrap_or(now_ms);
+    // The chart ends now while the machine is monitored, as the original's does, and at the
+    // last reload (or the last sample, if later) otherwise.
+    let last_ms = points.last().map(|l| l.timestamp_ms).unwrap_or(now_ms);
+    let to_ms = if monitored { now_ms.max(last_ms) } else { s.history_refreshed_ms.max(last_ms) };
     let window_from = to_ms - s.history_range_secs * 1000;
     // Live ranges start at the first sample so a short recording fills the chart.
     let from_ms = points
@@ -307,10 +377,6 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
 
     let (w, h) = (1000.0f32, 400.0f32);
     let mut shape = Shape::new().view_box(w, h);
-    for q in 1..=4 {
-        let y = h * (1.0 - q as f32 / 4.0);
-        shape = shape.line([0.0, y], [w, y], 1.0, LineCap::Butt, with_alpha(p.border_strong, 0.6));
-    }
     shape = shape.line([0.0, h - 0.5], [w, h - 0.5], 1.0, LineCap::Butt, p.border_strong);
     let xy = |pt: &HistoryPoint, v: f32| -> [f32; 2] {
         [
@@ -392,7 +458,26 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
-                    .child(canvas(shape).grow(1.0).h_full().min_w(0.0))
+                    .child(
+                        el().grow(1.0)
+                            .h_full()
+                            .min_w(0.0)
+                            .child(
+                                col()
+                                    .absolute(0.0, 0.0)
+                                    .w_full()
+                                    .h_full()
+                                    .child(dashed_rule(p.border_strong))
+                                    .child(el().grow(1.0).w_full())
+                                    .child(dashed_rule(p.border_strong))
+                                    .child(el().grow(1.0).w_full())
+                                    .child(dashed_rule(p.border_strong))
+                                    .child(el().grow(1.0).w_full())
+                                    .child(dashed_rule(p.border_strong))
+                                    .child(el().grow(1.0).w_full()),
+                            )
+                            .child(canvas(shape).w_full().h_full()),
+                    )
                     .child(scale_col),
             )
             .child(tick_row)

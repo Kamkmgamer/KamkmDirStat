@@ -22,6 +22,17 @@ fn snap_overrides(s: &mut AppState) {
     }
 }
 
+/// Adds and selects a custom theme, for the scenes that show custom-theme actions.
+fn add_demo_custom_theme(s: &mut AppState) {
+    let t = theme::parse_theme_file(
+        r##"{"version":1,"name":"Nyx","appearance":"dark","colors":{"canvas":"#000000","accent":"#8a7fe8","surface":"#0d0c20"},"variants":{"light":{"canvas":"#f7f6ff","accent":"#5b4fd1"}}}"##,
+    )
+    .expect("demo theme");
+    if let Ok(id) = s.save_custom_theme(t, None) {
+        s.settings.theme = id;
+    }
+}
+
 fn demo_scene(s: &mut AppState, tab: ViewTab) {
     snap_overrides(s);
     let dark = s.settings.mode != AppearanceMode::Light;
@@ -45,9 +56,44 @@ fn main() {
                 demo_scene(s, ViewTab::Storage)
             }),
             ("history", |s| demo_scene(s, ViewTab::History)),
+            ("activity-layout", |s| {
+                demo_scene(s, ViewTab::Activity);
+                s.layout_editing = true;
+                s.settings.activity_layout.hidden = vec!["tile-gpu".into(), "gpu".into()];
+            }),
             ("appearance", |s| {
                 demo_scene(s, ViewTab::Storage);
                 s.appearance_open = true;
+            }),
+            ("theme-editor", |s| {
+                demo_scene(s, ViewTab::Storage);
+                s.appearance_open = true;
+                s.open_theme_editor(false);
+                s.theme_draft.name = rune::TextEdit::new("Sunset");
+                s.set_draft_color(ui::theme_edit::ColorField::Accent, "#e8590c".into());
+            }),
+            ("theme-picker", |s| {
+                demo_scene(s, ViewTab::Storage);
+                s.appearance_open = true;
+                s.open_theme_editor(false);
+                s.theme_draft.picker = Some(ui::theme_edit::ColorField::Accent);
+            }),
+            ("theme-import", |s| {
+                demo_scene(s, ViewTab::Storage);
+                s.appearance_open = true;
+                s.open_theme_file_pane(false);
+            }),
+            ("theme-export", |s| {
+                demo_scene(s, ViewTab::Storage);
+                add_demo_custom_theme(s);
+                s.appearance_open = true;
+                s.open_theme_file_pane(true);
+            }),
+            ("theme-delete", |s| {
+                demo_scene(s, ViewTab::Storage);
+                add_demo_custom_theme(s);
+                s.appearance_open = true;
+                s.ask_delete_theme();
             }),
         ],
         ..AppSpec::new("KamkmDirStat", (1320.0, 850.0), AppState::default, ui::view)
@@ -55,7 +101,9 @@ fn main() {
 
     let app = App::new(spec)
         .color_scheme(ColorScheme::System)
-        .titlebar(Titlebar::new(44.0));
+        .titlebar(Titlebar::new(44.0))
+        // Platforms without native pop-up menus (Linux) draw them in the window.
+        .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req));
     let handle = app.handle();
     let ready_handle = handle.clone();
     app.init(move || AppState::new(Some(handle)))
@@ -72,11 +120,87 @@ mod tests {
     use crate::ui::state::{HistoryMetric, MachineTab};
     use rune::{Env, Runtime};
 
+    /// Lets scroll reveals and other animations finish.
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    /// Taps once scroll reveals have finished, as a person would.
+    fn tap_settled(rt: &mut Runtime<AppState>, key: &str) {
+        settle(rt);
+        tap(rt, key);
+    }
+
     fn tap(rt: &mut Runtime<AppState>, key: &str) {
         let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing element key: {key}"));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn creates_exports_imports_and_deletes_custom_themes() {
+        let mut state = AppState::default();
+        state.load_demo_data(true);
+        state.appearance_open = true;
+        let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        // New theme: the editor starts from the current theme and previews the draft.
+        tap_settled(&mut rt, "theme-new");
+        assert!(rt.find("theme-editor").is_some());
+        rt.state.theme_draft.name = rune::TextEdit::new("Sunset");
+        rt.state.set_draft_color(ui::theme_edit::ColorField::Accent, "#e8590c".into());
+        rt.frame(1.0 / 60.0);
+        let shown = rt.state.palette(true);
+        assert!(shown.accent.r > shown.accent.b, "the window previews the draft accent");
+
+        // A bad colour is refused with a message.
+        rt.state.theme_draft.dark = rune::TextEdit::new("not a colour");
+        rt.frame(1.0 / 60.0);
+        settle(&mut rt);
+        tap_settled(&mut rt, "theme-save");
+        assert!(rt.state.theme_draft.msg.is_some());
+        rt.state.set_draft_color(ui::theme_edit::ColorField::Dark, "#16110f".into());
+        rt.frame(1.0 / 60.0);
+        tap_settled(&mut rt, "theme-save");
+        assert_eq!(rt.state.settings.theme, "sunset");
+        assert!(rt.state.is_custom_theme("sunset"));
+        assert!(rt.find("theme-sunset").is_some());
+
+        // Pressing blank space inside the dialog keeps it open.
+        settle(&mut rt);
+        tap_settled(&mut rt, "appearance-theme-label");
+        assert!(rt.state.appearance_open, "a press inside the dialog must not close it");
+
+        // Export shows the file; importing it again makes a second copy with its own id.
+        tap_settled(&mut rt, "theme-export");
+        let file = rt.state.theme_file_edit.text.clone();
+        assert!(file.contains("\"name\": \"Sunset\""));
+        tap_settled(&mut rt, "theme-file-close");
+        tap_settled(&mut rt, "theme-import");
+        rt.state.theme_file_edit = rune::TextEdit::new(file);
+        rt.frame(1.0 / 60.0);
+        tap_settled(&mut rt, "theme-import-go");
+        assert_eq!(rt.state.settings.theme, "sunset-2");
+
+        // Importing junk reports why.
+        tap_settled(&mut rt, "theme-import");
+        rt.state.theme_file_edit = rune::TextEdit::new("{ nope");
+        rt.frame(1.0 / 60.0);
+        tap_settled(&mut rt, "theme-import-go");
+        assert!(rt.state.theme_file_msg.as_ref().is_some_and(|m| m.error));
+        tap_settled(&mut rt, "theme-file-close");
+
+        // Delete asks first, then falls back to Graphite.
+        tap_settled(&mut rt, "theme-delete");
+        assert!(rt.find("confirm-dialog").is_some());
+        tap_settled(&mut rt, "confirm-ok");
+        assert!(!rt.state.is_custom_theme("sunset-2"));
+        assert_eq!(rt.state.settings.theme, "graphite");
+        assert!(rt.state.is_custom_theme("sunset"));
     }
 
     #[test]
@@ -253,5 +377,67 @@ mod tests {
             frame_avg.as_secs_f64() * 1000.0,
             total_hits / (search_runs * queries.len()),
         );
+    }
+
+    #[test]
+    fn activity_layout_hides_moves_and_restores_sections() {
+        use crate::ui::activity::{card_order, visible_cards};
+        let mut state = AppState::default();
+        state.settings.activity_layout = Default::default();
+        state.load_demo_data(true);
+        let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("card-tools").is_none() && rt.find("layout-bar").is_none());
+
+        tap(&mut rt, "btn-layout");
+        assert!(rt.state.layout_editing);
+        assert!(rt.find("layout-bar").is_some());
+
+        tap(&mut rt, "card-hide-tile-cpu");
+        assert!(!visible_cards(&rt.state).contains(&"tile-cpu"));
+        assert!(rt.find("card-tile-cpu").is_none());
+        tap(&mut rt, "reveal-tile-cpu");
+        assert!(visible_cards(&rt.state).contains(&"tile-cpu"));
+
+        tap(&mut rt, "card-later-tile-cpu");
+        assert_eq!(&card_order(&rt.state)[..2], &["tile-mem", "tile-cpu"]);
+        tap(&mut rt, "layout-reset");
+        assert_eq!(card_order(&rt.state)[0], "tile-cpu");
+
+        tap(&mut rt, "layout-done");
+        assert!(!rt.state.layout_editing);
+        assert!(rt.find("layout-bar").is_none());
+    }
+
+    #[test]
+    fn history_clear_asks_first_and_picker_switches_machine() {
+        use crate::ui::state::ConfirmAction;
+        let mut state = AppState::default();
+        state.load_demo_data(true);
+        state.history.series.insert("root@buildbox".into(), Default::default());
+        let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        tap(&mut rt, "tab-History");
+        assert!(!rt.state.history.points_for("local", 3600).is_empty());
+
+        rt.state.history_refreshed_ms = 0;
+        tap(&mut rt, "hist-refresh");
+        assert!(rt.state.history_refreshed_ms > 0, "refresh reloads the history");
+
+        tap(&mut rt, "hist-clear");
+        assert!(matches!(&rt.state.confirm, Some(ConfirmAction::ClearHistory { machine, .. }) if machine == "local"));
+        assert!(!rt.state.history.points_for("local", 3600).is_empty(), "nothing is cleared before confirming");
+        tap(&mut rt, "confirm-ok");
+        assert!(rt.state.confirm.is_none());
+        assert!(rt.state.history.points_for("local", 3600).is_empty());
+
+        assert_eq!(ui::history_view::history_machines(&rt.state), vec!["local".to_string(), "root@buildbox".to_string()]);
+        tap(&mut rt, "hist-machine");
+        if rune::popup_menu_supported() {
+            assert!(rt.popup_menu().is_some());
+            rt.resolve_popup(Some("root@buildbox")).unwrap();
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.history_machine.as_deref(), Some("root@buildbox"));
+        }
     }
 }

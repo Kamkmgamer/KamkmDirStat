@@ -5,6 +5,7 @@ pub mod icons;
 pub mod sidebar;
 pub mod state;
 pub mod storage;
+pub mod theme_edit;
 pub mod titlebar;
 pub mod treemap;
 
@@ -73,9 +74,26 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ),
     );
 
-    if let Some(overlay) = dialogs::view_overlays(s, p) {
+    if let Some(overlay) = dialogs::view_overlays(s, p, cx.window_size().1) {
         root = root.child(overlay);
+    }
+    for layer in popup_fallback(s, p) {
+        root = root.child(layer);
     }
 
     root
+}
+
+/// Draws a pop-up menu in the window where the platform has no native menus (Linux): Rune
+/// hands the request to `App::on_popup_menu`, which keeps it in `popup_request`.
+fn popup_fallback(s: &AppState, p: crate::theme::Palette) -> Vec<El> {
+    let mut layer = Vec::new();
+    let Some(req) = &s.popup_request else { return layer };
+    let kit = rune_kit::Kit::from_palette(rune_kit::PaletteSeed { bg: p.surface_overlay, fg: p.text, accent: p.accent });
+    rune_kit::Menu::from_popup_menu("popup-fallback", req, |s: &mut AppState, picked, tx: &mut rune::Tx| {
+        s.popup_request = None;
+        tx.resolve_popup_menu(picked);
+    })
+    .build_overlay(&kit, &mut layer);
+    layer
 }
