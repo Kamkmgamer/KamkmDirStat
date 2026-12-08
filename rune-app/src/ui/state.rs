@@ -322,7 +322,7 @@ impl AppState {
             proc_filter_edit: TextEdit::default(),
             proc_sort: ProcSortCol::Memory,
             proc_sort_desc: true,
-            history: HistoryStore::default(),
+            history: HistoryStore::for_app(),
             history_metric: HistoryMetric::Cpu,
             history_range_secs: 3600,
             event_filter_kind: None,

@@ -13,3 +13,8 @@ pub mod dirview;
 pub mod tree_disk;
 pub mod tree_edits;
 pub mod tree_store;
+pub mod history_store;
+#[cfg(not(windows))]
+pub mod identity_other;
+#[cfg(windows)]
+pub mod identity_windows;

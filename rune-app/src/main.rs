@@ -414,7 +414,7 @@ mod tests {
         use crate::ui::state::ConfirmAction;
         let mut state = AppState::default();
         state.load_demo_data(true);
-        state.history.series.insert("root@buildbox".into(), Default::default());
+        state.history.open_machine("root@buildbox").unwrap();
         let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
         rt.frame(0.0);
         tap(&mut rt, "tab-History");
