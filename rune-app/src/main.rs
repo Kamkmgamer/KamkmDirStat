@@ -43,10 +43,15 @@ fn demo_scene(s: &mut AppState, tab: ViewTab) {
     s.active_tab = tab;
 }
 
-fn main() {
-    if backend::driveindex::handle_service_command(&std::env::args().skip(1).collect::<Vec<_>>()) {
-        return;
-    }
+/// A Storage scene over the demo scan. Its work runs in place rather than on worker
+/// threads, so the scene's setup sees each step's result before the snapshot is taken.
+fn storage_scene(s: &mut AppState) {
+    s.handle = None;
+    demo_scene(s, ViewTab::Storage);
+}
+
+/// The app with its scenes and hooks; `main` runs it and the tests drive it headless.
+fn build_app() -> App<AppState> {
     let spec = AppSpec::<AppState> {
         scenes: &[
             ("default", |s| snap_overrides(s)),
@@ -101,15 +106,83 @@ fn main() {
                 s.appearance_open = true;
                 s.ask_delete_theme();
             }),
+            ("storage-search", |s| {
+                storage_scene(s);
+                ui::storage_state::enter_files(s);
+                s.search_edit = rune::TextEdit::new("bundle");
+                ui::storage_state::poll(s);
+                ui::storage_state::start_search(s);
+            }),
+            ("storage-files", |s| {
+                storage_scene(s);
+                ui::storage_state::enter_files(s);
+                ui::storage_state::set_kind(s, "videos");
+                ui::storage_state::sw_mut(s).ext_open = true;
+            }),
+            ("storage-cleanup", |s| {
+                storage_scene(s);
+                ui::storage_state::clean_enter(s);
+                ui::storage_state::clean_recommended(s);
+            }),
+            ("storage-folder", |s| {
+                storage_scene(s);
+                let id = ui::storage_state::sw(s).view.as_ref().and_then(|v| v.entries.iter().find(|e| e.name == "Users")).map(|e| e.id);
+                if let Some(id) = id {
+                    ui::storage_state::go(s, id);
+                }
+                ui::storage_state::sw_mut(s).selected = Some("Projects".into());
+            }),
+            ("storage-confirm", |s| {
+                storage_scene(s);
+                let item = ui::storage_state::sw(s).view.as_ref().and_then(|v| v.entries.iter().find(|e| e.name == "hiberfil.sys").cloned());
+                if let Some(e) = item {
+                    let t = ui::storage_state::sw(s).entry_ref(&e);
+                    ui::storage_state::ask_delete(s, &t, true);
+                }
+            }),
+            ("storage-clean-confirm", |s| {
+                storage_scene(s);
+                ui::storage_state::clean_enter(s);
+                ui::storage_state::clean_recommended(s);
+                ui::storage_state::clean_ask_clear(s);
+            }),
+            ("storage-admin", |s| {
+                storage_scene(s);
+                ui::storage_state::ask_restart_admin(s);
+            }),
+            ("storage-toast", |s| {
+                storage_scene(s);
+                ui::storage_state::toast(s, "Moved bundle.js to the Recycle Bin.");
+            }),
+            ("storage-scanning", |s| {
+                snap_overrides(s);
+                s.active_tab = ViewTab::Storage;
+                s.demo_scanning();
+            }),
+            ("storage-empty", |s| {
+                snap_overrides(s);
+                s.active_tab = ViewTab::Storage;
+            }),
         ],
+        poll: Some(ui::poll),
         ..AppSpec::new("KamkmDirStat", (1320.0, 850.0), AppState::default, ui::view)
     };
 
-    let app = App::new(spec)
+    App::new(spec)
         .color_scheme(ColorScheme::System)
         .titlebar(Titlebar::new(44.0))
         // Platforms without native pop-up menus (Linux) draw them in the window.
-        .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req));
+        .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req))
+        // Storage shortcuts. When the app-wide `ui::shortcuts` hook lands, chain both:
+        // `|s, ev, tx| shortcuts::on_key_capture(s, ev, tx) || shortcuts_storage::on_key_capture(s, ev, tx)`.
+        .on_key_capture(ui::shortcuts_storage::on_key_capture)
+}
+
+fn main() {
+    if backend::driveindex::handle_service_command(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return;
+    }
+    let app = build_app();
     let handle = app.handle();
     let ready_handle = handle.clone();
     app.init(move || AppState::new(Some(handle)))
@@ -231,38 +304,221 @@ mod tests {
         assert_eq!(rt.state.settings.mode, AppearanceMode::Light);
     }
 
+    /// A runtime with the app's real hooks (key capture, poll) over the demo scan.
+    fn storage_runtime() -> Runtime<AppState> {
+        let mut rt = build_app()
+            .init(|| {
+                let mut s = AppState::default();
+                s.load_demo_data(true);
+                s
+            })
+            .headless_runtime((1320.0, 850.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn key(rt: &mut Runtime<AppState>, key: rune::Key, mods: rune::Mods) {
+        rt.key(rune::KeyEvent { key, mods });
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn alt() -> rune::Mods {
+        rune::Mods { alt: true, ..Default::default() }
+    }
+
+    fn entry_id(rt: &Runtime<AppState>, name: &str) -> usize {
+        let v = rt.state.local.storage.view.as_ref().expect("a folder is shown");
+        v.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("no entry {name}")).id
+    }
+
     #[test]
     fn storage_navigation_search_and_cleanup_work() {
+        use crate::ui::storage_state::{self as st, SortKey};
+        let mut rt = storage_runtime();
+        tap(&mut rt, "tab-Storage");
+        assert_eq!(rt.state.local.storage.view_id, 0);
+        assert!(rt.find("treemap-canvas").is_some());
+
+        // Open a folder from the list, then back, forward and up with the map's buttons.
+        let users = entry_id(&rt, "Users");
+        tap_settled(&mut rt, "row:Users");
+        assert_eq!(rt.state.local.storage.view_id, users);
+        tap(&mut rt, "map-back");
+        assert_eq!(rt.state.local.storage.view_id, 0);
+        tap(&mut rt, "map-fwd");
+        assert_eq!(rt.state.local.storage.view_id, users);
+        tap(&mut rt, "btn-up");
+        assert_eq!(rt.state.local.storage.view_id, 0);
+
+        // The same with the keys. Up is a navigation of its own, so Forward is empty now and
+        // Back returns to Users.
+        key(&mut rt, rune::Key::Right, alt());
+        assert_eq!(rt.state.local.storage.view_id, 0);
+        key(&mut rt, rune::Key::Left, alt());
+        assert_eq!(rt.state.local.storage.view_id, users);
+        key(&mut rt, rune::Key::Backspace, Default::default());
+        assert_eq!(rt.state.local.storage.view_id, 0);
+        key(&mut rt, rune::Key::Left, alt());
+        assert_eq!(rt.state.local.storage.view_id, users);
+        key(&mut rt, rune::Key::Up, alt());
+        assert_eq!(rt.state.local.storage.view_id, 0);
+
+        // Arrow keys select rows and Enter opens the selected folder.
+        key(&mut rt, rune::Key::Down, Default::default());
+        let first = rt.state.local.storage.sorted_entries()[0].clone();
+        assert_eq!(rt.state.local.storage.selected.as_deref(), Some(first.name.as_str()));
+        key(&mut rt, rune::Key::Enter, Default::default());
+        assert_eq!(rt.state.local.storage.view_id, first.id, "Enter opens the largest folder");
+        key(&mut rt, rune::Key::Backspace, Default::default());
+
+        // Column headers sort the list; Name sorts A to Z, Size again largest first.
+        tap_settled(&mut rt, "th-name");
+        assert_eq!(rt.state.local.storage.sort_key, SortKey::Name);
+        let names: Vec<String> = rt.state.local.storage.sorted_entries().iter().map(|e| e.name.clone()).collect();
+        let mut sorted = names.clone();
+        sorted.sort_by(|a, b| st::natural_cmp(a, b));
+        assert_eq!(names, sorted);
+        tap(&mut rt, "th-size");
+        assert_eq!(rt.state.local.storage.sort_key, SortKey::Size);
+        assert!(rt.state.local.storage.sort_desc);
+
+        // Ctrl+F opens the Files view; a kind chip and typed text search the scan.
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods { cmd: true, ctrl: !cfg!(target_os = "macos"), ..Default::default() } });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.local.storage.files_mode);
+        tap_settled(&mut rt, "kind-Videos");
+        let hits = &rt.state.local.storage.search.as_ref().expect("searched").result.hits;
+        assert_eq!(hits.len(), 2);
+        tap_settled(&mut rt, "kind-All");
+        rt.state.search_edit = rune::TextEdit::new("bndl");
+        settle(&mut rt);
+        let shown = rt.state.local.storage.search.as_ref().expect("searched");
+        assert_eq!(shown.result.hits.first().map(|h| h.name.as_str()), Some("bundle.js"));
+        assert!(!shown.result.hits[0].matched.is_empty(), "matched characters are marked");
+        assert!(rt.find("hit:0").is_some());
+
+        // Show in its folder opens node_modules and selects the file there.
+        tap_settled(&mut rt, "hit-show-0");
+        assert!(!rt.state.local.storage.files_mode);
+        let v = rt.state.local.storage.view.as_ref().unwrap();
+        assert_eq!(v.trail.last().map(|c| c.name.as_str()), Some("node_modules"));
+        assert_eq!(rt.state.local.storage.selected.as_deref(), Some("bundle.js"));
+        key(&mut rt, rune::Key::Left, alt());
+        assert_eq!(rt.state.local.storage.view_id, 0);
+
+        // Esc clears the text first, then closes the Files view.
+        st::enter_files(&mut rt.state);
+        rt.state.search_edit = rune::TextEdit::new("mp4");
+        settle(&mut rt);
+        key(&mut rt, rune::Key::Escape, Default::default());
+        assert!(rt.state.search_edit.text.is_empty());
+        assert!(rt.state.local.storage.files_mode);
+        key(&mut rt, rune::Key::Escape, Default::default());
+        assert!(!rt.state.local.storage.files_mode);
+
+        // Clean up finds the node_modules and Cargo target folders on every platform.
+        tap_settled(&mut rt, "btn-cleanup");
+        let clean = rt.state.local.storage.clean.as_ref().expect("Clean up is open");
+        assert!(!clean.finding);
+        let items = &clean.report.as_ref().expect("a report").items;
+        assert!(items.len() >= 2, "found {:?}", items.iter().map(|i| &i.title).collect::<Vec<_>>());
+        tap_settled(&mut rt, "clean-all");
+        tap_settled(&mut rt, "btn-clean-go");
+        let confirm = rt.state.storage_ui.confirm.as_ref().expect("Clear asks first");
+        assert!(confirm.ok.starts_with("Clear"));
+        // Demo data is never cleared on disk, even when confirmed.
+        tap_settled(&mut rt, "storage-confirm-ok");
+        assert!(rt.state.storage_ui.confirm.is_none());
+        assert!(rt.state.storage_ui.toast.as_ref().is_some_and(|t| t.text.contains("demo data")));
+        key(&mut rt, rune::Key::Escape, Default::default());
+        assert!(rt.state.local.storage.clean.is_none());
+    }
+
+    #[test]
+    fn storage_delete_asks_and_demo_data_is_never_deleted() {
+        use crate::ui::storage_state as st;
+        let mut rt = storage_runtime();
+        tap(&mut rt, "tab-Storage");
+        let entries = rt.state.local.storage.sorted_entries();
+        let row = entries.iter().position(|e| e.name == "pagefile.sys").expect("pagefile.sys is listed");
+        // Select the row with the keys, then Shift+Delete asks to delete it for good.
+        for _ in 0..=row {
+            key(&mut rt, rune::Key::Down, Default::default());
+        }
+        assert_eq!(rt.state.local.storage.selected.as_deref(), Some("pagefile.sys"));
+        key(&mut rt, rune::Key::Delete, rune::Mods { shift: true, ..Default::default() });
+        let c = rt.state.storage_ui.confirm.as_ref().expect("Delete asks first");
+        assert_eq!(c.title, "Delete pagefile.sys for good?");
+        assert!(rt.find("storage-confirm").is_some());
+        tap_settled(&mut rt, "storage-confirm-cancel");
+        assert!(rt.state.storage_ui.confirm.is_none());
+
+        // Delete (to the bin) asks too; confirming on demo data changes nothing.
+        key(&mut rt, rune::Key::Delete, Default::default());
+        assert!(rt.state.storage_ui.confirm.as_ref().is_some_and(|c| c.title.starts_with("Move pagefile.sys")));
+        tap_settled(&mut rt, "storage-confirm-ok");
+        assert!(rt.state.storage_ui.toast.as_ref().is_some_and(|t| t.text.contains("demo data")));
+        assert!(rt.state.local.storage.sorted_entries().iter().any(|e| e.name == "pagefile.sys"));
+
+        // The menu offers Go's entries for a file.
+        let t = rt.state.local.storage.selected_ref().unwrap();
+        let ids: Vec<&str> = ui::menus::item_entries(&rt.state, &t).iter().map(|(id, _)| *id).collect();
+        assert!(ids.contains(&"open") && ids.contains(&"reveal") && ids.contains(&"copy-path"));
+        assert!(ids.contains(&"trash") && ids.contains(&"delete"));
+        assert!(!ids.contains(&"show-folder"), "already in its folder");
+
+        // Clear results closes the scan.
+        tap_settled(&mut rt, "btn-clear-scan");
+        assert!(rt.state.local.storage.results.is_none());
+        assert!(rt.state.local.storage.view.is_none());
+        assert!(!st::find_available(&rt.state));
+    }
+
+    #[test]
+    fn storage_treemap_hover_shows_a_tooltip_and_click_opens_folders() {
+        let mut rt = storage_runtime();
+        tap(&mut rt, "tab-Storage");
+        settle(&mut rt);
+        let tm = rt.state.local.storage.treemap.as_ref().expect("the map is drawn");
+        // The largest folder's first block, in window coordinates.
+        let (cx, cy) = rt.find("treemap-canvas").unwrap();
+        let (w, h) = (tm.width as f32, tm.height as f32);
+        let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
+        let (i, leaf) = tm.leaves.iter().enumerate().find(|(_, l)| l.parent != 0 || l.kind == ui::treemap::LeafKind::Dir).expect("a block in a folder");
+        let (lx, ly) = ((leaf.x0 + leaf.x1) / 2.0, (leaf.y0 + leaf.y1) / 2.0);
+        let dir = leaf.dir_id;
+        rt.pointer_move(x0 + lx, y0 + ly);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.local.storage.map_hover, Some(i));
+        assert!(rt.find("map-tip").is_some(), "hovering a block shows its tooltip");
+        rt.pointer_down(x0 + lx, y0 + ly);
+        rt.pointer_up(x0 + lx, y0 + ly);
+        settle(&mut rt);
+        assert_eq!(rt.state.local.storage.view_id, dir, "a click opens the block's folder");
+        // The mouse's back button goes back.
+        rt.button_down(x0 + 4.0, y0 + 4.0, rune::PointerButton::Back);
+        rt.button_up(x0 + 4.0, y0 + 4.0, rune::PointerButton::Back);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.local.storage.view_id, 0);
+    }
+
+    #[test]
+    fn palette_follows_the_light_theme_after_a_scan() {
         let mut state = AppState::default();
-        state.load_demo_data(true);
+        state.settings.mode = AppearanceMode::Light;
+        state.load_demo_data(false);
+        // The system is dark, but the app is set to Light.
         let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
         rt.frame(0.0);
-
         tap(&mut rt, "tab-Storage");
-        // Navigate into largest directory ("Games", id=8 or whichever is first entry)
-        let first_dir_id = rt.state.local.current_view.as_ref().unwrap().entries[0].id;
-        tap(&mut rt, &format!("entry-{first_dir_id}"));
-        assert_eq!(rt.state.local.current_dir, first_dir_id);
-
-        // Go Back and Forward
-        tap(&mut rt, "map-back");
-        assert_eq!(rt.state.local.current_dir, 0);
-        tap(&mut rt, "map-fwd");
-        assert_eq!(rt.state.local.current_dir, first_dir_id);
-        tap(&mut rt, "btn-up");
-        assert_eq!(rt.state.local.current_dir, 0);
-
-        // Search and filter by Videos
-        tap(&mut rt, "btn-search-toggle");
-        assert!(rt.state.local.search_open);
-        tap(&mut rt, "kind-Videos");
-        let hits = &rt.state.local.search_result.as_ref().unwrap().hits;
-        assert_eq!(hits.len(), 2);
-
-        // Open Clean up and find node_modules + target in demo tree
-        tap(&mut rt, "btn-cleanup");
-        assert!(rt.state.local.cleanup_open);
-        assert!(rt.state.local.cleanup_items.len() >= 2);
+        settle(&mut rt);
+        let tm = rt.state.local.storage.treemap.as_ref().expect("the map is drawn");
+        assert!(!tm.dark, "the map follows the Light setting");
+        // A scan started from the sidebar no longer forces the dark palette.
+        rt.state.settings.mode = AppearanceMode::Dark;
+        rt.frame(1.0 / 60.0);
+        rt.state.rerender_treemaps(true);
+        assert!(rt.state.local.storage.treemap.as_ref().unwrap().dark);
     }
 
     #[test]
@@ -282,7 +538,7 @@ mod tests {
         // Switch to SSH server tab and back: local scan & monitor stay intact
         tap(&mut rt, "machine-SSH server");
         assert_eq!(rt.state.machine_tab, MachineTab::Remote);
-        assert!(rt.state.local.tree.is_some());
+        assert!(rt.state.local.storage.results.is_some());
         assert!(rt.state.local.monitor_running);
         tap(&mut rt, "machine-This PC");
         assert_eq!(rt.state.machine_tab, MachineTab::Local);
@@ -292,21 +548,16 @@ mod tests {
     #[ignore]
     fn bench_compare() {
         use crate::backend::scanner;
-        use crate::backend::search::{self, SearchKind, SearchSort};
+        use crate::backend::search;
         use crate::ui::treemap::render_treemap;
         use std::path::PathBuf;
-        use std::sync::Arc;
         use std::time::Instant;
 
         let target = PathBuf::from(
             std::env::var("BENCH_DIR").unwrap_or_else(|_| "/usr/share".to_string()),
         );
         // Warmup
-        let _ = scanner::scan_local_paths(
-            &[target.clone()],
-            Arc::new(scanner::ScanProgress::default()),
-        )
-        .unwrap();
+        let _ = scanner::scan_local(&[target.clone()], &scanner::ScanProgress::default()).unwrap();
 
         // 1. Local parallel scan (5 runs)
         let scan_runs = 5usize;
@@ -314,22 +565,19 @@ mod tests {
         let mut last_tree = None;
         for _ in 0..scan_runs {
             let t0 = Instant::now();
-            let tr = scanner::scan_local_paths(
-                &[target.clone()],
-                Arc::new(scanner::ScanProgress::default()),
-            )
-            .unwrap();
+            let tr = scanner::scan_local(&[target.clone()], &scanner::ScanProgress::default()).unwrap().tree;
             scan_total += t0.elapsed();
             last_tree = Some(tr);
         }
         let tree = last_tree.unwrap();
 
-        // 2. DirView + MapNode build (20 runs)
+        // 2. Folder view + map build from the store (20 runs)
+        let store = crate::ui::results::ScanResults::store(&tree).unwrap();
         let view_runs = 20usize;
         let t0 = Instant::now();
         let mut last_view = None;
         for _ in 0..view_runs {
-            last_view = Some(tree.build_view(0));
+            last_view = Some(store.view(0).unwrap());
         }
         let view_avg = t0.elapsed() / view_runs as u32;
         let view = last_view.unwrap();
@@ -341,9 +589,9 @@ mod tests {
         let mut total_hits = 0usize;
         for _ in 0..search_runs {
             for q in queries {
-                let res =
-                    search::search_tree(&tree, q, SearchKind::All, "", SearchSort::BestMatch, 250);
-                total_hits += res.total_matched;
+                let query = search::Query { text: q.into(), limit: 250, ..Default::default() };
+                let res = store.search(&query, None).unwrap();
+                total_hits += res.total;
             }
         }
         let search_avg = t0.elapsed() / (search_runs * queries.len()) as u32;
@@ -359,7 +607,9 @@ mod tests {
 
         // 5. Full Rune UI frame layout on Storage view (20 runs)
         let mut state = AppState::default();
-        state.local.set_tree(tree.clone(), pal, true);
+        let root = &tree.nodes[tree.root];
+        let (files, nodes, bytes) = (root.files, tree.nodes.len(), root.size);
+        ui::storage_state::set_tree(&mut state, MachineTab::Local, tree, None);
         state.active_tab = ViewTab::Storage;
         let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -370,12 +620,11 @@ mod tests {
         }
         let frame_avg = t0.elapsed() / frame_runs as u32;
 
-        let root = &tree.nodes[tree.root];
         println!(
             "RUST_BENCH files={} nodes={} bytes={} scan_avg_ms={:.2} view_avg_ms={:.3} search_avg_ms={:.3} treemap_avg_ms={:.3} ui_frame_ms={:.3} hits={}",
-            root.files,
-            tree.nodes.len(),
-            root.size,
+            files,
+            nodes,
+            bytes,
             scan_total.as_secs_f64() * 1000.0 / scan_runs as f64,
             view_avg.as_secs_f64() * 1000.0,
             search_avg.as_secs_f64() * 1000.0,

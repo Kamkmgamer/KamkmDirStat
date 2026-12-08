@@ -9,8 +9,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+#[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
 pub const ENTRY_LIMIT: usize = 500;
+#[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
 pub const MAP_NODE_LIMIT: usize = 12_000;
+#[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
 pub const MAP_DETAIL: u64 = 4_000;
 
 #[derive(Debug, Clone)]
@@ -36,12 +39,14 @@ pub struct ScanTree {
     pub separator: char,
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Crumb {
     pub id: usize,
     pub name: String,
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewEntry {
     pub id: usize,
@@ -53,6 +58,7 @@ pub struct ViewEntry {
     pub incomplete: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapNode {
     pub name: String,
@@ -63,6 +69,7 @@ pub struct MapNode {
     pub other_size: u64,
 }
 
+#[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirView {
     pub id: usize,
@@ -196,6 +203,7 @@ impl ScanTree {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
     pub fn trail(&self, id: usize) -> Vec<Crumb> {
         let mut out = Vec::new();
         let mut cur = Some(id);
@@ -214,6 +222,7 @@ impl ScanTree {
         out
     }
 
+    #[cfg_attr(not(test), allow(dead_code))] // superseded in the app by dirview over a TreeStore
     pub fn build_view(&self, folder_id: usize) -> DirView {
         let folder = &self.nodes[folder_id.min(self.nodes.len().saturating_sub(1))];
         let active_kids: Vec<usize> = folder

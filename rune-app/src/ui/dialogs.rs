@@ -2,7 +2,6 @@
 //! Delete panes) and the confirmation dialog for deleting files, themes and history, clearing
 //! caches, and ending processes.
 
-use crate::format::format_bytes;
 use crate::theme::{self, AppearanceMode, Palette};
 use crate::ui::state::{AppState, ConfirmAction};
 use crate::ui::theme_edit::{ColorField, ThemePane};
@@ -648,25 +647,10 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
 
 fn confirm_dialog(action: &ConfirmAction, p: Palette) -> El {
     let (title, body, ok_label) = match action {
-        ConfirmAction::DeleteTrash { name, path, size, .. } => (
-            format!("Move \u{201c}{name}\u{201d} to the Recycle Bin?"),
-            format!("{} ({}) will be moved to the Recycle Bin.", path, format_bytes(*size)),
-            "Move to Recycle Bin",
-        ),
-        ConfirmAction::DeletePermanent { name, path, size, .. } => (
-            format!("Delete \u{201c}{name}\u{201d} permanently?"),
-            format!("{} ({}) cannot be recovered.", path, format_bytes(*size)),
-            "Delete permanently",
-        ),
         ConfirmAction::EndProcess { pid, name, force } => (
             format!("{} \u{201c}{name}\u{201d}?", if *force { "Force end" } else { "End" }),
             format!("PID {pid} will be {}.", if *force { "terminated immediately" } else { "asked to exit" }),
             if *force { "Force end" } else { "End process" },
-        ),
-        ConfirmAction::ExecuteCleanup { total_size, count } => (
-            format!("Clear {count} selected categories?"),
-            format!("This permanently deletes {} of caches and build files.", format_bytes(*total_size)),
-            "Clear permanently",
         ),
         ConfirmAction::DeleteTheme { label, .. } => (
             format!("Delete the theme \u{201c}{label}\u{201d}?"),
@@ -749,5 +733,5 @@ pub fn view_overlays(s: &AppState, p: Palette, win_h: f32) -> Option<El> {
     if s.appearance_open {
         return Some(appearance_dialog(s, p, win_h));
     }
-    None
+    crate::ui::storage_dialogs::view(s, p)
 }

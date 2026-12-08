@@ -38,6 +38,7 @@ pub fn format_rate(bytes_per_sec: f64) -> String {
     format!("{}/s", format_bytes(bytes_per_sec as u64))
 }
 
+#[allow(dead_code)] // the Storage view uses the Go page's one-decimal share
 pub fn format_pct(part: u64, total: u64) -> String {
     if total == 0 {
         return "0%".to_string();

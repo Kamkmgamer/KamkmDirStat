@@ -4,6 +4,7 @@ use crate::backend::drives;
 use crate::format::format_bytes;
 use crate::theme::Palette;
 use crate::ui::icons;
+use crate::ui::storage_state;
 use crate::ui::state::{AppState, MachineTab};
 use crate::ui::{fs, fs_bold, fs_medium, h_div};
 use rune::{Color, El, ScrollSpec, col, el, row, text, text_input};
@@ -245,6 +246,23 @@ fn local_panel(s: &AppState, p: Palette) -> El {
 
     let mut actions = col().w_full().gap(8.0);
     if s.local.scanning {
+        // The scan's progress: a bar (sized by the drives' used space when known), the
+        // counts and the folder being read, as the Go page's scan card.
+        if let Some(snap) = s.local.scan_progress.as_ref().map(|p| p.snapshot_full()) {
+            let (status, pc) = storage_state::scan_status_text(&snap, s.local.storage.cancelling);
+            let mut prog = col()
+                .key("local-scan-progress")
+                .w_full()
+                .gap(6.0)
+                .child(crate::ui::storage::progress_bar(pc, 264.0, p))
+                // The first line of the status ("Scanning · 40%"); the counts follow in full.
+                .child(text(status.lines().next().unwrap_or_default().to_string()).font(fs_medium(12.0)).color(p.text))
+                .child(text(storage_state::scan_detail_text(&snap)).font(fs(11.5)).color(p.text_muted).w_full().wrap());
+            if !snap.current_path.is_empty() {
+                prog = prog.child(text(snap.current_path.clone()).font(fs(11.0)).color(p.text_faint).w_full().truncate_head());
+            }
+            actions = actions.child(prog);
+        }
         actions = actions.child(
             action_btn("btn-cancel-local", "Cancel scan", None, false, true, p)
                 .on_press(|s: &mut AppState| s.cancel_active_scan()),
@@ -260,7 +278,7 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 p,
             )
             .on_press(|s: &mut AppState| {
-                s.start_local_scan(true);
+                s.start_local_scan();
             }),
         );
     }
@@ -275,10 +293,7 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 false,
                 p,
             )
-            .on_press(|s: &mut AppState| match drives::launch_elevated() {
-                Ok(()) => std::process::exit(0),
-                Err(e) => s.notice = Some(e),
-            }),
+            .on_press(storage_state::ask_restart_admin),
         );
     }
 
