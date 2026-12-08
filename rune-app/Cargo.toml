@@ -15,6 +15,16 @@ trash = "5.2"
 open = "5.3"
 dirs = "6.0"
 chrono = { version = "0.4", features = ["serde"] }
+russh = { version = "0.66.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4.0.0"
+ring = "0.17.14"
+data-encoding = "2.11.1"
+bytes = "1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+
+[dev-dependencies]
+rand = "0.10.4"
+futures = "0.3.34"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
