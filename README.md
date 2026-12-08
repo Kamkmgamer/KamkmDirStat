@@ -6,9 +6,9 @@ A desktop app for Windows, Linux and macOS that shows what is using the disk, in
 
 Download the package for your system from the [releases page](https://github.com/Kamkmgamer/KamkmDirStat/releases).
 
-- **Windows** (x64): run `KamkmDirStat.exe`. It needs the Microsoft Edge WebView2 Runtime, which Windows 10 and 11 include. Windows OpenSSH is needed only for SSH servers.
-- **Linux** (x64 or ARM64): unpack `KamkmDirStat-linux-*.tar.gz` and run `./kamkmdirstat`. It needs WebKitGTK 4.1 (`libwebkit2gtk-4.1-0` on Debian and Ubuntu 22.04 or newer, `webkit2gtk4.1` on Fedora, `webkit2gtk-4.1` on Arch) and, for monitoring this computer, Python 3. `INSTALL.txt` in the package explains how to add it to the applications menu.
-- **macOS** 11 or newer (Apple Silicon and Intel): unzip `KamkmDirStat-macos-universal.zip` and move `KamkmDirStat.app` to Applications. The app is not notarized, so the first time macOS blocks it: open **System Settings > Privacy & Security** and choose **Open Anyway**, or run `xattr -dr com.apple.quarantine /Applications/KamkmDirStat.app`.
+- **Windows** 10 or 11 (x64): run `KamkmDirStat-windows-x64-setup.exe`. The wizard installs the app for you alone, or for all users after administrator approval, adds it to the Start menu and, if you choose, the desktop, and adds an uninstaller to **Settings > Apps**. Uninstalling offers to remove the background indexer and to delete your settings, history and saved scans. To run without installing, download `KamkmDirStat.exe` instead. Windows OpenSSH is needed only for SSH servers. The installer is not code-signed, so SmartScreen may warn before it runs: choose **More info**, then **Run anyway**.
+- **Linux** (x64 or ARM64): on Debian, Ubuntu 22.04 or newer and their derivatives, open `KamkmDirStat-linux-*.deb` with your software installer or run `sudo apt install ./KamkmDirStat-linux-x64.deb`. On Fedora, openSUSE and other RPM distributions, use `KamkmDirStat-linux-*.rpm` (`sudo dnf install ./KamkmDirStat-linux-x64.rpm`). Both install the keyboard and Wayland libraries the app needs, a Vulkan driver when one is available, and Python 3, which monitoring this computer uses, and add KamkmDirStat to the applications menu. On other distributions, unpack `KamkmDirStat-linux-*.tar.gz` and run `./kamkmdirstat`; `INSTALL.txt` in the package lists the libraries and explains how to add it to the applications menu. Without a Vulkan driver the app draws in software.
+- **macOS** 11 or newer (Apple Silicon and Intel): open `KamkmDirStat-macos-universal.pkg` and follow the installer, which puts KamkmDirStat in Applications. Or open `KamkmDirStat-macos-universal.dmg` and drag the app to Applications. Neither is notarized, so the first time macOS blocks it: open **System Settings > Privacy & Security** and choose **Open Anyway**. With the installer this is needed only for the installer itself; an app dragged from the disk image needs it once too, or run `xattr -dr com.apple.quarantine /Applications/KamkmDirStat.app`.
 
 On Linux and macOS the local choice is called **This computer** and **This Mac**; the steps below apply the same way.
 
@@ -126,46 +126,34 @@ OpenSSH resolves the config through `ssh -G`, including `Host`, `Match`, and `In
 
 ## Build
 
-Install the Go version specified in `go.mod`. Pushing a version tag such as `v0.3.0` runs the release workflow, which builds every package and attaches them to a draft release.
+The app is written in Rust and lives in `rune-app/`; it draws its window with the [Rune](https://github.com/anomalyco/rune) GPU toolkit. Install a current stable Rust toolchain with [rustup](https://rustup.rs). Pushing a version tag such as `v0.3.0` runs the release workflow, which builds every package and attaches them to a draft release.
 
-First build the native server scanner, which the app embeds; without it the app uses the standard server scan:
+First build the native server scanner, which the app embeds; it is written in Go, so install the Go version specified in `go.mod`. Without it the app uses the standard server scan:
 
 ```
 go run ./tools/buildhelper
 ```
 
-On Windows, run:
-
-```powershell
-$env:CGO_ENABLED="0"
-go build -trimpath -ldflags="-H=windowsgui" -o KamkmDirStat.exe .
-```
-
-On Linux, cross-compile with:
+Then build the app:
 
 ```
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags='-H=windowsgui' -o KamkmDirStat.exe .
+cargo build --release --manifest-path rune-app/Cargo.toml
 ```
 
-On Linux, install a C compiler and the GTK and WebKitGTK development packages (`sudo apt install build-essential libgtk-3-dev libwebkit2gtk-4.1-dev` on Debian and Ubuntu), then run:
+The executable is `rune-app/target/release/kamkmdirstat` (`kamkmdirstat.exe` on Windows). Set `KAMKM_VERSION` (such as `v1.2.3`) to stamp the version into the Windows executable, whose icon, version information and manifest come from `winres/` through `rune-app/build.rs`. On Windows the Microsoft C++ build tools are needed; on Linux, a C compiler and the keyboard and Wayland development packages (`sudo apt install build-essential libxkbcommon-dev libwayland-dev` on Debian and Ubuntu); on macOS, the Xcode command line tools. The release workflow shows how to make a universal macOS app bundle.
 
-```
-PKG_CONFIG_PATH=$PWD/packaging/linux/pkgconfig go build -trimpath -o kamkmdirstat .
-```
+After changing the icon design in `tools/makeicons`, run `go run ./tools/makeicons`.
 
-The webview library looks for WebKitGTK 4.0, which newer distributions no longer ship; the file in `packaging/linux/pkgconfig` points it at 4.1, which has the same interface.
+The original Go version of the app is still in the repository root as a reference for the port; `go build` builds it as before.
 
-On macOS, install the Xcode command line tools and run `go build -trimpath -o kamkmdirstat .`. The release workflow shows how to make a universal app bundle.
+### Installers
 
-The Windows icon, version information and DPI setting come from `rsrc_windows_*.syso`, which Go links in automatically. After changing the icon design in `tools/makeicons` or `winres/winres.json`, run:
+The release workflow makes the installers too; to make them by hand:
 
-```
-go run ./tools/makeicons
-go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64,arm64 --out rsrc
-```
-
-Builds for Linux and macOS without cgo compile, which the tests use, but cannot open a window.
+- **Windows**: install [Inno Setup 6](https://jrsoftware.org/isdl.php), build the app as above and copy `rune-app/target/release/kamkmdirstat.exe` to `KamkmDirStat.exe` in the repository root, then run `iscc /DAppVersion=1.2.3 packaging\windows\KamkmDirStat.iss`. The installer is written to `dist\`. `/DAppExeSource=` and `/DOutputFolder=` choose another executable and output folder.
+- **Linux**: with the app built as above and `rune-app/target/release/kamkmdirstat` copied to the repository root, run `VERSION=1.2.3 ARCH=amd64 go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0 package -f packaging/linux/nfpm.yaml -p deb -t dist/`, and again with `-p rpm`. `ARCH` is `amd64` or `arm64`.
+- **macOS**: make and sign `KamkmDirStat.app` as the release workflow does, then run `sh packaging/macos/make-installers.sh KamkmDirStat.app 1.2.3 dist`, which writes the `.pkg` installer and the `.dmg` disk image.
 
 ## Test
 
-Run `go test ./...` and `node ui_test.cjs`. The tests use local test servers and temporary folders. The direct NTFS reader is also tested against a real NTFS image: on Linux, run `sudo sh testdata/make_ntfs_image.sh DIR` (needs `ntfs-3g`) and set `KAMKM_NTFS_IMAGE_DIR=DIR`; CI does this on every push. `KAMKM_SCAN_BENCHMARK=1` times a scan of the Windows system drive, and adding `KAMKM_SCAN_COMPARE=1` also lists its folders and compares the two. `KAMKM_DRIVE_TEST=1` (or a drive such as `C:\`) times making the folder-walk index of this PC's drives. The drive index tests check the master-file-table index, change-journal records, saving and reloading, and the background indexer's requests and pipe permissions without installing it. On Windows they also sample this PC, end a test process, and check that protected processes and reused process IDs are refused. The Linux monitor tests run the activity monitor over SSH, check its samples, end a process, and check that stale PIDs, protected processes and unprivileged cache requests are refused. Tests marked Linux verify the remote Python report against the existing tree builder, on-demand folder views, remote permission errors and cancellation, and run the streamed `find` script with zstd, gzip and no compression, plus the SFTP fallback, permission errors, progress and cancellation. They also cover SFTP latency, channel limits, agent authentication, OpenSSH config resolution and host-key rejection. `TestLiveScan` scans a real server when `SSE_LIVE_HOST` is set; it trusts the host key it is shown, so use it only with a server you already trust.
+Run `cargo test --manifest-path rune-app/Cargo.toml` for the app. For the Go reference version, run `go test ./...` and `node ui_test.cjs`. The tests use local test servers and temporary folders. The direct NTFS reader is also tested against a real NTFS image: on Linux, run `sudo sh testdata/make_ntfs_image.sh DIR` (needs `ntfs-3g`) and set `KAMKM_NTFS_IMAGE_DIR=DIR`; CI does this on every push. `KAMKM_SCAN_BENCHMARK=1` times a scan of the Windows system drive, and adding `KAMKM_SCAN_COMPARE=1` also lists its folders and compares the two. `KAMKM_DRIVE_TEST=1` (or a drive such as `C:\`) times making the folder-walk index of this PC's drives. The drive index tests check the master-file-table index, change-journal records, saving and reloading, and the background indexer's requests and pipe permissions without installing it. On Windows they also sample this PC, end a test process, and check that protected processes and reused process IDs are refused. The Linux monitor tests run the activity monitor over SSH, check its samples, end a process, and check that stale PIDs, protected processes and unprivileged cache requests are refused. Tests marked Linux verify the remote Python report against the existing tree builder, on-demand folder views, remote permission errors and cancellation, and run the streamed `find` script with zstd, gzip and no compression, plus the SFTP fallback, permission errors, progress and cancellation. They also cover SFTP latency, channel limits, agent authentication, OpenSSH config resolution and host-key rejection. `TestLiveScan` scans a real server when `SSE_LIVE_HOST` is set; it trusts the host key it is shown, so use it only with a server you already trust.

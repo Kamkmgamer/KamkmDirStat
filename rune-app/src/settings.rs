@@ -1,0 +1,423 @@
+//! The app's preferences, kept as one JSON object in `settings-rune.json` in the user's
+//! configuration folder (`<config>/KamkmDirStat`, beside the Go app's `settings.json`, whose
+//! shape differs).
+//!
+//! Saving writes a temporary file beside the old one and renames it over it, so an
+//! interrupted save leaves the previous settings intact (Go: `saveSettings`). Loading is
+//! tolerant: a value of the wrong type falls back to its default without losing the rest,
+//! a damaged theme in the list is dropped alone, and keys this version does not know are
+//! kept and written back.
+
+use crate::theme::{AppearanceMode, ThemeDef};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// The largest settings file that is read or written (Go: `settingsLimit`).
+pub const SETTINGS_LIMIT: usize = 512 << 10;
+/// The settings file's name.
+pub const SETTINGS_FILE: &str = "settings-rune.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    #[serde(default)]
+    pub mode: AppearanceMode,
+    #[serde(default = "default_theme_id")]
+    pub theme: String,
+    #[serde(default)]
+    pub custom_themes: Vec<ThemeDef>,
+    #[serde(default = "default_true")]
+    pub map_labels: bool,
+    #[serde(default = "default_split")]
+    pub split: f32,
+    #[serde(default = "default_true")]
+    pub sidebar_open: bool,
+    /// The last connection: "local" or "remote" (Go: `target`).
+    #[serde(default = "default_target")]
+    pub last_target: String,
+    #[serde(default)]
+    pub activity_layout: ActivityLayout,
+    /// The last view tab shown (such as "Activity" or "History"); empty for the default.
+    #[serde(default)]
+    pub last_tab: String,
+    /// The History chart's metric: "cpu", "memory", "gpu" or "network" (Go: `historyMetric`).
+    #[serde(default = "default_history_metric")]
+    pub history_metric: String,
+    /// Pop up first-run alerts (Go: `alertFirstRun`). Events are recorded either way.
+    #[serde(default = "default_true")]
+    pub alert_first_run: bool,
+    /// Pop up unsigned-program alerts (Go: `alertUnsigned`).
+    #[serde(default = "default_true")]
+    pub alert_unsigned: bool,
+    /// Pop up high CPU/memory/GPU alerts (Go: `alertResource`).
+    #[serde(default = "default_true")]
+    pub alert_resource: bool,
+    /// How the app last coloured the window, so the frame can match the theme before the
+    /// first frame is drawn (Go: `window`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowLook>,
+    /// Keys this version does not know, kept so a save does not drop them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// The order, visibility and sizes of the Activity sections, as the original's
+/// `activityLayout`. An empty order means the default one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActivityLayout {
+    #[serde(default)]
+    pub order: Vec<String>,
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    /// The layout version; 2 stores sizes in grid cells (Go: `v`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub v: u32,
+    /// Section sizes in grid columns and rows, by section id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sizes: BTreeMap<String, CardSize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardSize {
+    pub w: i32,
+    pub h: i32,
+}
+
+/// The window's colours (Go: `windowLook`), each `#rrggbb`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowLook {
+    pub dark: bool,
+    pub background: String,
+    pub caption: String,
+    pub text: String,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
+}
+
+fn default_theme_id() -> String {
+    "graphite".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_split() -> f32 {
+    0.44
+}
+
+fn default_target() -> String {
+    "local".to_string()
+}
+
+fn default_history_metric() -> String {
+    "cpu".to_string()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mode: AppearanceMode::System,
+            theme: default_theme_id(),
+            custom_themes: Vec::new(),
+            map_labels: true,
+            split: 0.44,
+            sidebar_open: true,
+            last_target: default_target(),
+            activity_layout: ActivityLayout::default(),
+            last_tab: String::new(),
+            history_metric: default_history_metric(),
+            alert_first_run: true,
+            alert_unsigned: true,
+            alert_resource: true,
+            window: None,
+            extra: Map::new(),
+        }
+    }
+}
+
+pub fn settings_dir() -> PathBuf {
+    // Tests press buttons that save settings; keep them away from the user's own file.
+    if cfg!(test) {
+        return std::env::temp_dir().join("kamkmdirstat-rune-tests");
+    }
+    user_config_dir().unwrap_or_else(|| PathBuf::from(".")).join("KamkmDirStat")
+}
+
+/// The per-user configuration folder, as Go's `os.UserConfigDir`: `%AppData%` on Windows (read
+/// from the environment, so both apps follow it the same way), `~/Library/Application Support`
+/// on macOS, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
+fn user_config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        if let Some(d) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(d));
+        }
+    }
+    dirs::config_dir()
+}
+
+pub fn settings_path() -> PathBuf {
+    settings_dir().join(SETTINGS_FILE)
+}
+
+/// Tests and headless screenshot runs (`KAMKM_THEME`/`KAMKM_MODE`) use default settings and
+/// never write the user's settings file.
+fn settings_isolated() -> bool {
+    cfg!(test) || std::env::var_os("KAMKM_THEME").is_some() || std::env::var_os("KAMKM_MODE").is_some()
+}
+
+/// The saved settings, or the defaults when there are none or they cannot be used.
+pub fn load_settings() -> Settings {
+    if settings_isolated() {
+        return Settings::default();
+    }
+    load_settings_from(&settings_path())
+}
+
+/// Saves the settings, ignoring failure (see [`try_save_settings`]).
+pub fn save_settings(s: &Settings) {
+    let _ = try_save_settings(s);
+}
+
+/// Saves the settings and says why it failed, if it did.
+pub fn try_save_settings(s: &Settings) -> Result<(), String> {
+    if settings_isolated() {
+        return Ok(());
+    }
+    save_settings_to(&settings_dir(), s)
+}
+
+/// Reads settings from a file: the defaults when it is missing, too large or not a JSON
+/// object, and otherwise every value that can be used (see [`parse_settings`]).
+pub fn load_settings_from(path: &Path) -> Settings {
+    match fs::read(path) {
+        Ok(bytes) => parse_settings(&bytes).unwrap_or_default(),
+        Err(_) => Settings::default(),
+    }
+}
+
+/// Reads settings tolerantly. Returns None when the text is too large or not a JSON object.
+/// A value that cannot be used is replaced by its default; in a list (such as the custom
+/// themes) only the entries that cannot be used are dropped.
+pub fn parse_settings(bytes: &[u8]) -> Option<Settings> {
+    if bytes.len() > SETTINGS_LIMIT {
+        return None;
+    }
+    let Ok(Value::Object(loaded)) = serde_json::from_slice::<Value>(bytes) else { return None };
+    // The fast path: everything is usable.
+    if let Ok(s) = serde_json::from_value::<Settings>(Value::Object(loaded.clone())) {
+        return Some(s);
+    }
+    let Ok(Value::Object(mut base)) = serde_json::to_value(Settings::default()) else {
+        return Some(Settings::default());
+    };
+    let usable = |m: &Map<String, Value>| serde_json::from_value::<Settings>(Value::Object(m.clone())).is_ok();
+    for (key, value) in loaded {
+        let mut candidate = base.clone();
+        candidate.insert(key.clone(), value.clone());
+        if usable(&candidate) {
+            base = candidate;
+            continue;
+        }
+        if let Value::Array(items) = value {
+            let mut kept = Vec::new();
+            for item in items {
+                kept.push(item);
+                candidate.insert(key.clone(), Value::Array(kept.clone()));
+                if !usable(&candidate) {
+                    kept.pop();
+                }
+            }
+            candidate.insert(key, Value::Array(kept));
+            if usable(&candidate) {
+                base = candidate;
+            }
+        }
+    }
+    serde_json::from_value(Value::Object(base)).ok()
+}
+
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Writes the settings into `dir`: a temporary file beside the old one, flushed to disk and
+/// renamed over it, so an interrupted save leaves the previous settings intact.
+pub fn save_settings_to(dir: &Path, s: &Settings) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    if json.len() > SETTINGS_LIMIT {
+        return Err("the settings are too large to save".into());
+    }
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(
+        "settings-rune-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, dir.join(SETTINGS_FILE))
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// Reads a colour written as `#rrggbb` (Go: `parseHexColor`).
+#[allow(dead_code)] // used when the window frame follows the saved look (later round)
+pub fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(hex, 16).ok()?;
+    Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+#[allow(dead_code)]
+impl WindowLook {
+    /// The background colour, when it is a valid `#rrggbb`.
+    pub fn background_rgb(&self) -> Option<(u8, u8, u8)> {
+        parse_hex_color(&self.background)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(s: &Settings) -> Value {
+        serde_json::to_value(s).unwrap()
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static N: AtomicU64 = AtomicU64::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "kds-settings-{tag}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&p);
+            Self(p.join("KamkmDirStat"))
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            if let Some(parent) = self.0.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    #[test]
+    fn save_and_load() {
+        let dir = TempDir::new("save");
+        let path = dir.0.join(SETTINGS_FILE);
+        assert_eq!(json(&load_settings_from(&path)), json(&Settings::default()), "settings before any were saved");
+        let mut s = Settings { theme: "ocean".into(), mode: AppearanceMode::Dark, ..Default::default() };
+        s.window = Some(WindowLook { dark: true, background: "#0f1012".into(), ..Default::default() });
+        s.alert_unsigned = false;
+        s.history_metric = "memory".into();
+        save_settings_to(&dir.0, &s).unwrap();
+        assert_eq!(json(&load_settings_from(&path)), json(&s));
+        let s2 = Settings { theme: "mono".into(), ..Default::default() };
+        save_settings_to(&dir.0, &s2).unwrap();
+        assert_eq!(load_settings_from(&path).theme, "mono", "after a second save");
+        let entries: Vec<String> =
+            fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries, vec![SETTINGS_FILE.to_string()], "the settings folder holds only the settings file");
+    }
+
+    #[test]
+    fn rejects_what_is_not_an_object_or_too_large() {
+        for s in ["", "null", "[]", "\"text\"", "{", "{\"a\":1} trailing"] {
+            assert!(parse_settings(s.as_bytes()).is_none(), "parsed {s:?}");
+        }
+        let big = format!("{{\"theme\":\"{}\"}}", "x".repeat(SETTINGS_LIMIT));
+        assert!(parse_settings(big.as_bytes()).is_none(), "accepted settings over the size limit");
+        let dir = TempDir::new("big");
+        let huge = Settings { theme: "x".repeat(SETTINGS_LIMIT), ..Default::default() };
+        assert!(save_settings_to(&dir.0, &huge).is_err(), "saved settings over the size limit");
+        assert!(!dir.0.join(SETTINGS_FILE).exists(), "a rejected save left settings behind");
+    }
+
+    #[test]
+    fn ignores_a_damaged_file() {
+        let dir = TempDir::new("damaged");
+        fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join(SETTINGS_FILE);
+        fs::write(&path, "{\"theme\":").unwrap();
+        assert_eq!(json(&load_settings_from(&path)), json(&Settings::default()));
+    }
+
+    #[test]
+    fn keeps_good_values_beside_bad_ones() {
+        let text = r##"{
+            "theme": "ocean",
+            "split": "wide",
+            "mapLabels": false,
+            "alertResource": 3,
+            "activityLayout": {"order": ["cpu"], "hidden": [], "v": 2, "sizes": {"cpu": {"w": 6, "h": 2}}},
+            "window": {"dark": true, "background": "#0f1012", "caption": "#16171a", "text": "#ececee"},
+            "futureOption": {"x": 1}
+        }"##;
+        let s = parse_settings(text.as_bytes()).unwrap();
+        assert_eq!(s.theme, "ocean");
+        assert_eq!(s.split, 0.44, "a value of the wrong type falls back to its default");
+        assert!(!s.map_labels);
+        assert!(s.alert_resource);
+        assert_eq!(s.activity_layout.sizes["cpu"], CardSize { w: 6, h: 2 });
+        assert_eq!(s.window.as_ref().unwrap().background_rgb(), Some((0x0f, 0x10, 0x12)));
+        assert_eq!(s.extra["futureOption"], serde_json::json!({"x": 1}));
+        // Unknown keys survive a save.
+        let dir = TempDir::new("extra");
+        save_settings_to(&dir.0, &s).unwrap();
+        let again = load_settings_from(&dir.0.join(SETTINGS_FILE));
+        assert_eq!(again.extra["futureOption"], serde_json::json!({"x": 1}));
+    }
+
+    #[test]
+    fn drops_only_the_damaged_theme() {
+        let good = serde_json::to_value(crate::theme::built_in_themes()[0].clone()).unwrap();
+        let text = serde_json::json!({"theme": "x", "customThemes": [good.clone(), {"id": 5}, good]}).to_string();
+        let s = parse_settings(text.as_bytes()).unwrap();
+        assert_eq!(s.custom_themes.len(), 2);
+        assert_eq!(s.theme, "x");
+    }
+
+    #[test]
+    fn older_files_load_with_new_defaults() {
+        let s = parse_settings(br#"{"theme":"mono","sidebarOpen":false}"#).unwrap();
+        assert!(!s.sidebar_open);
+        assert!(s.alert_first_run && s.alert_unsigned && s.alert_resource);
+        assert_eq!(s.history_metric, "cpu");
+        assert_eq!(s.last_target, "local");
+        assert!(s.window.is_none());
+    }
+
+    #[test]
+    fn hex_colors() {
+        assert_eq!(parse_hex_color("#0F10a2"), Some((0x0f, 0x10, 0xa2)));
+        for s in ["", "#fff", "0f1012", "#0f101", "#0f10123", "#0g1012", "#+f1012", "rgb(1,2,3)"] {
+            assert_eq!(parse_hex_color(s), None, "parsed {s:?}");
+        }
+    }
+}

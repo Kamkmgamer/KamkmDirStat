@@ -3,6 +3,7 @@
 /*.test
 /scan-tests-*
 /old-builds/
+/dist/
 
 # Local remote-build bookkeeping and scan output
 /remote-test-*
@@ -15,3 +16,4 @@
 
 # Native server scanner builds made by go run ./tools/buildhelper
 /helperbin/*.gz
+.intersects-out/

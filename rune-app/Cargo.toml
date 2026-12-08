@@ -1,0 +1,93 @@
+[package]
+name = "kamkmdirstat-rune"
+version = "0.1.0"
+edition = "2024"
+description = "KamkmDirStat ported to Rust + Rune native GPU UI"
+build = "build.rs"
+
+[[bin]]
+name = "kamkmdirstat"
+path = "src/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e", features = ["native-file-dialog"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sysinfo = "0.33"
+rayon = "1.10"
+trash = "5.2"
+open = "5.3"
+dirs = "6.0"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.11"
+flate2 = "1.1"
+russh = { version = "0.66.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4.0.0"
+ring = "0.17.14"
+data-encoding = "2.11.1"
+bytes = "1"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+ruzstd = "0.8.1"
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+rand = "0.10.4"
+futures = "0.3.34"
+tokio = { version = "1.54.1", features = ["process"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.170"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_Security_WinTrust",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Com",
+    "Win32_UI_Shell_Common",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
+
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }

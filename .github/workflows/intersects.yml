@@ -1,0 +1,112 @@
+# Added by intersects. Runs your project on a real machine: Windows by default (windows-latest),
+# or macOS (macos-15) or Linux (ubuntu-24.04) when the agent asks for one. The OS is in the branch name.
+# It only runs when the intersects CLI pushes one of its temporary branches, which happens when an
+# AI agent asks to test on a GitHub runner. It never runs on its own (no pull-request, scheduled or manual runs),
+# so it only uses Actions minutes when an agent needs them.
+# - Pushes to intersects/run-<os>-* run a one-shot check and upload a report (<os> is windows, macos or linux).
+# - Pushes to intersects/session-windows-* start a live session an AI agent drives (build, launch, click, type).
+#   Live sessions on macOS and Linux are not available yet.
+# Every job stops after 10 minutes; live sessions end after 3 idle minutes or 8 minutes in total.
+name: intersects
+on:
+  push:
+    branches: ['intersects/run-**', 'intersects/session-**']
+permissions:
+  contents: read
+  statuses: write # lets a live session tell the agent where to connect
+concurrency:
+  group: intersects-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    # The OS comes from the branch name: intersects/run-macos-..., intersects/run-linux-..., otherwise Windows.
+    runs-on: ${{ (startsWith(github.ref, 'refs/heads/intersects/run-macos-') || startsWith(github.ref, 'refs/heads/intersects/session-macos-')) && 'macos-15' || (startsWith(github.ref, 'refs/heads/intersects/run-linux-') || startsWith(github.ref, 'refs/heads/intersects/session-linux-')) && 'ubuntu-24.04' || 'windows-latest' }}
+    timeout-minutes: 10 # must match JOB_TIMEOUT_MINUTES in src/budget.rs; on your own runner, raise it together with INTERSECTS_JOB_MINUTES
+    env:
+      INTERSECTS_JOB_MINUTES: 10 # work stops 1 minute before this, so the report is saved
+    steps:
+      - name: Note the start time (work stops in time to save the report) and the tool file name
+        shell: pwsh # PowerShell 7 is on all three runner images
+        run: |
+          # Your own runner is chosen by labels, not the branch name: stop if it is the wrong OS.
+          $want = if ($env:GITHUB_REF -match '^refs/heads/intersects/(run|session)-macos-') { 'macOS' } elseif ($env:GITHUB_REF -match '^refs/heads/intersects/(run|session)-linux-') { 'Linux' } else { 'Windows' }
+          if ($env:RUNNER_OS -ne $want) {
+            Write-Error "This check asked for $want, but the runner its labels picked runs $($env:RUNNER_OS). Fix the runner labels (--runner or runners in intersects.json)."
+            exit 1
+          }
+          "INTERSECTS_JOB_STARTED=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" >> $env:GITHUB_ENV
+          $name = if ($IsWindows) { 'intersects.exe' } else { 'intersects' }
+          "INTERSECTS_EXE=$(Join-Path $env:RUNNER_TEMP $name)" >> $env:GITHUB_ENV
+          "INTERSECTS_EXE_NAME=$name" >> $env:GITHUB_ENV
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        if: hashFiles('.nvmrc', '.node-version', 'package.json') != ''
+        with:
+          node-version: 22 # used when the project names no version: the next step then installs nothing
+          # On by default, it looks for pnpm's cache folder before the check's setup has
+          # enabled pnpm through corepack, and the job fails.
+          package-manager-cache: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        if: hashFiles('.nvmrc', '.node-version', 'package.json') != ''
+        with:
+          # package.json means its volta.node, then its engines.node.
+          node-version-file: ${{ hashFiles('.nvmrc') != '' && '.nvmrc' || hashFiles('.node-version') != '' && '.node-version' || 'package.json' }}
+          package-manager-cache: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: hashFiles('.intersects/tool/Cargo.toml') != ''
+        with:
+          path: ${{ runner.temp }}/wct
+          key: intersects-tool-${{ runner.os }}-${{ hashFiles('.intersects/tool/**') }}
+      - name: Get the intersects tool
+        shell: pwsh
+        run: |
+          # The CLI ships a prebuilt tool for this runner's OS. Only a development build of the CLI
+          # ships the tool's source instead, which is built here.
+          $bin = ".intersects/bin/$env:INTERSECTS_EXE_NAME"
+          if (Test-Path $bin) {
+            Copy-Item $bin $env:INTERSECTS_EXE
+            if (-not $IsWindows) { chmod +x $env:INTERSECTS_EXE }
+          } elseif (Test-Path .intersects/tool/Cargo.toml) {
+            cargo build --profile runner --locked --manifest-path .intersects/tool/Cargo.toml --target-dir "$env:RUNNER_TEMP/wct"
+            Copy-Item (Join-Path $env:RUNNER_TEMP "wct/runner/$env:INTERSECTS_EXE_NAME") $env:INTERSECTS_EXE
+            if (-not $IsWindows) { chmod +x $env:INTERSECTS_EXE }
+          } else {
+            Write-Error "The intersects tool isn't in this commit. Start checks with the intersects CLI, or commit it with: intersects init --vendor"
+            exit 1
+          }
+      - name: One-shot check
+        if: ${{ !startsWith(github.ref, 'refs/heads/intersects/session-') }}
+        shell: pwsh
+        run: '& $env:INTERSECTS_EXE check --ci'
+      - name: Live sessions need Windows
+        if: ${{ startsWith(github.ref, 'refs/heads/intersects/session-') && runner.os != 'Windows' }}
+        shell: pwsh
+        run: |
+          Write-Error "Live sessions on GitHub's macOS and Linux runners are not available yet. Start a Windows session instead."
+          exit 1
+      - name: Live session for an AI agent
+        if: ${{ startsWith(github.ref, 'refs/heads/intersects/session-') && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          Invoke-WebRequest https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe -OutFile "$env:RUNNER_TEMP/cloudflared.exe"
+          $env:INTERSECTS_CLOUDFLARED = "$env:RUNNER_TEMP/cloudflared.exe"
+          & $env:INTERSECTS_EXE driver --tunnel --setup --idle-minutes 3 --max-minutes 8
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        if: always()
+        with:
+          name: intersects-report
+          path: .intersects-out/
+          if-no-files-found: ignore
+          include-hidden-files: true # the report folder is .intersects-out
+          retention-days: 7
+      - name: Clean up on your own runner
+        # A self-hosted runner keeps the workspace between jobs, and other workflows on it could read it.
+        if: always() && runner.environment == 'self-hosted'
+        shell: pwsh
+        run: |
+          Set-Location $env:GITHUB_WORKSPACE
+          Get-ChildItem -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
