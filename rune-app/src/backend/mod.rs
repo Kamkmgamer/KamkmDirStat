@@ -2,6 +2,7 @@ pub mod cleanup;
 pub mod cleanup_rules;
 pub mod delete;
 pub mod drives;
+pub mod driveindex;
 pub mod fslist;
 pub mod history;
 pub mod monitor;

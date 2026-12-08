@@ -44,6 +44,9 @@ fn demo_scene(s: &mut AppState, tab: ViewTab) {
 }
 
 fn main() {
+    if backend::driveindex::handle_service_command(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return;
+    }
     let spec = AppSpec::<AppState> {
         scenes: &[
             ("default", |s| snap_overrides(s)),
