@@ -526,7 +526,7 @@ impl<'a> Finder<'a> {
         if let Some((_, p)) = self.roots.iter().find(|(r, _)| *r == n) {
             return p.clone();
         }
-        clean_path(&self.t.nodes[n].full_path)
+        clean_path(&self.t.path_of(n))
     }
 
     /// Finds the folders matching a slash-separated pattern under the user's folder. A
@@ -580,7 +580,7 @@ impl<'a> Finder<'a> {
         t.node_id = Some(n);
         t.files = if node.is_dir { node.files } else { 1 };
         if matches!(kind, TargetKind::RemoveContents | TargetKind::EmptyBin) {
-            t.children = self.kids(n).map(|c| (c, clean_path(&self.t.nodes[c].full_path))).collect();
+            t.children = self.kids(n).map(|c| (c, clean_path(&self.t.path_of(c)))).collect();
         }
         t
     }

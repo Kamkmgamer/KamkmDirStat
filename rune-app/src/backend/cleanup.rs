@@ -242,14 +242,14 @@ pub fn check_removable(tree: &ScanTree, id: usize) -> Result<(), String> {
     if !tree.is_local {
         return Err(REMOTE_REFUSED.into());
     }
-    let node = match tree.nodes.get(id) {
-        Some(n) if !n.deleted => n,
-        _ => return Err("That item is not in the scan results.".into()),
-    };
-    if node.full_path.is_empty() {
+    if !tree.nodes.get(id).is_some_and(|n| !n.deleted) {
+        return Err("That item is not in the scan results.".into());
+    }
+    let path = tree.path_of(id);
+    if path.is_empty() {
         return Err("Choose a file or folder inside the scan to delete.".into());
     }
-    check_removable_path(&scan_roots(tree), &clean_path(&node.full_path))
+    check_removable_path(&scan_roots(tree), &clean_path(&path))
 }
 
 /// Refuses anything outside the scanned folders, the scanned folders and drives themselves,
@@ -866,7 +866,7 @@ pub fn apply_removed(tree: &mut ScanTree, removed: &[RemovedNode]) -> usize {
         let ok = tree
             .nodes
             .get(r.node_id)
-            .is_some_and(|node| !node.deleted && r.node_id != tree.root && same_path(&node.full_path, &r.path));
+            .is_some_and(|node| !node.deleted && r.node_id != tree.root && same_path(&tree.path_of(r.node_id), &r.path));
         if ok {
             tree.mark_deleted(r.node_id);
             n += 1;

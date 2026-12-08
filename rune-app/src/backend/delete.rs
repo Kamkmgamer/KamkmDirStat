@@ -64,7 +64,7 @@ pub fn prepare_delete(tree: &ScanTree, ids: &[usize]) -> Result<DeleteJob, Strin
         items.push(DeleteItem {
             node_id: Some(id),
             name: n.name.clone(),
-            path: clean_path(&n.full_path),
+            path: clean_path(&tree.path_of(id)),
             size: n.size,
             files: if n.is_dir { n.files } else { 1 },
             is_dir: n.is_dir,

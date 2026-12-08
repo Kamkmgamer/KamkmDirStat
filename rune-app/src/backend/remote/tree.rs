@@ -130,7 +130,11 @@ impl Live {
             }
         }
         t.nodes[0].full_path = t.nodes[0].name.clone();
+        // Only folders keep their path (see `ScanTree::path_of`).
         for i in 1..t.nodes.len() {
+            if !t.nodes[i].is_dir {
+                continue;
+            }
             let parent = t.nodes[i].parent.unwrap_or(0);
             let base = &t.nodes[parent].full_path;
             let full = if base.ends_with('/') { format!("{base}{}", t.nodes[i].name) } else { format!("{base}/{}", t.nodes[i].name) };

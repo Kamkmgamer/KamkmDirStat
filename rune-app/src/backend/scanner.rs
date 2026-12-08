@@ -478,7 +478,8 @@ fn add_entries(
         .iter()
         .map(|e| {
             let name = e.name.to_string_lossy().into_owned();
-            let path = ntfs::join_path(dir, sep, &name);
+            // Only folders keep their path (see `ScanTree::path_of`).
+            let path = if e.kind == Kind::Dir { ntfs::join_path(dir, sep, &name) } else { String::new() };
             (name, path)
         })
         .collect();
@@ -703,9 +704,9 @@ mod tests {
         for e in &view.entries {
             assert!(e.name != "loop" && e.name != "junction", "link {} was listed", e.name);
         }
-        let y = r.tree.nodes.iter().find(|n| n.name == "y.bin").unwrap();
+        let y = r.tree.nodes.iter().position(|n| n.name == "y.bin").unwrap();
         let want_path = dir.0.join("big").join("nested").join("deeper").join("x").join("y.bin");
-        assert_eq!(PathBuf::from(&y.full_path), want_path);
+        assert_eq!(PathBuf::from(r.tree.path_of(y)), want_path);
         assert_eq!(r.tree.source_note, ScanMode::Local.footer_note());
     }
 

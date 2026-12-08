@@ -21,6 +21,8 @@ pub struct Node {
     pub id: usize,
     pub parent: Option<usize>,
     pub name: String,
+    /// Folders only (empty for files and for a root that is not a real folder): files are
+    /// most of a scan, so their paths are worked out when needed ([`ScanTree::path_of`]).
     pub full_path: String,
     pub size: u64,
     pub files: usize,
@@ -122,7 +124,9 @@ impl ScanTree {
             id,
             parent: Some(parent),
             name,
-            full_path,
+            // A file's path is its folder's path and its name; storing it for every file
+            // would hold the folder paths again and again.
+            full_path: if is_dir { full_path } else { String::new() },
             size,
             files: if is_dir { 0 } else { 1 },
             is_dir,
@@ -132,6 +136,19 @@ impl ScanTree {
         });
         self.nodes[parent].children.push(id);
         id
+    }
+
+    /// The full path of node `id`: a folder's stored path, or a file's folder path joined with
+    /// its name. Empty for a root that is not a real folder (several scanned drives).
+    pub fn path_of(&self, id: usize) -> String {
+        let n = &self.nodes[id];
+        if !n.full_path.is_empty() || n.is_dir {
+            return n.full_path.clone();
+        }
+        match n.parent {
+            Some(p) => crate::backend::ntfs::join_path(&self.nodes[p].full_path, self.separator, &n.name),
+            None => String::new(),
+        }
     }
 
     /// Recomputes folder sizes, file counts, and sorts every folder's children largest-first.
@@ -245,7 +262,7 @@ impl ScanTree {
             entries.push(ViewEntry {
                 id: c.id,
                 name: c.name.clone(),
-                full_path: c.full_path.clone(),
+                full_path: self.path_of(cid),
                 size: c.size,
                 is_dir: c.is_dir,
                 files: c.files,

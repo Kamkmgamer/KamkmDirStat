@@ -330,8 +330,8 @@ fn whole_volume_in_memory() {
     assert_eq!(dirs, ["Package_for_RollupFix", "docs", "docs/outer", "docs/outer/inner"]);
     assert_eq!(t.nodes[t.root].size, want_files.values().sum::<u64>());
     // Full paths are built under the drive root.
-    let deep = t.nodes.iter().find(|n| n.name == "deep.txt").unwrap();
-    assert_eq!(deep.full_path, r"D:\docs\outer\inner\deep.txt");
+    let deep = t.nodes.iter().position(|n| n.name == "deep.txt").unwrap();
+    assert_eq!(t.path_of(deep), r"D:\docs\outer\inner\deep.txt");
 }
 
 #[test]

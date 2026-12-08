@@ -129,10 +129,11 @@ pub fn copy_path_text(tree: &ScanTree, id: usize) -> Result<String, String> {
 }
 
 fn item(tree: &ScanTree, id: usize) -> Result<OpenStatus, String> {
+    let path = if id < tree.nodes.len() { tree.path_of(id) } else { String::new() };
     match tree.nodes.get(id) {
-        Some(n) if !n.deleted && !n.full_path.is_empty() => Ok(OpenStatus {
+        Some(n) if !n.deleted && !path.is_empty() => Ok(OpenStatus {
             name: n.name.clone(),
-            path: if tree.is_local { crate::backend::cleanup::clean_path(&n.full_path) } else { n.full_path.clone() },
+            path: if tree.is_local { crate::backend::cleanup::clean_path(&path) } else { path.clone() },
             size: n.size,
             is_dir: n.is_dir,
             ..Default::default()

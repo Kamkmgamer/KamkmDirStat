@@ -94,8 +94,8 @@ pub fn add_mft_to_tree(idx: &Index, t: &mut ScanTree, top: usize, root: u32) -> 
             continue;
         }
         if let Some(node) = resolve(t, parent) {
-            let path = join_path(&t.nodes[node].full_path, sep, &e.name);
-            t.add_node(node, e.name.clone(), path, e.size.max(0) as u64, false, false);
+            // Files keep no path of their own (see `ScanTree::path_of`).
+            t.add_node(node, e.name.clone(), String::new(), e.size.max(0) as u64, false, false);
             files += 1;
         }
     }

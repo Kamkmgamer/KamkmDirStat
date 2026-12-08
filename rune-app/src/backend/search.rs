@@ -1206,7 +1206,7 @@ pub fn search_tree(
                 id: node.id,
                 parent_id: node.parent.unwrap_or(root),
                 name: node.name.clone(),
-                full_path: node.full_path.clone(),
+                full_path: tree.path_of(c.entry as usize),
                 size: node.size,
                 is_dir: node.is_dir,
                 score: c.score,
