@@ -1,0 +1,159 @@
+# KamkmDirStat
+
+A desktop app for Windows, Linux and macOS that shows what is using the disk, in the style of WinDirStat: a size-ordered folder list and a cushion treemap coloured by file type. It works on this computer or on an SSH server. It can also monitor CPU, memory, GPU, network and processes live, and end processes.
+
+## Run
+
+Download the package for your system from the [releases page](https://github.com/Kamkmgamer/KamkmDirStat/releases).
+
+- **Windows** 10 or 11 (x64): run `KamkmDirStat-windows-x64-setup.exe`. The wizard installs the app for you alone, or for all users after administrator approval, adds it to the Start menu and, if you choose, the desktop, and adds an uninstaller to **Settings > Apps**. Uninstalling offers to remove the background indexer and to delete your settings, history and saved scans. To run without installing, download `KamkmDirStat.exe` instead. Windows OpenSSH is needed only for SSH servers. The installer is not code-signed, so SmartScreen may warn before it runs: choose **More info**, then **Run anyway**.
+- **Linux** (x64 or ARM64): on Debian, Ubuntu 22.04 or newer and their derivatives, open `KamkmDirStat-linux-*.deb` with your software installer or run `sudo apt install ./KamkmDirStat-linux-x64.deb`. On Fedora, openSUSE and other RPM distributions, use `KamkmDirStat-linux-*.rpm` (`sudo dnf install ./KamkmDirStat-linux-x64.rpm`). Both install the keyboard and Wayland libraries the app needs, a Vulkan driver when one is available, and Python 3, which monitoring this computer uses, and add KamkmDirStat to the applications menu. On other distributions, unpack `KamkmDirStat-linux-*.tar.gz` and run `./kamkmdirstat`; `INSTALL.txt` in the package lists the libraries and explains how to add it to the applications menu. Without a Vulkan driver the app draws in software.
+- **macOS** 11 or newer (Apple Silicon and Intel): open `KamkmDirStat-macos-universal.pkg` and follow the installer, which puts KamkmDirStat in Applications. Or open `KamkmDirStat-macos-universal.dmg` and drag the app to Applications. Neither is notarized, so the first time macOS blocks it: open **System Settings > Privacy & Security** and choose **Open Anyway**. With the installer this is needed only for the installer itself; an app dragged from the disk image needs it once too, or run `xattr -dr com.apple.quarantine /Applications/KamkmDirStat.app`.
+
+On Linux and macOS the local choice is called **This computer** and **This Mac**; the steps below apply the same way.
+
+**This PC** and **SSH server** are two tabs rather than a choice between two machines. This PC is monitored from the moment the app starts, and connecting to a server adds a second monitor beside it. Switching tabs only changes what is shown: the machine you are not looking at keeps monitoring, keeps recording its history and keeps its scan, and is as you left it when you switch back.
+
+### This PC
+
+Choose **This PC**, then under **Open** choose the disk usage scan, the live activity monitor, or both. Tick one, some or all drives, or enter one folder to scan instead. Fixed drives are ticked at first; removable, network and optical drives are not. Nothing leaves the computer. Scanning or monitoring this PC happens beside anything already running on a server.
+
+Local sizes are file sizes, as in Explorer. Junctions, symbolic links and volumes mounted in a folder are not followed, so nothing is counted twice through them.
+
+**Run as administrator for fast scans of whole NTFS drives.** **Restart as administrator**, under **Scan**, opens the app again with administrator rights after Windows asks for approval; results in the current window are closed. The app then reads the drive's master file table (MFT) directly in large sequential reads instead of opening every folder. On a test system drive with 3.5 million files this took about 10 seconds, against about 75 seconds listing folders. Reading the table also sees folders that are closed even to administrators, such as `System Volume Information`, and counts each hard-linked file once, at its first name, so totals are close to the drive's used space. The footer says "read from the NTFS file table" when this was used.
+
+Without administrator rights, for folders rather than whole drives, and for other file systems, the app lists folders instead and says how to get the faster scan. Listing counts hard-linked files at each of their names, so a whole system drive can total more than its used space, mostly because of `C:\Windows\WinSxS`, and folders Windows does not let you read are marked incomplete.
+
+### SSH server
+
+Choose **SSH server**. Enter an SSH config alias or hostname and an absolute remote path. Leave the username and port blank to use the values from your SSH config. The default authentication mode uses keys loaded in the SSH agent and unencrypted `IdentityFile` keys from your config. You can also choose password or a specific private key with its passphrase.
+
+Connecting does not stop this PC's monitor and does not discard its scan. Each machine keeps its own monitor, its own history, its own scan and its own folder; switching tabs brings the other one back as it was.
+
+Under **Open**, choose the disk usage scan, the live activity monitor, or both. Select **Connect**. A server whose host key you already trust, in `~/.ssh/known_hosts` or through **Always trust**, connects at once. Otherwise the app asks first: **Trust once** connects this time, and **Always trust** also saves the key, with the host name hashed, in `known_hosts` beside the app settings. If a server presents a different key from the one trusted, the app warns before connecting. Credentials are not saved and an agent never signs an authentication request until after the host key is checked.
+
+The report appears when the remote scan is complete. Click a folder in the list or the map to open it, use the path at the top to go back up, and hover over the map to see what each block is. Switch back to **This PC** at any time: the server scan, and the server monitor, carry on in the background.
+
+### Map, search and opening files
+
+The storage map labels each folder with a band across its top, such as `Users\ (120.8 GB)`, and puts its contents below; large files show their names too. **Names** in the map's title bar turns the labels off. Click a block to open its folder. The arrows in the map's title bar go **Back**, **Forward** and **Up** a folder. Alt+Left and Alt+Right, Alt+click and Alt+right-click, and the mouse's back and forward buttons go back and forward too, and Backspace or Alt+Up goes up.
+
+The folder list, the map, the search results and opening files all belong to the tab selected in the panel on the left, so browsing the server's folders leaves this PC's scan untouched, and the other way round.
+
+Double-click a file in the list or the map to open it with its usual program, or right-click for **Open with…** (Windows), **Show in Explorer** (Finder, or the file manager) and **Copy path**. Programs and scripts, such as `.exe`, `.bat` or `.sh` files, are run only after you confirm. On an SSH server, pictures, videos and music can be opened too: after you confirm, the file is copied over SFTP to a temporary folder on this computer and opened there. Other server files stay on the server.
+
+Type in the search box, or press Ctrl+F, to search every file and folder in the scan. Matching is fuzzy: the letters you type must appear in order, so `pkgjsn` finds `pnpmPkgJson.ts`, and whole words and word starts rank first. Several words must all match. **All**, **Folders**, **Images**, **Videos**, **Audio**, **Documents** and **Archives** narrow the list, as does the list of extensions, largest first. With nothing typed, the largest files are listed. Double-click a result to open it, or use the arrow at its end to show it in its folder. Esc returns to the folder list.
+
+Searching a scan of a million files takes well under a tenth of a second. The search index is kept on disk with the scan and leaves memory when you stop searching. On SSH servers the scan itself is searched on the server, so only the results cross the network.
+
+### Deleting files and cleaning up
+
+In a finished scan of this PC, right-click a file or folder for **Move to Recycle Bin** (Trash on macOS and Linux) or **Delete permanently**, or select its row and press Delete (Shift+Delete for permanently). The app asks first. What is deleted leaves the list, the map and search results straight away, and the folders above it shrink, without scanning again. A scanned drive or folder itself, anything reached through a junction or link, and files on SSH servers are never deleted.
+
+**Clean up**, beside the search box, lists what the scan holds that programs download or build again, sized and grouped, in place of the folder list:
+
+- `node_modules`, Rust `target` folders, `.next`, `.nuxt`, `.svelte-kit`, `.turbo`, `.parcel-cache` and `.angular` folders, and Python virtual environments, in projects anywhere in the scan except programs' and the system's own folders
+- Worktrees of T3 Code, Codex, Cursor, Conductor, Claude Code and other coding agents that have no changes, are on a branch and were not used for 3 days (their branches stay), and worktrees whose repository no longer lists them
+- Package caches (npm, pnpm, Yarn, bun, Go, Cargo, uv, pip, Gradle, Maven, NuGet, Deno, Composer, pub, Homebrew, CocoaPods, Electron), build and editor caches (Go, Bazel, ccache, sccache, JetBrains, VS Code, TypeScript), Xcode data and Android emulators that are not running, browser caches and browsers downloaded for tests, and downloaded AI models (Hugging Face, Ollama, LM Studio, PyTorch)
+- Temporary files, crash dumps, installers in Downloads unchanged for 30 days, Docker's build cache and unused images (never volumes or containers), and the Recycle Bin
+
+Caches are looked for in your user folder, so scan the drive or folder that holds it to see them. Choose items, or **Recommended** for everything without a warning, then **Clear**. Cleared items are deleted permanently rather than moved to the Recycle Bin, since that would free nothing. Expand an item to see each folder and show it in Explorer.
+
+### Searching every drive (Windows)
+
+The search box also searches every drive in and plugged into this PC, without a scan: with no scan open it searches all drives, and after a scan **This scan** and **All drives** switch between the two. Each drive gets an index of every file and folder name, which is saved and reused, so it is made only once. The bar under the filters shows each drive's index:
+
+- **live**: the app runs as administrator, so the index of an NTFS drive is read straight from its file table (seconds, even for millions of files) and then kept current from the drive's change journal. Files created, renamed, moved or deleted show up within a second, also after the app was closed for a while.
+- **read … ago**: without administrator rights, or on drives that are not NTFS, the index is made by reading every folder, like a scan. It is read again after a day, or when you click **Refresh**. A drive's first index can be searched while it is being made.
+
+**Restart as administrator** turns snapshots into live indexes for as long as the window is open. **Set up background indexer** does so permanently: after Windows asks for administrator approval, the app is copied to `Program Files\KamkmDirStat Index` and runs as a Windows service under the system account. The service keeps live indexes of every drive and answers searches over a named pipe that only you and administrators can open, so the app searches instantly without administrator rights. Because it reads drives directly, its results include the names of files in every account's folders on this PC. Its indexes are kept in the system account's own folder, which other users cannot open. **Update background indexer** appears when the app has changed since it was set up, and **Remove background indexer** deletes the service, its copy and its indexes.
+
+The app's own indexes are kept in `%LOCALAPPDATA%\KamkmDirStat\drives` and leave memory five minutes after the last search. An index takes about 20 bytes plus the name per file, roughly 150 MB for a drive with four million files.
+
+## Activity monitor
+
+The **Activity** tab (Ctrl+2) shows CPU, memory, GPU and network use, updated every second, with the last minute drawn as a line. Below are per-core CPU use, a memory breakdown (used, cache and free, plus swap), each GPU, each network interface, and the busiest processes by CPU and memory. Filter the process list or sort it by any column. One machine is shown at a time, chosen by the tab in the panel on the left; the other one keeps being monitored out of sight.
+
+On this PC the monitor uses the same system information as Task Manager. Memory is split into in use, standby (cached file data) and free, with the commit charge below. GPU use comes from the Windows GPU performance counters, which cover NVIDIA, AMD and Intel graphics; `nvidia-smi` adds temperature and power when installed. Process memory is the private working set, as in Task Manager.
+
+On an SSH server, the monitor runs Python 3 over its own SSH connection and reads `/proc`, so it needs a Linux server. GPUs are read with `nvidia-smi` for NVIDIA cards and from sysfs for AMD cards. Nothing is installed or written to disk.
+
+The monitor stops when you select **Stop monitoring**, start again, or exit the app. On Windows, closing the window hides it in the notification area and monitoring and history keep running; click the icon to bring the window back, or right-click it and choose **Exit** to quit. Starting the app again while it runs in the background reopens the existing window. Switching between **This PC** and **SSH server** does not stop either monitor: both keep sampling, both keep their own history and their own process list, and the numbers are waiting when you switch back.
+
+Select **Customize** (the layout icon) to change the layout. Drag a section by its handle to move it, or drag any edge or corner to resize it on a grid of 12 columns. The other sections adjust so no gaps are left: those in the same row shrink or widen, sections that no longer fit move to a row of their own, and a section taller than its neighbours has the next sections stack up beside it. Dragging an edge past the opposite one grows the section the other way. Hold Shift while resizing to change only that section. From the keyboard, the arrow keys move the focused section's handle and Shift with the arrow keys resizes it. Hidden sections are listed in the bar at the top, and **Reset** restores the default. The layout is saved with the other settings.
+
+On this PC, what you can change depends on whether the app runs as administrator:
+
+- **Any user** can end their own processes. **End** asks the program's windows to close, as Task Manager's End task does, so it can save its work; programs without a window must be force-ended. **Force end** stops the process immediately.
+- **As administrator** you can also end other users' processes and **Free cache**, which writes modified memory to disk and clears the standby list. Windows frees standby memory by itself whenever programs need it, so this is rarely needed. Select **Restart as administrator** on the Activity tab to reopen the app with administrator rights; current results are not kept.
+- Windows' own critical processes, and the processes running this app and its window, cannot be ended.
+
+On an SSH server, what you can change depends on the account:
+
+- **Any account** can end its own processes. **End** sends SIGTERM so the program can save its work; **Force end** sends SIGKILL.
+- **root, or a sudo user**, can also end other users' processes and **Free cache**, which writes pending data to disk and clears the page cache (`drop_caches`). Linux frees cache by itself when programs need memory, so this is rarely needed.
+- If sudo needs a password, the app asks for it each time and passes it to `sudo` on the server for that action only. It is never saved. Sudo access is detected only for members of the `sudo`, `wheel` or `admin` groups, so that ordinary accounts do not cause sudo to report "not in sudoers".
+
+Every action asks for confirmation. On servers, init, kernel threads and the processes running the monitor session cannot be ended. A process is only ended if its start time still matches, so a PID reused by a new process is left alone.
+
+## Appearance
+
+Select the half-filled circle in the title bar, or press Ctrl+comma, to choose a theme and whether the app is light, dark or follows the system. Graphite is the default; Mono, Grove, Ocean, Ember and Iris are built in. On Windows the title bar takes the theme's colours too (Windows 10 only switches between light and dark).
+
+**New theme** starts from the current one. Pick a background for light and dark and an accent colour; the app works out every other colour from them, keeping text readable against each background. **Export** shows the theme as a file you can copy or save to your Downloads folder, and **Import** reads one back. Theme files use the same format as T3 Code's, so T3 Code themes can be imported; colours this app does not use are skipped.
+
+The theme, custom themes and the layout (This PC or SSH server, the connection panel and the list and map split) are saved in `settings.json` in a `KamkmDirStat` folder in the user's configuration folder: `%AppData%` on Windows, `~/.config` on Linux and `~/Library/Application Support` on macOS.
+
+## How scanning works
+
+The app runs the scan and calculates folder totals on the remote machine.
+
+**Fast server scan** (on by default) uses a small native scanner on Linux servers (x64 and ARM64). The first scan stores it, about 1 MB compressed, in `~/.cache/kamkmdirstat` (or `$XDG_CACHE_HOME/kamkmdirstat`), checked against its SHA-256 checksum; later scans reuse it, and a new version of the app replaces it. It reads folders on every processor core, which on test servers with 1.7 to 2.2 million files took about 3 seconds instead of 24 to 30. Turn the switch off to keep anything from being stored, or delete that folder to remove it. When the scanner cannot be used, because the server is not a Linux x64 or ARM64 machine, has no home folder, or does not allow programs to run from it (a `noexec` mount), the app uses the standard scan and remembers that server for the rest of the session.
+
+The standard scan uses GNU `find` and Python 3 through the SSH session; nothing is installed and no scan files are written to disk. Progress counts are sent during the scan. When it finishes, the server sends a compressed overview rather than downloading the complete file list. Clicking a folder retrieves that folder's finished report from the same scan, without rescanning it.
+
+A test scan of roughly 560,000 files completed in about 6 seconds and downloaded about 38 KB for the overview. Performance depends on the server and network. The detailed tree remains in memory on the server until the app closes or the server is scanned again; scanning this PC does not replace it. Keep the SSH connection open to browse folders that have not been loaded yet. Recently loaded views remain cached locally if the connection closes.
+
+Sizes are disk usage, as reported by `du`. Hard-linked files are counted once and symbolic links are not followed or counted.
+
+**Stay on this file system** (on by default) works like `du -x`: other mounts such as `/proc`, `/sys`, `/dev`, `/boot` and network shares are not scanned. Scan a mount point directly to see it. When the scanned folder is the root of a file system, the app shows an estimated percentage from the file system's inode count.
+
+If Python 3 is unavailable, the app falls back to streaming a compressed `find` listing and calculating the tree locally. That fallback shows partial results while it runs. If the account cannot run commands (for example, an SFTP-only account) or the server lacks GNU `find`, it falls back to listing folders over SFTP. That is much slower on distant servers because each folder needs several network round trips. In that mode, sizes are file sizes rather than disk usage, and only `/proc`, `/sys` and `/dev` are skipped when scanning `/`.
+
+Folders the account cannot read are marked incomplete and counted in the status line. Use an account that can read them, such as root, for complete totals. File contents are never read. You can cancel a scan. A remote scan publishes its report only after completion, so cancelling it does not download partial results; streamed and SFTP fallbacks retain their partial results.
+
+OpenSSH resolves the config through `ssh -G`, including `Host`, `Match`, and `Include` rules. The app uses the resolved host, user, port, identity files, `IdentitiesOnly`, and `IdentityAgent`. Other SSH settings are not generally supported; connections requiring `ProxyJump` or `ProxyCommand` are rejected with an error. Encrypted keys must be loaded into the agent or selected manually with a passphrase. On Windows the default agent is the OpenSSH agent service; if it is stopped, start it and add your key with `ssh-add`, or use an unencrypted identity file or manual login. Known-host persistence is not yet supported.
+
+## Build
+
+The app is written in Rust and lives in `rune-app/`; it draws its window with the [Rune](https://github.com/anomalyco/rune) GPU toolkit. Install a current stable Rust toolchain with [rustup](https://rustup.rs). Pushing a version tag such as `v0.3.0` runs the release workflow, which builds every package and attaches them to a draft release.
+
+First build the native server scanner, which the app embeds; it is written in Go, so install the Go version specified in `go.mod`. Without it the app uses the standard server scan:
+
+```
+go run ./tools/buildhelper
+```
+
+Then build the app:
+
+```
+cargo build --release --manifest-path rune-app/Cargo.toml
+```
+
+The executable is `rune-app/target/release/kamkmdirstat` (`kamkmdirstat.exe` on Windows). Set `KAMKM_VERSION` (such as `v1.2.3`) to stamp the version into the Windows executable, whose icon, version information and manifest come from `winres/` through `rune-app/build.rs`. On Windows the Microsoft C++ build tools are needed; on Linux, a C compiler and the keyboard and Wayland development packages (`sudo apt install build-essential libxkbcommon-dev libwayland-dev` on Debian and Ubuntu); on macOS, the Xcode command line tools. The release workflow shows how to make a universal macOS app bundle.
+
+After changing the icon design in `tools/makeicons`, run `go run ./tools/makeicons`.
+
+The original Go version of the app is still in the repository root as a reference for the port; `go build` builds it as before.
+
+### Installers
+
+The release workflow makes the installers too; to make them by hand:
+
+- **Windows**: install [Inno Setup 6](https://jrsoftware.org/isdl.php), build the app as above and copy `rune-app/target/release/kamkmdirstat.exe` to `KamkmDirStat.exe` in the repository root, then run `iscc /DAppVersion=1.2.3 packaging\windows\KamkmDirStat.iss`. The installer is written to `dist\`. `/DAppExeSource=` and `/DOutputFolder=` choose another executable and output folder.
+- **Linux**: with the app built as above and `rune-app/target/release/kamkmdirstat` copied to the repository root, run `VERSION=1.2.3 ARCH=amd64 go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0 package -f packaging/linux/nfpm.yaml -p deb -t dist/`, and again with `-p rpm`. `ARCH` is `amd64` or `arm64`.
+- **macOS**: make and sign `KamkmDirStat.app` as the release workflow does, then run `sh packaging/macos/make-installers.sh KamkmDirStat.app 1.2.3 dist`, which writes the `.pkg` installer and the `.dmg` disk image.
+
+## Test
+
+Run `cargo test --manifest-path rune-app/Cargo.toml` for the app. For the Go reference version, run `go test ./...` and `node ui_test.cjs`. The tests use local test servers and temporary folders. The direct NTFS reader is also tested against a real NTFS image: on Linux, run `sudo sh testdata/make_ntfs_image.sh DIR` (needs `ntfs-3g`) and set `KAMKM_NTFS_IMAGE_DIR=DIR`; CI does this on every push. `KAMKM_SCAN_BENCHMARK=1` times a scan of the Windows system drive, and adding `KAMKM_SCAN_COMPARE=1` also lists its folders and compares the two. `KAMKM_DRIVE_TEST=1` (or a drive such as `C:\`) times making the folder-walk index of this PC's drives. The drive index tests check the master-file-table index, change-journal records, saving and reloading, and the background indexer's requests and pipe permissions without installing it. On Windows they also sample this PC, end a test process, and check that protected processes and reused process IDs are refused. The Linux monitor tests run the activity monitor over SSH, check its samples, end a process, and check that stale PIDs, protected processes and unprivileged cache requests are refused. Tests marked Linux verify the remote Python report against the existing tree builder, on-demand folder views, remote permission errors and cancellation, and run the streamed `find` script with zstd, gzip and no compression, plus the SFTP fallback, permission errors, progress and cancellation. They also cover SFTP latency, channel limits, agent authentication, OpenSSH config resolution and host-key rejection. `TestLiveScan` scans a real server when `SSE_LIVE_HOST` is set; it trusts the host key it is shown, so use it only with a server you already trust.

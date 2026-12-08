@@ -1,0 +1,62 @@
+# nfpm config for the .deb and .rpm packages. Run from the repository root with the built
+# binary at ./kamkmdirstat:
+#   VERSION=1.2.3 ARCH=amd64 nfpm package -f packaging/linux/nfpm.yaml -p deb -t dist/
+# ARCH is amd64 or arm64.
+name: kamkmdirstat
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+section: utils
+priority: optional
+maintainer: Kamkmgamer <99585688+Kamkmgamer@users.noreply.github.com>
+description: |
+  Disk usage and activity, on this computer or over SSH.
+  Shows what is using the disk as a size-ordered folder list and a cushion
+  treemap coloured by file type, on this computer or on an SSH server, and
+  monitors CPU, memory, GPU, network and processes live.
+vendor: Kamkmgamer
+homepage: https://github.com/Kamkmgamer/KamkmDirStat
+
+contents:
+  - src: ./kamkmdirstat
+    dst: /usr/bin/kamkmdirstat
+    file_info:
+      mode: 0755
+  - src: ./packaging/linux/kamkmdirstat.desktop
+    dst: /usr/share/applications/kamkmdirstat.desktop
+    file_info:
+      mode: 0644
+  - src: ./packaging/linux/kamkmdirstat.png
+    dst: /usr/share/icons/hicolor/256x256/apps/kamkmdirstat.png
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: ./packaging/linux/refresh-menus.sh
+  postremove: ./packaging/linux/refresh-menus.sh
+
+# The app loads the keyboard and Wayland libraries at run time rather than linking them, so the
+# package managers can't find these by themselves. It draws with Vulkan when a driver is present
+# and in software otherwise.
+overrides:
+  deb:
+    depends:
+      - libxkbcommon0
+      - libwayland-client0
+    recommends:
+      # For X11 sessions.
+      - libxkbcommon-x11-0
+      - libvulkan1
+      - mesa-vulkan-drivers
+      # Monitoring this computer runs a Python sampler.
+      - python3
+  rpm:
+    depends:
+      # Libraries rather than package names, which differ between Fedora and openSUSE.
+      - libxkbcommon.so.0()(64bit)
+      - libwayland-client.so.0()(64bit)
+    recommends:
+      - libxkbcommon-x11.so.0()(64bit)
+      - libvulkan.so.1()(64bit)
+      - python3
