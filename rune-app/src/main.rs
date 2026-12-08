@@ -740,7 +740,7 @@ mod tests {
         assert_eq!(rt.state.machine_tab, MachineTab::Remote);
         assert!(rt.state.local.storage.results.is_some());
         assert!(rt.state.local.monitor_running);
-        tap(&mut rt, "machine-This PC");
+        tap(&mut rt, &format!("machine-{}", backend::scanner::local_root_name()));
         assert_eq!(rt.state.machine_tab, MachineTab::Local);
     }
 
