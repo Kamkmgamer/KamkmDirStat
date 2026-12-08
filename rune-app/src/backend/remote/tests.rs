@@ -4,7 +4,9 @@
 //! `tests/linux.rs` the Linux-only tests that run real `find`, Python and the helper.
 
 pub(crate) mod server;
-#[cfg(unix)]
+// They need GNU find and a Linux /proc, as Go's `*_linux_test.go` files do (macOS has BSD find,
+// so the scan falls back to SFTP there).
+#[cfg(target_os = "linux")]
 mod linux;
 
 use super::findscan::{FindBuilder, collect_find_errors, consume_find_stream, find_error_path, join_remote, relative_to};
