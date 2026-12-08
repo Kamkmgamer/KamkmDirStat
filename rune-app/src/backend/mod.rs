@@ -7,3 +7,7 @@ pub mod scanner;
 pub mod search;
 pub mod ssh;
 pub mod tree;
+pub mod dirview;
+pub mod tree_disk;
+pub mod tree_edits;
+pub mod tree_store;
