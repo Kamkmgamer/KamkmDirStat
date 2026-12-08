@@ -156,7 +156,7 @@ impl IndexerConfig {
     pub fn folder(&self) -> std::io::Result<PathBuf> {
         let dir = match &self.dir {
             Some(d) => d.clone(),
-            None => dirs::cache_dir()
+            None => crate::backend::tree_disk::user_cache_dir()
                 .ok_or_else(|| std::io::Error::other("%LocalAppData% is not defined"))?
                 .join("KamkmDirStat")
                 .join("drives"),

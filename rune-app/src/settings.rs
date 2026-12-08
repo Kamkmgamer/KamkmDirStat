@@ -149,9 +149,19 @@ pub fn settings_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join("kamkmdirstat-rune-tests");
     }
+    user_config_dir().unwrap_or_else(|| PathBuf::from(".")).join("KamkmDirStat")
+}
+
+/// The per-user configuration folder, as Go's `os.UserConfigDir`: `%AppData%` on Windows (read
+/// from the environment, so both apps follow it the same way), `~/Library/Application Support`
+/// on macOS, `$XDG_CONFIG_HOME` or `~/.config` elsewhere.
+fn user_config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        if let Some(d) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(d));
+        }
+    }
     dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("KamkmDirStat")
 }
 
 pub fn settings_path() -> PathBuf {
