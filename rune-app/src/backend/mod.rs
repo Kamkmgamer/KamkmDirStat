@@ -1,8 +1,10 @@
 pub mod cleanup;
 pub mod delete;
 pub mod drives;
+pub mod fslist;
 pub mod history;
 pub mod monitor;
+pub mod ntfs;
 pub mod scanner;
 pub mod search;
 pub mod ssh;
