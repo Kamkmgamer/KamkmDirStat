@@ -36,11 +36,55 @@ fn add_demo_custom_theme(s: &mut AppState) {
     }
 }
 
+/// Runs reads that normally go to a background thread at once, so the snapshot shows them.
+fn read_now(s: &mut AppState, f: impl FnOnce(&mut AppState)) {
+    let handle = s.handle.take();
+    f(s);
+    s.handle = handle;
+}
+
 fn demo_scene(s: &mut AppState, tab: ViewTab) {
     snap_overrides(s);
     let dark = s.settings.mode != AppearanceMode::Light;
     s.load_demo_data(dark);
     s.active_tab = tab;
+    read_now(s, |s| match tab {
+        ViewTab::History => s.load_history(),
+        ViewTab::Events => s.load_events(),
+        _ => {}
+    });
+}
+
+/// Shows a section being resized, with its size badge.
+fn demo_resize(s: &mut AppState) {
+    use ui::activity_layout as dl;
+    let ids = s.act.dash.visible(false);
+    let base = s.act.dash.sizes_of(&ids, false);
+    let home = dl::layout(&ids, &base).pos["cpu"];
+    s.act.resize = Some(ui::activity::CardResize {
+        id: "cpu",
+        edge: "se",
+        ids,
+        base,
+        home,
+        order: s.act.dash.order.clone(),
+        key: String::new(),
+        pointer: [0.0, 0.0],
+        free: false,
+    });
+}
+
+/// Asks to force-end another account's process on a Linux server where sudo needs a password.
+fn demo_confirm(s: &mut AppState) {
+    if let Some(h) = s.local.mon.hello.as_mut() {
+        h.platform = "linux".into();
+        h.privilege = "sudo-password".into();
+        h.user = "kamal".into();
+    }
+    let p = s.local.monitor_sample.as_ref().and_then(|m| m.processes.iter().find(|p| p.name == "svchost.exe").cloned());
+    if let Some(p) = p {
+        s.ask_end_process(&p, true);
+    }
 }
 
 /// A Storage scene over the demo scan. Its work runs in place rather than on worker
@@ -67,10 +111,43 @@ fn build_app() -> App<AppState> {
                 demo_scene(s, ViewTab::Storage)
             }),
             ("history", |s| demo_scene(s, ViewTab::History)),
+            ("history-inspect", |s| {
+                demo_scene(s, ViewTab::History);
+                // A time 60% of the way across the recorded samples.
+                let Some(d) = s.hist.data.as_ref() else { return };
+                let t = d.from_ms + (d.to_ms - d.from_ms) * 3 / 5;
+                read_now(s, |s| s.inspect_history_time(t));
+                s.hist.hover = Some(t);
+                s.hist.hover_x = 560.0;
+            }),
+            ("events", |s| {
+                snap_overrides(s);
+                ui::history_state::demo_store_events(&s.history, "local", chrono::Utc::now().timestamp_millis());
+                demo_scene(s, ViewTab::Events);
+            }),
+            ("activity-processes", |s| {
+                demo_scene(s, ViewTab::Activity);
+                s.act.dash.order.retain(|id| *id != "procs");
+                s.act.dash.order.insert(0, "procs");
+            }),
             ("activity-layout", |s| {
                 demo_scene(s, ViewTab::Activity);
                 s.layout_editing = true;
-                s.settings.activity_layout.hidden = vec!["tile-gpu".into(), "gpu".into()];
+                s.act.dash.hidden.insert("tile-gpu");
+                s.act.dash.hidden.insert("gpu");
+            }),
+            ("activity-resize", |s| {
+                demo_scene(s, ViewTab::Activity);
+                s.layout_editing = true;
+                demo_resize(s);
+            }),
+            ("monitor-confirm", |s| {
+                demo_scene(s, ViewTab::Activity);
+                demo_confirm(s);
+            }),
+            ("toast", |s| {
+                demo_scene(s, ViewTab::History);
+                s.show_toast("Monitoring history of this computer cleared.".into(), String::new(), false);
             }),
             ("appearance", |s| {
                 demo_scene(s, ViewTab::Storage);
@@ -173,9 +250,7 @@ fn build_app() -> App<AppState> {
         .titlebar(Titlebar::new(44.0))
         // Platforms without native pop-up menus (Linux) draw them in the window.
         .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req))
-        // Storage shortcuts. When the app-wide `ui::shortcuts` hook lands, chain both:
-        // `|s, ev, tx| shortcuts::on_key_capture(s, ev, tx) || shortcuts_storage::on_key_capture(s, ev, tx)`.
-        .on_key_capture(ui::shortcuts_storage::on_key_capture)
+        .on_key_capture(|s, ev, tx| ui::shortcuts::on_key_capture(s, ev, tx) || ui::shortcuts_storage::on_key_capture(s, ev, tx))
 }
 
 fn main() {
@@ -188,7 +263,10 @@ fn main() {
     app.init(move || AppState::new(Some(handle)))
         .on_ready(move |_| {
             let h = ready_handle.clone();
-            h.update(|s, _| s.start_local_monitor());
+            h.update(|s, _| {
+                s.start_local_monitor();
+                s.start_history_updates();
+            });
         })
         .run();
 }
@@ -636,13 +714,14 @@ mod tests {
 
     #[test]
     fn activity_layout_hides_moves_and_restores_sections() {
-        use crate::ui::activity::{card_order, visible_cards};
+        use crate::ui::activity::visible_cards;
+        let card_order = |s: &AppState| s.act.dash.order.clone();
         let mut state = AppState::default();
         state.settings.activity_layout = Default::default();
         state.load_demo_data(true);
         let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        assert!(rt.find("card-tools").is_none() && rt.find("layout-bar").is_none());
+        assert!(rt.find("card-tools-cpu").is_none() && rt.find("layout-bar").is_none());
 
         tap(&mut rt, "btn-layout");
         assert!(rt.state.layout_editing);
@@ -651,11 +730,30 @@ mod tests {
         tap(&mut rt, "card-hide-tile-cpu");
         assert!(!visible_cards(&rt.state).contains(&"tile-cpu"));
         assert!(rt.find("card-tile-cpu").is_none());
+        settle(&mut rt);
         tap(&mut rt, "reveal-tile-cpu");
         assert!(visible_cards(&rt.state).contains(&"tile-cpu"));
 
-        tap(&mut rt, "card-later-tile-cpu");
-        assert_eq!(&card_order(&rt.state)[..2], &["tile-mem", "tile-cpu"]);
+        // Dragging the CPU tile past the memory tile swaps them.
+        settle(&mut rt);
+        let (x0, y0) = rt.find("card-move-tile-cpu").unwrap();
+        let (x1, y1) = rt.find("card-move-tile-mem").unwrap();
+        rt.pointer_down(x0, y0);
+        for i in 1..=12 {
+            let f = i as f32 / 12.0;
+            rt.pointer_move(x0 + (x1 + 60.0 - x0) * f, y0 + (y1 - y0) * f);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_up(x1 + 60.0, y1);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.act.drag.is_none());
+        assert_eq!(&visible_cards(&rt.state)[..2], &["tile-mem", "tile-cpu"]);
+        assert_eq!(rt.state.settings.activity_layout.order[..2], ["tile-mem".to_string(), "tile-cpu".to_string()]);
+
+        // The move handle's arrow keys move it back.
+        ui::activity::move_card(&mut rt.state, "tile-cpu", -1);
+        assert_eq!(card_order(&rt.state)[0], "tile-cpu");
+        ui::activity::move_card(&mut rt.state, "tile-cpu", 1);
         tap(&mut rt, "layout-reset");
         assert_eq!(card_order(&rt.state)[0], "tile-cpu");
 
@@ -673,7 +771,9 @@ mod tests {
         let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
         rt.frame(0.0);
         tap(&mut rt, "tab-History");
+        rt.frame(1.0 / 60.0);
         assert!(!rt.state.history.points_for("local", 3600).is_empty());
+        assert!(rt.state.hist.data.as_ref().is_some_and(|d| !d.points.is_empty()), "opening the tab loads the chart");
 
         rt.state.history_refreshed_ms = 0;
         tap(&mut rt, "hist-refresh");
@@ -685,8 +785,10 @@ mod tests {
         tap(&mut rt, "confirm-ok");
         assert!(rt.state.confirm.is_none());
         assert!(rt.state.history.points_for("local", 3600).is_empty());
+        assert!(rt.state.hist.toast.as_ref().is_some_and(|t| t.title == "Monitoring history of this computer cleared."));
 
-        assert_eq!(ui::history_view::history_machines(&rt.state), vec!["local".to_string(), "root@buildbox".to_string()]);
+        rt.state.load_machine_list();
+        assert_eq!(rt.state.picker_machines(), vec!["local".to_string(), "root@buildbox".to_string()]);
         tap(&mut rt, "hist-machine");
         if rune::popup_menu_supported() {
             assert!(rt.popup_menu().is_some());
