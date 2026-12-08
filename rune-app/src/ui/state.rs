@@ -5,10 +5,8 @@
 use crate::backend::cleanup::{self, CleanItem};
 use crate::backend::delete;
 use crate::backend::drives::{self, DriveInfo};
-use crate::backend::history::{EventKind, EventSeverity, HistoryStore};
-use crate::backend::monitor::{
-    self, LocalSampler, MonitorHistoryRing, MonitorSample,
-};
+use crate::backend::history::{EventSeverity, HistoryStore};
+use crate::backend::monitor::{self, MonitorHistoryRing, MonitorSample};
 use crate::backend::scanner::{self, ScanProgress};
 use crate::backend::search::{self, SearchKind, SearchResult, SearchSort};
 use crate::backend::ssh::{self, SshConfig};
@@ -45,6 +43,7 @@ pub enum ProcSortCol {
     Memory,
     Name,
     Pid,
+    User,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +59,9 @@ pub enum HistoryMetric {
 pub enum ConfirmAction {
     DeleteTrash { node_id: usize, name: String, path: String, size: u64 },
     DeletePermanent { node_id: usize, name: String, path: String, size: u64 },
+    /// The old local-only End/Force end; the Activity view now asks through the monitor
+    /// session (`activity_state::MonitorConfirm`).
+    #[allow(dead_code)]
     EndProcess { pid: u32, name: String, force: bool },
     ExecuteCleanup { total_size: u64, count: usize },
     DeleteTheme { id: String, label: String },
@@ -73,7 +75,9 @@ impl ConfirmAction {
         match self {
             ConfirmAction::ClearHistory { label, .. } => Some((
                 format!("Clear the monitoring history of {label}?"),
-                "Its recorded CPU, memory, GPU and network samples and its events are removed. Monitoring keeps recording new ones.".to_string(),
+                format!(
+                    "All resource samples, process snapshots and events recorded for {label} are permanently deleted. Other computers keep their history. Monitoring continues recording new activity."
+                ),
                 "Clear history",
             )),
             _ => None,
@@ -107,9 +111,10 @@ pub struct MachineWorkspace {
     pub cleanup_open: bool,
     pub cleanup_items: Vec<CleanItem>,
 
-    // Live monitor
+    // Live monitor (see `activity_state`)
+    pub mon: crate::ui::activity_state::MonitorView,
     pub monitor_running: bool,
-    pub monitor_sample: Option<MonitorSample>,
+    pub monitor_sample: Option<Arc<MonitorSample>>,
     pub monitor_ring: MonitorHistoryRing,
     pub monitor_error: Option<String>,
 
@@ -211,6 +216,10 @@ impl MachineWorkspace {
 
 pub struct AppState {
     pub handle: Option<AppHandle<AppState>>,
+    /// Activity tab: layout, monitor confirmations and pointer feedback.
+    pub act: crate::ui::activity_state::ActivityUi,
+    /// History and Events tabs: loaded data, filters, pop-ups.
+    pub hist: crate::ui::history_state::HistoryUi,
     /// Whether the Activity sections show their move and hide tools.
     pub layout_editing: bool,
     /// The machine whose history the History tab shows ("local" or an SSH machine key);
@@ -253,7 +262,6 @@ pub struct AppState {
     pub history: HistoryStore,
     pub history_metric: HistoryMetric,
     pub history_range_secs: i64,
-    pub event_filter_kind: Option<EventKind>,
     pub event_filter_severity: Option<EventSeverity>,
 
     // Dialogs & notices
@@ -298,7 +306,11 @@ impl AppState {
         let mut ssh_path_edit = TextEdit::default();
         ssh_path_edit.text = "/".to_string();
 
+        let act = crate::ui::activity_state::ActivityUi::new(&settings.activity_layout);
+        let history_metric = crate::ui::history_state::metric_from_key(&settings.history_metric);
         Self {
+            act,
+            hist: Default::default(),
             layout_editing: false,
             history_machine: None,
             history_refreshed_ms: chrono::Utc::now().timestamp_millis(),
@@ -320,12 +332,11 @@ impl AppState {
             remote: MachineWorkspace::default(),
             search_edit: TextEdit::default(),
             proc_filter_edit: TextEdit::default(),
-            proc_sort: ProcSortCol::Memory,
+            proc_sort: ProcSortCol::Cpu,
             proc_sort_desc: true,
             history: HistoryStore::for_app(),
-            history_metric: HistoryMetric::Cpu,
+            history_metric,
             history_range_secs: 3600,
-            event_filter_kind: None,
             event_filter_severity: None,
             appearance_open: false,
             theme_pane: Default::default(),
@@ -382,46 +393,6 @@ impl AppState {
 
     pub fn refresh_drives(&mut self) {
         self.drives = drives::list_drives();
-    }
-
-    pub fn start_local_monitor(&mut self) {
-        if self.local.monitor_running {
-            return;
-        }
-        self.local.monitor_running = true;
-        self.local.monitor_error = None;
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
-        std::thread::Builder::new()
-            .name("local-monitor".into())
-            .spawn(move || {
-                let mut sampler = LocalSampler::new();
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                loop {
-                    let sample = sampler.sample();
-                    let still_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-                    let flag = still_running.clone();
-                    handle.update(move |s, _| {
-                        if !s.local.monitor_running {
-                            flag.store(false, Ordering::Relaxed);
-                            return;
-                        }
-                        s.local.monitor_ring.push(&sample);
-                        s.history.record("local", &sample);
-                        s.local.monitor_sample = Some(sample);
-                    });
-                    std::thread::sleep(std::time::Duration::from_millis(1000));
-                    if !still_running.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            })
-            .ok();
-    }
-
-    pub fn stop_active_monitor(&mut self) {
-        self.active_ws_mut().monitor_running = false;
     }
 
     pub fn start_local_scan(&mut self, system_dark: bool) {
@@ -563,53 +534,6 @@ impl AppState {
             .ok();
     }
 
-    pub fn start_remote_monitor(&mut self) {
-        self.sync_ssh_from_edits();
-        let cfg = self.ssh.clone();
-        if cfg.host.trim().is_empty() {
-            self.remote.monitor_error = Some("Enter an SSH host first.".into());
-            return;
-        }
-        self.remote.monitor_running = true;
-        self.remote.monitor_error = None;
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
-        let machine_key = cfg.machine_key();
-        std::thread::Builder::new()
-            .name("ssh-monitor".into())
-            .spawn(move || loop {
-                match ssh::sample_remote_linux(&cfg) {
-                    Ok(sample) => {
-                        let key = machine_key.clone();
-                        let keep = Arc::new(std::sync::atomic::AtomicBool::new(true));
-                        let flag = keep.clone();
-                        handle.update(move |s, _| {
-                            if !s.remote.monitor_running {
-                                flag.store(false, Ordering::Relaxed);
-                                return;
-                            }
-                            s.remote.monitor_ring.push(&sample);
-                            s.history.record(&key, &sample);
-                            s.remote.monitor_sample = Some(sample);
-                        });
-                        if !keep.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        handle.update(move |s, _| {
-                            s.remote.monitor_running = false;
-                            s.remote.monitor_error = Some(e);
-                        });
-                        break;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            })
-            .ok();
-    }
-
     pub fn cancel_active_scan(&mut self) {
         if let Some(p) = &self.active_ws().scan_progress {
             p.cancel();
@@ -699,9 +623,7 @@ impl AppState {
                 }
             }
             ConfirmAction::ClearHistory { machine, label } => {
-                self.history.clear_machine(&machine);
-                self.history_refreshed_ms = chrono::Utc::now().timestamp_millis();
-                self.notice = Some(format!("Cleared the history of {label}."));
+                self.clear_history_now(&machine, &label);
             }
             ConfirmAction::DeleteTheme { id, .. } => {
                 self.delete_custom_theme(&id);
@@ -773,12 +695,20 @@ impl AppState {
                 mem_cached: 4 * 1024 * 1024 * 1024,
                 swap_total: 27 * 1024 * 1024 * 1024,
                 swap_used: 15 * 1024 * 1024 * 1024,
+                mem_free: 3 * 1024 * 1024 * 1024,
+                mem_dirty: 120 * 1024 * 1024,
+                commit_used: Some(15 * 1024 * 1024 * 1024),
+                commit_limit: Some(27 * 1024 * 1024 * 1024),
+                processes_complete: true,
                 gpus: vec![monitor::GpuSample {
                     name: "NVIDIA Quadro K2200".into(),
                     vendor: "NVIDIA".into(),
                     util_pct: 12.0 + (i as f32 * 0.25).cos() * 8.0,
+                    util: Some(12.0 + (i as f32 * 0.25).cos() * 8.0),
                     mem_used_mb: 2048,
                     mem_total_mb: 4096,
+                    mem_used_bytes: Some(2048 << 20),
+                    mem_total_bytes: Some(4096 << 20),
                     temp_c: None,
                     power_w: None,
                     ..Default::default()
@@ -814,9 +744,11 @@ impl AppState {
                         pid: 4120,
                         name: "rustc.exe".into(),
                         user: "Lenovo".into(),
+                        cmd: r"C:\Users\Lenovo\.cargo\bin\rustc.exe".into(),
                         cpu_pct: 18.4,
                         mem_bytes: 2_450_000_000,
                         start_time: 100,
+                        own: true,
                         ..Default::default()
                     },
                     monitor::ProcessSample {
@@ -826,24 +758,56 @@ impl AppState {
                         cpu_pct: 6.2,
                         mem_bytes: 3_810_000_000,
                         start_time: 100,
+                        own: true,
                         ..Default::default()
                     },
                     monitor::ProcessSample {
                         pid: 2210,
-                        name: "kamkmdirstat-rune.exe".into(),
+                        name: "kamkmdirstat.exe".into(),
                         user: "Lenovo".into(),
                         cpu_pct: 1.4,
                         mem_bytes: 112_000_000,
                         start_time: 100,
+                        own: true,
+                        protected: true,
+                        ..Default::default()
+                    },
+                    monitor::ProcessSample {
+                        pid: 4,
+                        name: "System".into(),
+                        user: "SYSTEM".into(),
+                        cpu_pct: 0.6,
+                        mem_bytes: 140_000,
+                        start_time: 1,
+                        kernel: true,
+                        ..Default::default()
+                    },
+                    monitor::ProcessSample {
+                        pid: 3312,
+                        name: "svchost.exe".into(),
+                        user: "NETWORK SERVICE".into(),
+                        cpu_pct: 0.2,
+                        mem_bytes: 24_000_000,
+                        start_time: 2,
+                        cmd: r"C:\Windows\System32\svchost.exe".into(),
                         ..Default::default()
                     },
                 ],
                 ..Default::default()
             };
-            self.local.monitor_ring.push(&sample);
             self.history.record("local", &sample);
-            self.local.monitor_sample = Some(sample);
+            let hello = monitor::MonitorHello {
+                platform: "windows".into(),
+                privilege: "none".into(),
+                user: "Lenovo".into(),
+                host: "WORKSTATION".into(),
+                system: "Windows 11 Pro 26H2 (build 26300)".into(),
+                machine: "amd64".into(),
+                cpu_model: "AMD Ryzen 5 3400G with Radeon Vega Graphics".into(),
+            };
+            self.show_demo_sample(MachineTab::Local, sample, hello, "WORKSTATION");
         }
-        self.local.monitor_running = true;
+        self.local.mon.sub = String::new();
+        self.local.mon.machine = "local".into();
     }
 }

@@ -1,7 +1,12 @@
 pub mod activity;
+pub mod activity_layout;
+pub mod activity_state;
 pub mod dialogs;
+pub mod history_state;
 pub mod history_view;
 pub mod icons;
+pub mod monitor_dialog;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod state;
 pub mod storage;
@@ -74,8 +79,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ),
     );
 
+    if let Some(toast) = monitor_dialog::toast(s, p) {
+        root = root.child(toast);
+    }
     if let Some(overlay) = dialogs::view_overlays(s, p, cx.window_size().1) {
         root = root.child(overlay);
+    }
+    if let Some(c) = &s.act.confirm {
+        root = root.child(monitor_dialog::view(s, c, p));
     }
     for layer in popup_fallback(s, p) {
         root = root.child(layer);
