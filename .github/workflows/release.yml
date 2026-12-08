@@ -55,7 +55,7 @@ jobs:
           iscc /Q "/DAppVersion=$version" packaging\windows\KamkmDirStat.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The bare executable stays available for running without installing.
-          Copy-Item KamkmDirStat.exe dist\KamkmDirStat.exe
+          Copy-Item KamkmDirStat.exe dist\KamkmDirStat-windows-x64-portable.exe
       - name: Check that the installer installs and uninstalls
         shell: pwsh
         run: |
