@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>KamkmDirStat</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="11.0"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default">
+            <line choice="io.github.kamkmgamer.kamkmdirstat"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="io.github.kamkmgamer.kamkmdirstat" visible="false">
+        <pkg-ref id="io.github.kamkmgamer.kamkmdirstat"/>
+    </choice>
+    <pkg-ref id="io.github.kamkmgamer.kamkmdirstat" version="@VERSION@" onConclusion="none">KamkmDirStat-app.pkg</pkg-ref>
+</installer-gui-script>

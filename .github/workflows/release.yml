@@ -29,19 +29,49 @@ jobs:
           go-version-file: go.mod
       - name: Build the native server scanner
         run: go run ./tools/buildhelper
-      - name: Put the version in the icon and manifest resources
-        shell: bash
-        run: |
-          version=$(echo "${TAG#v}" | sed 's/[^0-9.].*//')
-          go run github.com/tc-hib/go-winres@v0.3.3 make --in winres/winres.json --arch amd64 --out rsrc --file-version "$version" --product-version "$version"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rune-app
       - name: Build
+        shell: bash
         env:
-          CGO_ENABLED: '0'
-        run: go build -trimpath -ldflags="-H=windowsgui" -o KamkmDirStat.exe .
+          KAMKM_VERSION: ${{ env.TAG }}
+        run: |
+          cargo build --release --locked --manifest-path rune-app/Cargo.toml
+          cp rune-app/target/release/kamkmdirstat.exe KamkmDirStat.exe
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe -OutFile $installer
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash
+          if ($hash -ne 'A549929319F9120716677C685535CA4671E4B937B5FDC87E2585F32D8EB30E8C') { throw "Unexpected Inno Setup download: $hash" }
+          Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/CURRENTUSER','/PORTABLE=1',"/DIR=$env:RUNNER_TEMP\inno" -Wait
+          "$env:RUNNER_TEMP\inno" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Make the installer
+        shell: pwsh
+        run: |
+          $version = ($env:TAG -replace '^v', '') -replace '[^0-9.].*$', ''
+          iscc /Q "/DAppVersion=$version" packaging\windows\KamkmDirStat.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The bare executable stays available for running without installing.
+          Copy-Item KamkmDirStat.exe dist\KamkmDirStat.exe
+      - name: Check that the installer installs and uninstalls
+        shell: pwsh
+        run: |
+          $dir = "$env:RUNNER_TEMP\installed"
+          $p = Start-Process dist\KamkmDirStat-windows-x64-setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/CURRENTUSER',"/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Setup exited with $($p.ExitCode)" }
+          if (-not (Test-Path "$dir\KamkmDirStat.exe")) { throw 'The app was not installed' }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\KamkmDirStat.lnk")) { throw 'No Start menu shortcut' }
+          $p = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Uninstall exited with $($p.ExitCode)" }
+          Start-Sleep 5
+          if (Test-Path "$dir\KamkmDirStat.exe") { throw 'The app was left behind after uninstalling' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: KamkmDirStat.exe
+          path: dist/*.exe
 
   linux:
     strategy:
@@ -62,14 +92,19 @@ jobs:
           go-version-file: go.mod
       - name: Build the native server scanner
         run: go run ./tools/buildhelper
-      - name: Install window libraries
+      - name: Install build and window libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev xvfb
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers libvulkan1 xvfb
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rune-app
       - name: Build
         env:
-          PKG_CONFIG_PATH: ${{ github.workspace }}/packaging/linux/pkgconfig
-        run: go build -trimpath -ldflags="-s -w" -o kamkmdirstat .
+          KAMKM_VERSION: ${{ env.TAG }}
+        run: |
+          cargo build --release --locked --manifest-path rune-app/Cargo.toml
+          cp rune-app/target/release/kamkmdirstat kamkmdirstat
       - name: Check that the window opens
         run: |
           set +e
@@ -82,10 +117,37 @@ jobs:
           mkdir "$dir"
           cp kamkmdirstat packaging/linux/kamkmdirstat.desktop packaging/linux/kamkmdirstat.png packaging/linux/INSTALL.txt "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
+      - name: Make the .deb and .rpm packages
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          export VERSION="${TAG#v}"
+          export ARCH=$([ "${{ matrix.arch }}" = x64 ] && echo amd64 || echo arm64)
+          mkdir -p dist
+          for format in deb rpm; do
+            go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0 package -f packaging/linux/nfpm.yaml -p "$format" -t dist/
+          done
+          mv dist/*.deb "KamkmDirStat-linux-${{ matrix.arch }}.deb"
+          mv dist/*.rpm "KamkmDirStat-linux-${{ matrix.arch }}.rpm"
+      - name: Check that the .deb installs and the installed app opens
+        if: matrix.arch == 'x64'
+        run: |
+          sudo apt-get install -y "./KamkmDirStat-linux-x64.deb"
+          test -x /usr/bin/kamkmdirstat
+          test -f /usr/share/applications/kamkmdirstat.desktop
+          set +e
+          timeout 10 xvfb-run -a kamkmdirstat
+          code=$?
+          if [ "$code" -ne 124 ]; then echo "The installed app exited with status $code instead of staying open."; exit 1; fi
+          set -e
+          sudo apt-get remove -y kamkmdirstat
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
-          path: KamkmDirStat-linux-${{ matrix.arch }}.tar.gz
+          path: |
+            KamkmDirStat-linux-${{ matrix.arch }}.tar.gz
+            KamkmDirStat-linux-${{ matrix.arch }}.deb
+            KamkmDirStat-linux-${{ matrix.arch }}.rpm
 
   macos:
     runs-on: macos-latest
@@ -98,14 +160,19 @@ jobs:
           go-version-file: go.mod
       - name: Build the native server scanner
         run: go run ./tools/buildhelper
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rune-app
       - name: Build for Apple Silicon and Intel
         env:
-          CGO_ENABLED: '1'
           MACOSX_DEPLOYMENT_TARGET: '11.0'
+          KAMKM_VERSION: ${{ env.TAG }}
         run: |
-          GOARCH=arm64 CC="clang -arch arm64" CXX="clang++ -arch arm64" go build -trimpath -ldflags="-s -w" -o kamkmdirstat-arm64 .
-          GOARCH=amd64 CC="clang -arch x86_64" CXX="clang++ -arch x86_64" go build -trimpath -ldflags="-s -w" -o kamkmdirstat-amd64 .
-          lipo -create -output kamkmdirstat kamkmdirstat-arm64 kamkmdirstat-amd64
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --manifest-path rune-app/Cargo.toml --target "$t"
+          done
+          lipo -create -output kamkmdirstat rune-app/target/aarch64-apple-darwin/release/kamkmdirstat rune-app/target/x86_64-apple-darwin/release/kamkmdirstat
           lipo -info kamkmdirstat
       - name: Check that the window opens
         run: |
@@ -125,10 +192,24 @@ jobs:
           codesign --force --deep --sign - "$app"
           codesign --verify --verbose "$app"
           ditto -c -k --keepParent "$app" KamkmDirStat-macos-universal.zip
+      - name: Make the installer and the disk image
+        run: sh packaging/macos/make-installers.sh KamkmDirStat.app "${TAG#v}" .
+      - name: Check that the installer puts the app in Applications
+        run: |
+          sudo installer -pkg KamkmDirStat-macos-universal.pkg -target /
+          codesign --verify --verbose /Applications/KamkmDirStat.app
+          /Applications/KamkmDirStat.app/Contents/MacOS/KamkmDirStat &
+          pid=$!
+          sleep 10
+          if ! kill -0 "$pid"; then echo "The installed app exited instead of staying open."; exit 1; fi
+          kill "$pid"
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: KamkmDirStat-macos-universal.zip
+          path: |
+            KamkmDirStat-macos-universal.pkg
+            KamkmDirStat-macos-universal.dmg
+            KamkmDirStat-macos-universal.zip
 
   release:
     needs: [windows, linux, macos]

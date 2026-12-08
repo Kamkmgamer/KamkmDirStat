@@ -1,10 +1,15 @@
 KamkmDirStat for Linux
 
-1. Install WebKitGTK 4.1 if it is not already installed:
-     Debian, Ubuntu 22.04 or newer:  sudo apt install libwebkit2gtk-4.1-0
-     Fedora:                         sudo dnf install webkit2gtk4.1
-     Arch:                           sudo pacman -S webkit2gtk-4.1
-   Monitoring this computer also needs Python 3, which most distributions include.
+The .deb and .rpm packages on the releases page install everything below for you. This
+archive is for other distributions.
+
+1. Install the keyboard and Wayland libraries if they are not already installed:
+     Debian, Ubuntu:  sudo apt install libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
+     Fedora:          sudo dnf install libxkbcommon libxkbcommon-x11 libwayland-client
+     Arch:            sudo pacman -S libxkbcommon libxkbcommon-x11 wayland
+   A Vulkan driver (mesa-vulkan-drivers, vulkan-radeon, vulkan-intel or the NVIDIA driver)
+   makes drawing faster; without one the app draws in software. Monitoring this computer
+   also needs Python 3, which most distributions include.
 
 2. Run ./kamkmdirstat from this folder.
 
