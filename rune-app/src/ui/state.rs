@@ -621,7 +621,8 @@ impl AppState {
             .local
             .tree
             .as_ref()
-            .map(cleanup::analyze_cleanup)
+            .and_then(|t| cleanup::analyze_cleanup(t).ok())
+            .map(|r| r.items)
             .unwrap_or_default();
         self.local.cleanup_items = items;
         self.local.cleanup_open = true;
@@ -636,11 +637,12 @@ impl AppState {
         let map_labels = self.settings.map_labels;
         match action {
             ConfirmAction::DeleteTrash { node_id, path, .. } => {
-                match delete::delete_to_trash(&path) {
-                    Ok(()) => {
-                        if let Some(tree) = &mut self.local.tree {
-                            tree.mark_deleted(node_id);
-                        }
+                let res = match &mut self.local.tree {
+                    Some(tree) => delete::delete_node(tree, node_id, false),
+                    None => Err("Scan this computer first.".to_string()),
+                };
+                match res {
+                    Ok(_) => {
                         self.local.refresh_view(palette, map_labels);
                         self.notice = Some(format!("Moved {path} to Recycle Bin."));
                     }
@@ -648,11 +650,12 @@ impl AppState {
                 }
             }
             ConfirmAction::DeletePermanent { node_id, path, .. } => {
-                match delete::delete_permanently(&path) {
-                    Ok(()) => {
-                        if let Some(tree) = &mut self.local.tree {
-                            tree.mark_deleted(node_id);
-                        }
+                let res = match &mut self.local.tree {
+                    Some(tree) => delete::delete_node(tree, node_id, true),
+                    None => Err("Scan this computer first.".to_string()),
+                };
+                match res {
+                    Ok(_) => {
                         self.local.refresh_view(palette, map_labels);
                         self.notice = Some(format!("Permanently deleted {path}."));
                     }
@@ -674,7 +677,7 @@ impl AppState {
                 if let Some(tree) = &mut self.local.tree {
                     let items = self.local.cleanup_items.clone();
                     let (freed, removed, errs) = cleanup::execute_cleanup(&items, tree);
-                    self.local.cleanup_items = cleanup::analyze_cleanup(tree);
+                    self.local.cleanup_items = cleanup::analyze_cleanup(tree).map(|r| r.items).unwrap_or_default();
                     self.local.refresh_view(palette, map_labels);
                     if errs.is_empty() {
                         self.notice = Some(format!(

@@ -1,290 +1,1724 @@
-//! Clean up analyzer and executor ported from `cleanup_rules.go`.
-//! Finds dependency folders, build output, package/build/browser/AI model caches,
-//! temp files, and old installers inside a finished local scan.
+//! Clean up, ported from `cleanup.go`, `cleanup_windows.go` and `cleanup_other.go`.
+//!
+//! Clean up lists space in this computer's scan that programs download or build again, such
+//! as dependency folders, build output, package and browser caches, downloaded models, agent
+//! worktrees without changes, Docker's build cache and the Recycle Bin, and clears what the
+//! user picks. Nothing is removed until the user confirms, and only inside the scanned
+//! folders. What is removed drops out of the scan's views as well.
+//!
+//! # How the UI uses it
+//!
+//! 1. On the UI thread, with the finished scan: [`plan_cleanup`] matches the tree against the
+//!    rules (fast, no other programs are asked). Or call [`analyze_cleanup`], which does both
+//!    steps at once.
+//! 2. On a worker thread: [`finish_cleanup`] asks git, Docker and the Recycle Bin and returns
+//!    the [`CleanupReport`] (groups, items, paths, notes, Recommended selection).
+//! 3. After the user chose and confirmed: [`CleanupReport::selection`] (UI thread), then
+//!    [`run_cleanup`] on a worker thread with a shared [`CleanupProgress`] that reports
+//!    progress and can be cancelled.
+//! 4. Back on the UI thread: [`apply_removed`] takes what is gone out of the scan.
+//!
+//! Every removal goes through [`check_removable_path`]: never a drive, never a scanned
+//! folder, never anything outside the scan, never through a link or junction, and never on a
+//! server.
 
-use crate::backend::delete::delete_permanently;
+// The UI wires this API in a later round; until then parts of it are unused.
+#![allow(dead_code)]
+
 use crate::backend::tree::ScanTree;
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CleanGroup {
-    Projects,
-    Packages,
-    Build,
-    Browsers,
-    Models,
-    System,
+#[allow(unused_imports)]
+pub use crate::backend::cleanup_rules::{
+    CLEAN_PATH_LIMIT, CleanGroup, CleanItem, CleanPath, CleanTarget, CleanupPlan, TargetKind,
+    WorktreeCandidate, docker_bytes, plan_cleanup, worktree_git_dir,
+};
+use crate::backend::cleanup_rules::{docker_items, recycle_bin_item, worktree_busy_default, worktree_entries};
+
+#[cfg(windows)]
+#[path = "cleanup_windows.rs"]
+pub(crate) mod platform;
+#[cfg(not(windows))]
+#[path = "cleanup_other.rs"]
+pub(crate) mod platform;
+
+/// The message for anything asked of a scan of a server.
+pub const REMOTE_REFUSED: &str = "Files on a server cannot be deleted from here.";
+
+// ---------------------------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------------------------
+
+const IS_WINDOWS: bool = cfg!(windows);
+
+/// The path separator of this computer.
+pub const SEP: char = if cfg!(windows) { '\\' } else { '/' };
+
+fn is_sep_byte(b: u8) -> bool {
+    b == b'/' || (IS_WINDOWS && b == b'\\')
 }
 
-impl CleanGroup {
-    pub fn label(self) -> &'static str {
-        match self {
-            CleanGroup::Projects => "Project build & dependencies",
-            CleanGroup::Packages => "Package caches",
-            CleanGroup::Build => "Build & editor caches",
-            CleanGroup::Browsers => "Browser & test caches",
-            CleanGroup::Models => "Downloaded AI models",
-            CleanGroup::System => "Temporary files & installers",
+fn is_sep_char(c: char) -> bool {
+    c == '/' || (IS_WINDOWS && c == '\\')
+}
+
+fn unc_len(b: &[u8]) -> usize {
+    match b.iter().position(|&c| is_sep_byte(c)) {
+        None => b.len(),
+        Some(0) => 0,
+        Some(h) => {
+            let rest = &b[h + 1..];
+            h + 1 + rest.iter().position(|&c| is_sep_byte(c)).unwrap_or(rest.len())
         }
     }
 }
 
+/// Length of the volume name at the start of `p` (`C:`, `\\host\share`, `\\?\C:`), as Go's
+/// `filepath.VolumeName`. Always 0 outside Windows.
+fn volume_len(p: &str) -> usize {
+    if !IS_WINDOWS {
+        return 0;
+    }
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        return 2;
+    }
+    if b.len() < 3 || !is_sep_byte(b[0]) || !is_sep_byte(b[1]) || is_sep_byte(b[2]) {
+        return 0;
+    }
+    if b.len() >= 4 && (b[2] == b'?' || b[2] == b'.') && is_sep_byte(b[3]) {
+        let rest = &b[4..];
+        if rest.len() >= 2 && rest[1] == b':' && rest[0].is_ascii_alphabetic() {
+            return 6;
+        }
+        if rest.len() >= 4 && rest[..3].eq_ignore_ascii_case(b"UNC") && is_sep_byte(rest[3]) {
+            return 8 + unc_len(&b[8..]);
+        }
+        return 4 + rest.iter().position(|&c| is_sep_byte(c)).unwrap_or(rest.len());
+    }
+    2 + unc_len(&b[2..])
+}
+
+/// Cleans a path without a volume name, as Go's `filepath.Clean` does.
+fn clean_rest(rest: &str) -> String {
+    let rooted = rest.chars().next().is_some_and(is_sep_char);
+    let mut out: Vec<&str> = Vec::new();
+    for seg in rest.split(is_sep_char) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if out.last().is_some_and(|s| *s != "..") {
+                    out.pop();
+                } else if !rooted {
+                    out.push("..");
+                }
+            }
+            s => out.push(s),
+        }
+    }
+    let mut s = String::with_capacity(rest.len());
+    if rooted {
+        s.push(SEP);
+    }
+    s.push_str(&out.join(&SEP.to_string()));
+    if s.is_empty() {
+        s.push('.');
+    }
+    s
+}
+
+/// The shortest lexically equal path, as Go's `filepath.Clean`: no `.` or `..` segments, no
+/// doubled or trailing separators, and backslashes on Windows.
+pub fn clean_path(p: &str) -> String {
+    let vl = volume_len(p);
+    let vol = if IS_WINDOWS { p[..vl].replace('/', "\\") } else { String::new() };
+    let rest = &p[vl..];
+    if rest.is_empty() {
+        let b = p.as_bytes();
+        if vl > 1 && is_sep_byte(b[0]) && is_sep_byte(b[1]) {
+            return vol;
+        }
+        return vol + ".";
+    }
+    vol + &clean_rest(rest)
+}
+
+/// The folder holding `p`, as Go's `filepath.Dir`.
+pub fn dir_of(p: &str) -> String {
+    let vl = volume_len(p);
+    let b = p.as_bytes();
+    let mut i = p.len();
+    while i > vl && !is_sep_byte(b[i - 1]) {
+        i -= 1;
+    }
+    let d = clean_rest(&p[vl..i]);
+    if d == "." && vl > 2 {
+        return p[..vl].to_string();
+    }
+    format!("{}{}", &p[..vl], d)
+}
+
+/// Joins `name` to the folder `dir` and cleans the result.
+pub fn join_path(dir: &str, name: &str) -> String {
+    clean_path(&format!("{dir}{SEP}{name}"))
+}
+
+pub fn is_abs(p: &str) -> bool {
+    !p.is_empty() && Path::new(p).is_absolute()
+}
+
+/// Whether `p` is the top of a drive (`C:\`, `/`).
+pub fn is_drive_root(p: &str) -> bool {
+    dir_of(p) == p
+}
+
+/// Whether two paths name the same place: exactly on Linux, ignoring case elsewhere.
+pub fn same_path(a: &str, b: &str) -> bool {
+    let (a, b) = (clean_path(a), clean_path(b));
+    if cfg!(target_os = "linux") { a == b } else { a.to_lowercase() == b.to_lowercase() }
+}
+
+/// Whether two names in a folder are the same: exactly on Linux, ignoring case elsewhere.
+pub fn same_name(a: &str, b: &str) -> bool {
+    if cfg!(target_os = "linux") { a == b } else { a == b || a.to_lowercase() == b.to_lowercase() }
+}
+
+fn rel_eq(a: &str, b: &str) -> bool {
+    if IS_WINDOWS { a.to_lowercase() == b.to_lowercase() } else { a == b }
+}
+
+/// The volume name and the segments of a clean path.
+fn split_segments(p: &str) -> (String, Vec<String>) {
+    let c = clean_path(p);
+    let vl = volume_len(&c);
+    let segs = c[vl..].split(SEP).filter(|s| !s.is_empty() && *s != ".").map(str::to_string).collect();
+    (c[..vl].to_string(), segs)
+}
+
+/// Whether `p` is strictly inside the folder `parent` (both full paths), as `isInside` in
+/// the Go app.
+pub fn is_inside(p: &str, parent: &str) -> bool {
+    if is_abs(p) != is_abs(parent) {
+        return false;
+    }
+    let (pv, ps) = split_segments(p);
+    let (rv, rs) = split_segments(parent);
+    if !rel_eq(&pv, &rv) || ps.len() <= rs.len() {
+        return false;
+    }
+    rs.iter().zip(&ps).all(|(a, b)| rel_eq(a, b))
+}
+
+/// The scanned folders of a tree: its root, or each drive under "This PC".
+pub fn scan_roots(tree: &ScanTree) -> Vec<String> {
+    let Some(root) = tree.nodes.get(tree.root) else {
+        return Vec::new();
+    };
+    if is_abs(&root.full_path) && !root.full_path.contains('\0') {
+        return vec![clean_path(&root.full_path)];
+    }
+    root.children
+        .iter()
+        .filter_map(|&c| tree.nodes.get(c))
+        .filter(|n| n.is_dir && is_abs(&n.full_path))
+        .map(|n| clean_path(&n.full_path))
+        .collect()
+}
+
+/// Whether `p` exists, without following a link at its end.
+pub(crate) fn exists_no_follow(p: &str) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+/// Checks that a node of a finished scan of this computer may be removed. See
+/// [`check_removable_path`].
+pub fn check_removable(tree: &ScanTree, id: usize) -> Result<(), String> {
+    if !tree.is_local {
+        return Err(REMOTE_REFUSED.into());
+    }
+    let node = match tree.nodes.get(id) {
+        Some(n) if !n.deleted => n,
+        _ => return Err("That item is not in the scan results.".into()),
+    };
+    if node.full_path.is_empty() {
+        return Err("Choose a file or folder inside the scan to delete.".into());
+    }
+    check_removable_path(&scan_roots(tree), &clean_path(&node.full_path))
+}
+
+/// Refuses anything outside the scanned folders, the scanned folders and drives themselves,
+/// and anything reached through a link or junction, whose target is not ours.
+pub fn check_removable_path(roots: &[String], p: &str) -> Result<(), String> {
+    if p.is_empty() || !is_abs(p) || clean_path(p) != p {
+        return Err(format!("\"{p}\" is not a full path."));
+    }
+    if is_drive_root(p) {
+        return Err(format!("{p} is a whole drive and is never removed."));
+    }
+    let mut root: Option<&str> = None;
+    for r in roots {
+        if same_path(r, p) {
+            return Err(format!("{p} is a scanned folder and is never removed."));
+        }
+        if is_inside(p, r) {
+            root = Some(r);
+        }
+    }
+    let Some(root) = root else {
+        return Err(format!("{p} is outside the scanned folders and was left alone."));
+    };
+    // No folder on the way down may be a link: it could lead anywhere.
+    let (_, root_segs) = split_segments(root);
+    let (_, dir_segs) = split_segments(&dir_of(p));
+    let mut cur = PathBuf::from(clean_path(root));
+    for seg in dir_segs.iter().skip(root_segs.len()) {
+        if seg == ".." {
+            return Err(format!("\"{p}\" is not a plain path."));
+        }
+        cur.push(seg);
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            return Err(format!("{p} is no longer there."));
+        };
+        if !meta.is_dir() || platform::is_link(&cur, &meta) {
+            return Err(format!("{p} is reached through a link and was left alone."));
+        }
+    }
+    if !exists_no_follow(p) {
+        return Err(format!("{p} is no longer there."));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+/// "1 folder", "3 folders".
+pub fn count_text(n: usize, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+}
+
+/// The first non-empty line of a program's output, or `err`.
+pub fn first_line(out: &str, err: &str) -> String {
+    out.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string).unwrap_or_else(|| err.to_string())
+}
+
+/// An OS error's text without Rust's " (os error N)" suffix, as Go prints it.
+pub(crate) fn os_error_text(e: &io::Error) -> String {
+    let s = e.to_string();
+    match s.rfind(" (os error ") {
+        Some(i) if s.ends_with(')') => s[..i].to_string(),
+        _ => s,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Other programs, the Recycle Bin and the Trash
+// ---------------------------------------------------------------------------------------------
+
+/// What a program printed.
+#[derive(Debug, Clone, Default)]
+pub struct CommandOutput {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+    /// "exit status N" when it failed.
+    pub status: String,
+}
+
+impl CommandOutput {
+    /// The first line of what it printed, or its exit status.
+    pub fn first_line(&self) -> String {
+        first_line(&format!("{}\n{}", self.stdout, self.stderr), &self.status)
+    }
+}
+
+/// Runs other programs (git, docker, a tool's clean command). Tests replace it so that
+/// nothing on the machine is touched.
+pub trait CommandRunner: Send + Sync {
+    /// The full path of a program found in PATH.
+    fn look_path(&self, program: &str) -> Option<String>;
+    /// Runs a program without a window and waits for it, at most `timeout` and until
+    /// `cancel` is set. `Err` means it could not run or did not finish.
+    fn run(&self, program: &str, args: &[String], timeout: Duration, cancel: &AtomicBool) -> Result<CommandOutput, String>;
+}
+
+/// Runs programs for real.
+pub struct SystemRunner;
+
+fn is_executable(p: &Path) -> bool {
+    let Ok(meta) = fs::metadata(p) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Finds a program in PATH, as Go's `exec.LookPath` (the current folder is not searched).
+pub fn look_path(program: &str) -> Option<String> {
+    let p = Path::new(program);
+    if p.is_absolute() || p.components().count() > 1 {
+        return is_executable(p).then(|| program.to_string());
+    }
+    let path = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if IS_WINDOWS && p.extension().is_none() {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into())
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(|e| e.to_ascii_lowercase())
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    for dir in std::env::split_paths(&path) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        for ext in &exts {
+            let cand = dir.join(format!("{program}{ext}"));
+            if is_executable(&cand) {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+impl CommandRunner for SystemRunner {
+    fn look_path(&self, program: &str) -> Option<String> {
+        look_path(program)
+    }
+
+    fn run(&self, program: &str, args: &[String], timeout: Duration, cancel: &AtomicBool) -> Result<CommandOutput, String> {
+        let mut cmd = Command::new(program);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        platform::hide_window(&mut cmd);
+        let mut child = cmd.spawn().map_err(|e| os_error_text(&e))?;
+        let read = |pipe: Option<Box<dyn io::Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut p) = pipe {
+                    let _ = p.read_to_end(&mut buf);
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            })
+        };
+        let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn io::Read + Send>));
+        let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn io::Read + Send>));
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => {
+                    let why = if cancel.load(Ordering::Relaxed) {
+                        Some("Stopped.".to_string())
+                    } else if start.elapsed() > timeout {
+                        Some(format!("{program} did not finish in time."))
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // The readers end when the pipes close; programs it started may keep
+                        // them open, so they are not waited for.
+                        return Err(why);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => return Err(os_error_text(&e)),
+            }
+        };
+        let stdout = out.join().unwrap_or_default();
+        let stderr = err.join().unwrap_or_default();
+        Ok(CommandOutput {
+            success: status.success(),
+            stdout,
+            stderr,
+            status: match status.code() {
+                Some(c) => format!("exit status {c}"),
+                None => "the program was stopped".into(),
+            },
+        })
+    }
+}
+
+/// The Recycle Bin of Windows. Tests replace it so the machine's bin is never emptied.
+pub trait RecycleBin: Send + Sync {
+    /// Bytes and items in the Recycle Bin of every drive, or `None` where there is none.
+    fn query(&self) -> Option<(u64, u64)>;
+    /// Empties the Recycle Bin of every drive.
+    fn empty(&self) -> Result<(), String>;
+}
+
+/// The real Recycle Bin (Windows only; macOS and Linux keep their Trash in the scan).
+pub struct SystemRecycleBin;
+
+impl RecycleBin for SystemRecycleBin {
+    fn query(&self) -> Option<(u64, u64)> {
+        platform::recycle_bin_size().ok()
+    }
+    fn empty(&self) -> Result<(), String> {
+        platform::empty_recycle_bin()
+    }
+}
+
+pub type WorktreeBusyFn = Arc<dyn Fn(&str, &AtomicBool) -> String + Send + Sync>;
+pub type TrashFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// Everything Clean up and Delete ask of the machine. [`CleanupEnv::system`] is the real
+/// machine; tests replace parts of it.
+#[derive(Clone)]
+pub struct CleanupEnv {
+    /// The user's folder.
+    pub home: Option<String>,
+    /// Whether a scanned folder holds the system's own folders (Windows, Program Files),
+    /// which the project search leaves out. Normally: it is the top of a drive.
+    pub system_top: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    pub runner: Arc<dyn CommandRunner>,
+    pub recycle_bin: Arc<dyn RecycleBin>,
+    /// Why a worktree should be kept, or "" when it can go. `None` asks git.
+    pub worktree_busy: Option<WorktreeBusyFn>,
+    /// Moves a path to the Recycle Bin or Trash.
+    pub trash: TrashFn,
+}
+
+impl CleanupEnv {
+    pub fn system() -> Self {
+        Self {
+            home: dirs::home_dir().map(|h| clean_path(&h.to_string_lossy())),
+            system_top: Arc::new(is_drive_root),
+            runner: Arc::new(SystemRunner),
+            recycle_bin: Arc::new(SystemRecycleBin),
+            worktree_busy: None,
+            trash: Arc::new(platform::move_to_trash),
+        }
+    }
+
+    /// Why the worktree at `dir` should be kept, or "" when it can go.
+    pub fn worktree_busy(&self, dir: &str, cancel: &AtomicBool) -> String {
+        match &self.worktree_busy {
+            Some(f) => f(dir, cancel),
+            None => worktree_busy_default(self.runner.as_ref(), dir, cancel),
+        }
+    }
+}
+
+impl Default for CleanupEnv {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finding
+// ---------------------------------------------------------------------------------------------
+
+/// The total of one group of the list.
 #[derive(Debug, Clone)]
-pub struct CleanTarget {
+pub struct CleanGroupTotal {
+    pub group: CleanGroup,
+    pub size: u64,
+    pub items: usize,
+}
+
+/// What a finished scan holds that can be cleared.
+#[derive(Debug, Clone, Default)]
+pub struct CleanupReport {
+    /// In the order the page lists them: by group, then largest first.
+    pub items: Vec<CleanItem>,
+    /// The groups that have items, in order, with their totals.
+    pub groups: Vec<CleanGroupTotal>,
+    /// The user's folder is part of the scan; without it, caches were not looked for.
+    pub home_in: bool,
+    /// Lines for the top of the list, such as that the user's folder was not scanned.
+    pub warnings: Vec<String>,
+    /// The scanned folders the paths are checked against when clearing.
+    pub roots: Vec<String>,
+    /// Identifies the scan the report was made from.
+    pub scan_key: String,
+}
+
+/// Something that identifies a scan, to notice when it changed since Clean up looked at it.
+pub(crate) fn scan_key(tree: &ScanTree) -> String {
+    format!("{}|{}", scan_roots(tree).join("|"), tree.nodes.len())
+}
+
+impl CleanupReport {
+    /// All the space the items take.
+    pub fn total(&self) -> u64 {
+        self.items.iter().map(|i| i.size).sum()
+    }
+
+    /// The items of one group.
+    pub fn items_in(&self, group: CleanGroup) -> impl Iterator<Item = &CleanItem> {
+        self.items.iter().filter(move |i| i.group == group)
+    }
+
+    /// The items Recommended chooses: everything that has no warning.
+    pub fn recommended_ids(&self) -> Vec<String> {
+        self.items.iter().filter(|i| i.is_recommended()).map(|i| i.id.clone()).collect()
+    }
+
+    /// Chooses everything that has no warning (the Recommended button).
+    pub fn select_recommended(&mut self) {
+        for i in &mut self.items {
+            i.selected = i.is_recommended();
+        }
+    }
+
+    /// Chooses nothing (the None button).
+    pub fn select_none(&mut self) {
+        for i in &mut self.items {
+            i.selected = false;
+        }
+    }
+
+    /// The chosen items and their total size.
+    pub fn selected_size(&self) -> (usize, u64) {
+        self.items.iter().filter(|i| i.selected).fold((0, 0), |(n, s), i| (n + 1, s + i.size))
+    }
+
+    /// Refuses a tree other than the one the report was made from.
+    pub fn check_tree(&self, tree: &ScanTree) -> Result<(), String> {
+        if scan_key(tree) != self.scan_key {
+            return Err("The scan changed since Clean up looked at it. Choose Clean up again.".into());
+        }
+        Ok(())
+    }
+
+    /// The items with these ids, to clear with [`run_cleanup`].
+    pub fn selection(&self, ids: &[String]) -> Result<CleanupSelection, String> {
+        let items: Vec<CleanItem> =
+            self.items.iter().filter(|i| ids.contains(&i.id) && !i.targets.is_empty()).cloned().collect();
+        if items.is_empty() {
+            return Err("Choose something to clear first.".into());
+        }
+        Ok(CleanupSelection { roots: self.roots.clone(), items })
+    }
+
+    /// The items whose `selected` flag is set, to clear with [`run_cleanup`].
+    pub fn selected(&self) -> Result<CleanupSelection, String> {
+        let ids: Vec<String> = self.items.iter().filter(|i| i.selected).map(|i| i.id.clone()).collect();
+        self.selection(&ids)
+    }
+
+    /// Shows one of an item's listed paths in the file manager.
+    pub fn reveal_path(&self, id: &str, index: usize) -> Result<(), String> {
+        let p = self
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.paths.get(index))
+            .map(|p| p.path.clone())
+            .unwrap_or_default();
+        if p.is_empty() || !is_abs(&p) {
+            return Err("That item is no longer listed.".into());
+        }
+        if !exists_no_follow(&p) {
+            return Err(format!("{p} is no longer there."));
+        }
+        crate::backend::open::reveal(&p)
+    }
+
+    /// Takes the outcome of [`run_cleanup`] into the list: cleared items drop out, the rest
+    /// show what was freed and what failed.
+    pub fn apply_outcome(&mut self, outcome: &CleanupOutcome) {
+        for done in &outcome.items {
+            if let Some(i) = self.items.iter_mut().find(|i| i.id == done.id) {
+                *i = done.clone();
+            }
+        }
+        self.items.retain(|i| !i.targets.is_empty() || !i.failed.is_empty());
+        self.groups = group_totals(&self.items);
+    }
+}
+
+fn group_totals(items: &[CleanItem]) -> Vec<CleanGroupTotal> {
+    let mut out: Vec<CleanGroupTotal> = Vec::new();
+    for g in CleanGroup::ORDER {
+        let (n, size) = items.iter().filter(|i| i.group == g).fold((0, 0u64), |(n, s), i| (n + 1, s + i.size));
+        if n > 0 {
+            out.push(CleanGroupTotal { group: g, size, items: n });
+        }
+    }
+    out
+}
+
+/// Finds what the scan holds that can be cleared, asking git, Docker and the Recycle Bin too.
+/// This can take a few seconds; the UI should run [`plan_cleanup`] on its thread and
+/// [`finish_cleanup`] on a worker.
+pub fn analyze_cleanup(tree: &ScanTree) -> Result<CleanupReport, String> {
+    let env = CleanupEnv::system();
+    let plan = plan_cleanup(tree, &env)?;
+    finish_cleanup(plan, &env, &AtomicBool::new(false))
+}
+
+/// Completes a plan: asks git about agent worktrees, Docker about its cache, and the Recycle
+/// Bin about its size. Returns `Err("Stopped.")` when `cancel` was set.
+pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) -> Result<CleanupReport, String> {
+    let mut items = plan.entries;
+    items.extend(worktree_entries(env, &plan.worktrees, cancel));
+    items.extend(docker_items(env, cancel));
+    if let Some(bin) = recycle_bin_item(env) {
+        items.push(bin);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped.".into());
+    }
+    items.retain_mut(|i| {
+        if i.targets.is_empty() {
+            return false;
+        }
+        i.finish();
+        i.size > 0
+    });
+    items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| b.size.cmp(&a.size)));
+    let mut warnings = Vec::new();
+    if !plan.home_in {
+        warnings.push("Your user folder was not scanned, so its caches are not listed.".to_string());
+    }
+    Ok(CleanupReport {
+        groups: group_totals(&items),
+        items,
+        home_in: plan.home_in,
+        warnings,
+        roots: plan.roots,
+        scan_key: plan.scan_key,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clearing
+// ---------------------------------------------------------------------------------------------
+
+/// The chosen items, with the scanned folders their paths must stay inside.
+#[derive(Debug, Clone)]
+pub struct CleanupSelection {
+    pub roots: Vec<String>,
+    pub items: Vec<CleanItem>,
+}
+
+impl CleanupSelection {
+    pub fn total(&self) -> u64 {
+        self.items.iter().map(|i| i.size).sum()
+    }
+}
+
+/// Progress of [`run_cleanup`], shared with the UI thread.
+#[derive(Debug, Default)]
+pub struct CleanupProgress {
+    pub total: AtomicU64,
+    pub done: AtomicU64,
+    pub freed: AtomicU64,
+    pub cancelled: AtomicBool,
+    pub finished: AtomicBool,
+    current: Mutex<String>,
+}
+
+impl CleanupProgress {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+    /// Stops after the target being cleared now.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+    /// The path being cleared now.
+    pub fn current(&self) -> String {
+        self.current.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+    fn set_current(&self, p: &str) {
+        if let Ok(mut c) = self.current.lock() {
+            *c = p.to_string();
+        }
+    }
+    /// (done, total, freed) in bytes.
+    pub fn snapshot(&self) -> (u64, u64, u64) {
+        (self.done.load(Ordering::Relaxed), self.total.load(Ordering::Relaxed), self.freed.load(Ordering::Relaxed))
+    }
+}
+
+/// A node of the scan that is gone from the disk, for [`apply_removed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedNode {
     pub node_id: usize,
     pub path: String,
-    pub size: u64,
-    pub files: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct CleanItem {
-    pub id: String,
-    pub group: CleanGroup,
-    pub title: String,
-    pub detail: String,
-    pub warning: Option<String>,
-    pub size: u64,
-    pub files: usize,
-    pub selected: bool,
-    pub targets: Vec<CleanTarget>,
+/// What [`run_cleanup`] did.
+#[derive(Debug, Clone, Default)]
+pub struct CleanupOutcome {
+    /// The chosen items after clearing, with `freed`, `failed` and what is left of them.
+    pub items: Vec<CleanItem>,
+    pub freed: u64,
+    /// Targets cleared completely.
+    pub cleared: usize,
+    pub cancelled: bool,
+    /// "Stopped. What was cleared before stopping is gone." when it was cancelled.
+    pub error: Option<String>,
+    /// Every error, one per target that was not cleared completely.
+    pub errors: Vec<String>,
+    /// Nodes of the scan that are gone, for [`apply_removed`].
+    pub removed: Vec<RemovedNode>,
 }
 
-const PROJECT_DIRS: &[(&str, &str)] = &[
-    ("node_modules", "Node.js dependencies (node_modules)"),
-    ("target", "Rust build artifacts (target)"),
-    (".next", "Next.js build cache (.next)"),
-    (".nuxt", "Nuxt build cache (.nuxt)"),
-    (".svelte-kit", "SvelteKit build cache (.svelte-kit)"),
-    (".turbo", "Turborepo cache (.turbo)"),
-    (".parcel-cache", "Parcel cache (.parcel-cache)"),
-    (".angular", "Angular cache (.angular)"),
-    (".venv", "Python virtual environments (.venv)"),
-    ("venv", "Python virtual environments (venv)"),
-    ("__pycache__", "Python bytecode (__pycache__)"),
-];
-
-const PACKAGE_CACHE_HINTS: &[(&str, &str)] = &[
-    ("npm-cache", "npm cache"),
-    ("pnpm-store", "pnpm store"),
-    (".yarn", "Yarn cache"),
-    (".bun", "Bun cache"),
-    ("go-build", "Go build cache"),
-    ("pkg\\mod", "Go module cache"),
-    ("pkg/mod", "Go module cache"),
-    (".cargo\\registry", "Cargo registry cache"),
-    (".cargo/registry", "Cargo registry cache"),
-    ("pip\\cache", "pip cache"),
-    ("pip/cache", "pip cache"),
-    ("uv\\cache", "uv cache"),
-    ("uv/cache", "uv cache"),
-    (".gradle\\caches", "Gradle caches"),
-    (".gradle/caches", "Gradle caches"),
-    (".m2\\repository", "Maven repository"),
-    (".m2/repository", "Maven repository"),
-    (".nuget\\packages", "NuGet packages"),
-    (".nuget/packages", "NuGet packages"),
-];
-
-const MODEL_HINTS: &[(&str, &str)] = &[
-    ("huggingface\\hub", "Hugging Face models"),
-    ("huggingface/hub", "Hugging Face models"),
-    (".ollama\\models", "Ollama models"),
-    (".ollama/models", "Ollama models"),
-    ("lm-studio\\models", "LM Studio models"),
-    ("lm-studio/models", "LM Studio models"),
-];
-
-fn is_system_folder(path_lower: &str) -> bool {
-    path_lower.contains("\\windows\\")
-        || path_lower.contains("\\program files")
-        || path_lower.starts_with("/usr/")
-        || path_lower.starts_with("/System/")
+/// Clears the chosen items one target at a time, with the real machine.
+pub fn run_cleanup(selection: CleanupSelection, progress: &CleanupProgress) -> CleanupOutcome {
+    run_cleanup_with(selection, progress, &CleanupEnv::system())
 }
 
-pub fn analyze_cleanup(tree: &ScanTree) -> Vec<CleanItem> {
-    let mut grouped: BTreeMap<(CleanGroup, String), CleanItem> = BTreeMap::new();
-    let installer_cutoff = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
-
-    for node in &tree.nodes {
-        if node.deleted || node.size == 0 || node.id == tree.root {
-            continue;
-        }
-        let lower_path = node.full_path.to_ascii_lowercase();
-        if is_system_folder(&lower_path) {
-            continue;
-        }
-
-        if node.is_dir {
-            // Project dependency / build folders
-            let lower_name = node.name.to_ascii_lowercase();
-            if let Some((_, title)) = PROJECT_DIRS.iter().find(|(n, _)| *n == lower_name) {
-                // Skip nested node_modules inside node_modules
-                if lower_name == "node_modules" && lower_path.matches("node_modules").count() > 1 {
-                    continue;
-                }
-                let key = (CleanGroup::Projects, (*title).to_string());
-                let entry = grouped.entry(key).or_insert_with(|| CleanItem {
-                    id: format!("proj-{lower_name}"),
-                    group: CleanGroup::Projects,
-                    title: (*title).to_string(),
-                    detail: "Rebuilt by package manager or compiler".into(),
-                    warning: None,
-                    size: 0,
-                    files: 0,
-                    selected: false,
-                    targets: Vec::new(),
-                });
-                entry.size = entry.size.saturating_add(node.size);
-                entry.files = entry.files.saturating_add(node.files);
-                entry.targets.push(CleanTarget {
-                    node_id: node.id,
-                    path: node.full_path.clone(),
-                    size: node.size,
-                    files: node.files,
-                });
+/// Clears the chosen items one target at a time.
+pub fn run_cleanup_with(selection: CleanupSelection, progress: &CleanupProgress, env: &CleanupEnv) -> CleanupOutcome {
+    let roots = selection.roots;
+    let mut items = selection.items;
+    progress.total.store(items.iter().map(|i| i.size).sum(), Ordering::Relaxed);
+    progress.done.store(0, Ordering::Relaxed);
+    progress.freed.store(0, Ordering::Relaxed);
+    let mut out = CleanupOutcome::default();
+    for item in &mut items {
+        item.freed = 0;
+        item.failed.clear();
+        let mut kept = Vec::new();
+        for mut t in std::mem::take(&mut item.targets) {
+            if progress.is_cancelled() {
+                kept.push(t);
                 continue;
             }
-
-            // Package caches
-            for &(hint, title) in PACKAGE_CACHE_HINTS {
-                if lower_path.ends_with(hint) {
-                    let key = (CleanGroup::Packages, title.to_string());
-                    let entry = grouped.entry(key).or_insert_with(|| CleanItem {
-                        id: format!("pkg-{}", title.replace(' ', "-").to_ascii_lowercase()),
-                        group: CleanGroup::Packages,
-                        title: title.to_string(),
-                        detail: "Downloaded packages; re-fetched on demand".into(),
-                        warning: None,
-                        size: 0,
-                        files: 0,
-                        selected: false,
-                        targets: Vec::new(),
-                    });
-                    entry.size = entry.size.saturating_add(node.size);
-                    entry.files = entry.files.saturating_add(node.files);
-                    entry.targets.push(CleanTarget {
-                        node_id: node.id,
-                        path: node.full_path.clone(),
-                        size: node.size,
-                        files: node.files,
-                    });
-                    break;
-                }
-            }
-
-            // AI Models (with warning because re-downloading is slow)
-            for &(hint, title) in MODEL_HINTS {
-                if lower_path.ends_with(hint) {
-                    let key = (CleanGroup::Models, title.to_string());
-                    let entry = grouped.entry(key).or_insert_with(|| CleanItem {
-                        id: format!("model-{}", title.replace(' ', "-").to_ascii_lowercase()),
-                        group: CleanGroup::Models,
-                        title: title.to_string(),
-                        detail: "Large model weights; takes time to re-download".into(),
-                        warning: Some("Large download".into()),
-                        size: 0,
-                        files: 0,
-                        selected: false,
-                        targets: Vec::new(),
-                    });
-                    entry.size = entry.size.saturating_add(node.size);
-                    entry.files = entry.files.saturating_add(node.files);
-                    entry.targets.push(CleanTarget {
-                        node_id: node.id,
-                        path: node.full_path.clone(),
-                        size: node.size,
-                        files: node.files,
-                    });
-                    break;
-                }
-            }
-
-            // Temp folder
-            if lower_path.ends_with("\\appdata\\local\\temp") || lower_path.ends_with("/tmp") {
-                let key = (CleanGroup::System, "Temporary files".into());
-                let entry = grouped.entry(key).or_insert_with(|| CleanItem {
-                    id: "sys-temp".into(),
-                    group: CleanGroup::System,
-                    title: "Temporary files".into(),
-                    detail: "Scratch files created by applications".into(),
-                    warning: None,
-                    size: 0,
-                    files: 0,
-                    selected: false,
-                    targets: Vec::new(),
-                });
-                entry.size = entry.size.saturating_add(node.size);
-                entry.files = entry.files.saturating_add(node.files);
-                entry.targets.push(CleanTarget {
-                    node_id: node.id,
-                    path: node.full_path.clone(),
-                    size: node.size,
-                    files: node.files,
-                });
-            }
-        } else {
-            // Old installers in Downloads (> 30 days)
-            if (lower_path.contains("\\downloads\\") || lower_path.contains("/downloads/"))
-                && (lower_path.ends_with(".exe")
-                    || lower_path.ends_with(".msi")
-                    || lower_path.ends_with(".dmg")
-                    || lower_path.ends_with(".pkg")
-                    || lower_path.ends_with(".iso"))
-            {
-                let old = Path::new(&node.full_path)
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .map(|t| t < installer_cutoff)
-                    .unwrap_or(false);
-                if old {
-                    let key = (CleanGroup::System, "Old installers in Downloads".into());
-                    let entry = grouped.entry(key).or_insert_with(|| CleanItem {
-                        id: "sys-installers".into(),
-                        group: CleanGroup::System,
-                        title: "Old installers in Downloads".into(),
-                        detail: "Unchanged for more than 30 days".into(),
-                        warning: None,
-                        size: 0,
-                        files: 0,
-                        selected: false,
-                        targets: Vec::new(),
-                    });
-                    entry.size = entry.size.saturating_add(node.size);
-                    entry.files = entry.files.saturating_add(1);
-                    entry.targets.push(CleanTarget {
-                        node_id: node.id,
-                        path: node.full_path.clone(),
-                        size: node.size,
-                        files: 1,
-                    });
+            progress.set_current(&t.path);
+            let (freed, res) = clear_target(&roots, &t, env, &progress.cancelled);
+            collect_removed(&t, &mut out.removed);
+            item.freed += freed;
+            out.freed += freed;
+            progress.freed.fetch_add(freed, Ordering::Relaxed);
+            progress.done.fetch_add(t.size, Ordering::Relaxed);
+            match res {
+                Ok(()) => out.cleared += 1,
+                Err(e) => {
+                    if item.failed.len() < 20 {
+                        item.failed.push(e.clone());
+                    }
+                    out.errors.push(e);
+                    t.size = t.size.saturating_sub(freed);
+                    kept.push(t);
                 }
             }
         }
+        item.targets = kept;
+        item.finish();
     }
-
-    let mut items: Vec<CleanItem> = grouped.into_values().collect();
-    items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| b.size.cmp(&a.size)));
-    items
+    progress.set_current("");
+    if progress.is_cancelled() {
+        out.cancelled = true;
+        out.error = Some("Stopped. What was cleared before stopping is gone.".into());
+    }
+    out.items = items;
+    progress.finished.store(true, Ordering::Relaxed);
+    out
 }
 
-pub fn execute_cleanup(items: &[CleanItem], tree: &mut ScanTree) -> (u64, usize, Vec<String>) {
-    let mut freed = 0u64;
-    let mut removed = 0usize;
-    let mut errors = Vec::new();
-    for item in items.iter().filter(|i| i.selected) {
-        for t in &item.targets {
-            match delete_permanently(&t.path) {
-                Ok(()) => {
-                    freed = freed.saturating_add(t.size);
-                    removed += 1;
-                    tree.mark_deleted(t.node_id);
+/// Notes the nodes of a target that are no longer on the disk.
+fn collect_removed(t: &CleanTarget, out: &mut Vec<RemovedNode>) {
+    match t.kind {
+        TargetKind::RunDocker => {}
+        TargetKind::RemoveContents | TargetKind::EmptyBin => {
+            for (id, p) in &t.children {
+                if !exists_no_follow(p) {
+                    out.push(RemovedNode { node_id: *id, path: p.clone() });
                 }
-                Err(e) => errors.push(format!("{}: {e}", t.path)),
+            }
+        }
+        _ => {
+            if let Some(id) = t.node_id
+                && !exists_no_follow(&t.path)
+            {
+                out.push(RemovedNode { node_id: id, path: t.path.clone() });
             }
         }
     }
-    (freed, removed, errors)
+}
+
+/// Takes what was removed out of the scan's views; the folders above shrink. Nodes whose path
+/// no longer matches (another scan) are left alone. Returns how many were taken out.
+pub fn apply_removed(tree: &mut ScanTree, removed: &[RemovedNode]) -> usize {
+    let mut n = 0;
+    for r in removed {
+        let ok = tree
+            .nodes
+            .get(r.node_id)
+            .is_some_and(|node| !node.deleted && r.node_id != tree.root && same_path(&node.full_path, &r.path));
+        if ok {
+            tree.mark_deleted(r.node_id);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Clears the items whose `selected` flag is set, right away on this thread, and takes what
+/// is gone out of the tree. Returns (bytes freed, targets cleared, errors). Kept for the
+/// current UI; new code should use [`run_cleanup`] on a worker thread.
+pub fn execute_cleanup(items: &[CleanItem], tree: &mut ScanTree) -> (u64, usize, Vec<String>) {
+    if !tree.is_local {
+        return (0, 0, vec![REMOTE_REFUSED.into()]);
+    }
+    let selection = CleanupSelection {
+        roots: scan_roots(tree),
+        items: items.iter().filter(|i| i.selected && !i.targets.is_empty()).cloned().collect(),
+    };
+    if selection.items.is_empty() {
+        return (0, 0, vec!["Choose something to clear first.".into()]);
+    }
+    let progress = CleanupProgress::default();
+    let out = run_cleanup(selection, &progress);
+    apply_removed(tree, &out.removed);
+    (out.freed, out.cleared, out.errors)
+}
+
+/// Removes one target and returns the bytes it freed.
+pub(crate) fn clear_target(roots: &[String], t: &CleanTarget, env: &CleanupEnv, cancel: &AtomicBool) -> (u64, Result<(), String>) {
+    match t.kind {
+        TargetKind::RunDocker => {
+            return match env.runner.run(&t.program, &t.args, Duration::from_secs(30 * 60), cancel) {
+                Ok(o) if o.success => (t.size, Ok(())),
+                Ok(o) => (0, Err(format!("{}: {}", t.path, o.first_line()))),
+                Err(e) => (0, Err(format!("{}: {e}", t.path))),
+            };
+        }
+        TargetKind::EmptyBin if !is_abs(&t.path) => {
+            return match env.recycle_bin.empty() {
+                Ok(()) => (t.size, Ok(())),
+                Err(e) => (0, Err(format!("Recycle Bin: {e}"))),
+            };
+        }
+        _ => {}
+    }
+    if let Err(e) = check_removable_path(roots, &t.path) {
+        return (0, Err(e));
+    }
+    match t.kind {
+        TargetKind::RemoveWorktree => {
+            let why = env.worktree_busy(&t.path, cancel);
+            if !why.is_empty() {
+                return (0, Err(format!("{} was left alone: it is now {why}.", t.path)));
+            }
+            let git_dir = match worktree_git_dir(&t.path) {
+                Ok(g) => g,
+                Err(e) => return (0, Err(format!("{}: {e}", t.path))),
+            };
+            // Run git from the main repository, not from inside the folder it removes.
+            let common = dir_of(&dir_of(&git_dir));
+            let args: Vec<String> =
+                ["--git-dir", &common, "worktree", "remove", &t.path].iter().map(|s| s.to_string()).collect();
+            let git = env.runner.look_path("git").unwrap_or_else(|| "git".into());
+            match env.runner.run(&git, &args, Duration::from_secs(10 * 60), cancel) {
+                Ok(o) if o.success => (t.size, Ok(())),
+                Ok(o) => (size_gone(&t.path, t.size), Err(format!("{}: {}", t.path, o.first_line()))),
+                Err(e) => (size_gone(&t.path, t.size), Err(format!("{}: {e}", t.path))),
+            }
+        }
+        TargetKind::RunCommand => {
+            // The tool's own command knows its cache best; whatever it leaves is removed after.
+            if let Some(p) = env.runner.look_path(&t.program) {
+                let _ = env.runner.run(&p, &t.args, Duration::from_secs(30 * 60), cancel);
+            }
+            if !exists_no_follow(&t.path) {
+                return (t.size, Ok(()));
+            }
+            remove_tree(&t.path, t.size, cancel)
+        }
+        TargetKind::RemoveAvd => {
+            let (freed, res) = remove_tree(&t.path, t.size, cancel);
+            if res.is_ok() {
+                let ini = match Path::new(&t.path).extension() {
+                    Some(ext) => format!("{}.ini", &t.path[..t.path.len() - ext.len() - 1]),
+                    None => format!("{}.ini", t.path),
+                };
+                let _ = fs::remove_file(ini);
+            }
+            (freed, res)
+        }
+        TargetKind::RemoveContents | TargetKind::EmptyBin => {
+            let entries = match fs::read_dir(&t.path) {
+                Ok(e) => e,
+                Err(e) => return (0, Err(format!("{}: {}", t.path, os_error_text(&e)))),
+            };
+            let mut in_use = 0;
+            for e in entries.flatten() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if remove_all(&e.path()).is_err() {
+                    in_use += 1;
+                }
+            }
+            let freed = size_gone(&t.path, t.size);
+            if cancel.load(Ordering::Relaxed) {
+                return (freed, Err(format!("{}: Stopped.", t.path)));
+            }
+            if in_use > 0 {
+                return (
+                    freed,
+                    Err(format!(
+                        "{}: {} could not be removed, most likely because programs have them open.",
+                        t.path,
+                        count_text(in_use, "item")
+                    )),
+                );
+            }
+            (freed, Ok(()))
+        }
+        TargetKind::RemovePath | TargetKind::RunDocker => remove_tree(&t.path, t.size, cancel),
+    }
+}
+
+/// Removes a file or folder for good and returns the bytes it freed.
+pub(crate) fn remove_tree(path: &str, size: u64, cancel: &AtomicBool) -> (u64, Result<(), String>) {
+    if cancel.load(Ordering::Relaxed) {
+        return (0, Err("Stopped.".into()));
+    }
+    match remove_all(Path::new(path)) {
+        Ok(()) => (size, Ok(())),
+        Err((failed, e)) => (
+            size_gone(path, size),
+            Err(format!(
+                "{path}: {} could not be removed ({}). A program may have it open.",
+                failed.display(),
+                os_error_text(&e)
+            )),
+        ),
+    }
+}
+
+/// Removes `p` and everything below it without following links: a link or junction is
+/// removed, never what it points at. Read-only files and folders are made writable first.
+/// On failure, returns a path that is left and the error.
+pub(crate) fn remove_all(p: &Path) -> Result<(), (PathBuf, io::Error)> {
+    let meta = match fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err((p.to_path_buf(), e)),
+    };
+    let first = if meta.is_dir() && !platform::is_link(p, &meta) {
+        // std's remove_dir_all opens each folder relative to its parent and never follows
+        // links or junctions, so nothing outside the folder can be reached.
+        fs::remove_dir_all(p)
+    } else {
+        platform::remove_entry(p, &meta)
+    };
+    let Err(err) = first else {
+        return Ok(());
+    };
+    if err.kind() == io::ErrorKind::NotFound {
+        return Ok(());
+    }
+    // Make what is left writable, as in Go's module cache, and try once more.
+    make_writable(p);
+    let second = match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() && !platform::is_link(p, &m) => fs::remove_dir_all(p),
+        Ok(m) => platform::remove_entry(p, &m),
+    };
+    match second {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err((first_left(p).unwrap_or_else(|| p.to_path_buf()), e)),
+    }
+}
+
+/// Clears read-only flags below `p` without following links.
+fn make_writable(p: &Path) {
+    let mut stack = vec![p.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if platform::is_link(&cur, &meta) {
+            continue;
+        }
+        platform::make_writable(&cur, &meta);
+        if meta.is_dir()
+            && let Ok(rd) = fs::read_dir(&cur)
+        {
+            stack.extend(rd.flatten().map(|e| e.path()));
+        }
+    }
+}
+
+/// A file that is left below `p`, to name in an error.
+fn first_left(p: &Path) -> Option<PathBuf> {
+    let mut stack = vec![p.to_path_buf()];
+    let mut last_dir = None;
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.is_dir() && !platform::is_link(&cur, &meta) {
+            last_dir = Some(cur.clone());
+            if let Ok(rd) = fs::read_dir(&cur) {
+                stack.extend(rd.flatten().map(|e| e.path()));
+            }
+        } else {
+            return Some(cur);
+        }
+    }
+    last_dir
+}
+
+/// How much of a target was freed, from what is left of it.
+pub(crate) fn size_gone(path: &str, size: u64) -> u64 {
+    if !exists_no_follow(path) {
+        return size;
+    }
+    let mut left = 0u64;
+    let mut stack = vec![PathBuf::from(path)];
+    while let Some(cur) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if meta.is_dir() && !platform::is_link(&cur, &meta) {
+            if let Ok(rd) = fs::read_dir(&cur) {
+                stack.extend(rd.flatten().map(|e| e.path()));
+            }
+        } else if meta.is_file() {
+            left += meta.len();
+        }
+    }
+    size.saturating_sub(left)
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    //! Temporary folders and scans of them, for tests.
+    use crate::backend::tree::ScanTree;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::SystemTime;
+
+    /// A folder in the system's temporary folder, removed when dropped.
+    pub struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub fn new() -> Self {
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "kds-test-{}-{nanos}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let dir = PathBuf::from(super::clean_path(&dir.to_string_lossy()));
+            TempDir(dir)
+        }
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+        pub fn str(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+        pub fn join(&self, parts: &[&str]) -> String {
+            let mut p = self.0.clone();
+            for s in parts {
+                p.push(s);
+            }
+            p.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // remove_dir_all removes links and junctions, never what they point at.
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn write_sized(p: &str, size: usize) {
+        fs::create_dir_all(Path::new(p).parent().unwrap()).unwrap();
+        fs::write(p, vec![0u8; size]).unwrap();
+    }
+
+    /// Sets a file's or folder's modification time.
+    pub fn set_mtime(p: &str, t: SystemTime) {
+        #[cfg(windows)]
+        let f = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS so folders open too.
+            fs::OpenOptions::new().access_mode(0x100).custom_flags(0x0200_0000).open(p).unwrap()
+        };
+        #[cfg(not(windows))]
+        let f = fs::File::open(p).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(t).set_accessed(t)).unwrap();
+    }
+
+    /// Makes a junction on Windows, which needs no privilege, and a symlink elsewhere.
+    pub fn make_dir_link(target: &str, link: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            let ok = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J", link, target])
+                .output()
+                .map_err(|e| e.to_string())?
+                .status
+                .success();
+            if ok { Ok(()) } else { Err("mklink failed".into()) }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (target, link);
+            Err("no links here".into())
+        }
+    }
+
+    /// Scans a folder into a tree, as the scanner does: links are not followed.
+    pub fn scan(root: &str) -> ScanTree {
+        let mut t = ScanTree::new_root(root.to_string(), root.to_string(), true);
+        let mut stack = vec![(0usize, PathBuf::from(root))];
+        while let Some((id, dir)) = stack.pop() {
+            for e in fs::read_dir(&dir).unwrap().flatten() {
+                let meta = fs::symlink_metadata(e.path()).unwrap();
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                let full = e.path().to_string_lossy().into_owned();
+                let size = if meta.is_dir() { 0 } else { meta.len() };
+                let c = t.add_node(id, name, full, size, meta.is_dir(), false);
+                if meta.is_dir() {
+                    stack.push((c, e.path()));
+                }
+            }
+        }
+        t.finalize();
+        t
+    }
+
+    /// Finds a node by its path below the scan root.
+    pub fn node(t: &ScanTree, names: &[&str]) -> usize {
+        let mut id = t.root;
+        for n in names {
+            id = *t.nodes[id]
+                .children
+                .iter()
+                .find(|&&c| t.nodes[c].name == *n && !t.nodes[c].deleted)
+                .unwrap_or_else(|| panic!("{n} not found"));
+        }
+        id
+    }
+
+    /// The names a folder of the scan lists, sorted.
+    pub fn names(t: &ScanTree, id: usize) -> Vec<String> {
+        let mut v: Vec<String> =
+            t.nodes[id].children.iter().filter(|&&c| !t.nodes[c].deleted).map(|&c| t.nodes[c].name.clone()).collect();
+        v.sort();
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_util::*;
+    use super::*;
+    use crate::backend::cleanup_rules::system_skips;
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+
+    /// Never runs anything: docker and other tools are not found, and every call is
+    /// recorded.
+    #[derive(Default)]
+    struct FakeRunner {
+        calls: Mutex<Vec<String>>,
+        programs: Vec<&'static str>,
+    }
+
+    impl CommandRunner for FakeRunner {
+        fn look_path(&self, program: &str) -> Option<String> {
+            self.programs.contains(&program).then(|| program.to_string())
+        }
+        fn run(&self, program: &str, args: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+            self.calls.lock().unwrap().push(format!("{program} {}", args.join(" ")));
+            Ok(CommandOutput { success: true, ..Default::default() })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeBin {
+        emptied: Mutex<usize>,
+        size: Option<(u64, u64)>,
+    }
+
+    impl RecycleBin for FakeBin {
+        fn query(&self) -> Option<(u64, u64)> {
+            self.size
+        }
+        fn empty(&self) -> Result<(), String> {
+            *self.emptied.lock().unwrap() += 1;
+            Ok(())
+        }
+    }
+
+    /// A folder that stands in for a drive, with the user's folder inside it, keeping this
+    /// machine's Docker, Recycle Bin and git out of the results.
+    fn world() -> (TempDir, String, String, CleanupEnv) {
+        let dir = TempDir::new();
+        let root = dir.str();
+        let home = dir.join(&["Users", "me"]);
+        fs::create_dir_all(&home).unwrap();
+        let top = root.clone();
+        let env = CleanupEnv {
+            home: Some(home.clone()),
+            system_top: Arc::new(move |p| same_path(p, &top)),
+            runner: Arc::new(FakeRunner::default()),
+            recycle_bin: Arc::new(FakeBin::default()),
+            worktree_busy: Some(Arc::new(|_, _| String::new())),
+            trash: Arc::new(|p| remove_all(Path::new(p)).map_err(|(_, e)| e.to_string())),
+        };
+        (dir, root, home, env)
+    }
+
+    fn find(tree: &ScanTree, env: &CleanupEnv) -> CleanupReport {
+        let plan = plan_cleanup(tree, env).unwrap();
+        finish_cleanup(plan, env, &AtomicBool::new(false)).unwrap()
+    }
+
+    fn named<'a>(r: &'a CleanupReport, name: &str) -> Option<&'a CleanItem> {
+        r.items.iter().find(|i| i.title == name)
+    }
+
+    fn paths(it: &CleanItem) -> Vec<String> {
+        let mut v: Vec<String> = it.paths.iter().map(|p| p.path.clone()).collect();
+        v.sort();
+        v
+    }
+
+    fn j(base: &str, parts: &[&str]) -> String {
+        let mut p = PathBuf::from(base);
+        for s in parts {
+            p.push(s);
+        }
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn path_helpers() {
+        if cfg!(windows) {
+            assert_eq!(clean_path(r"C:\a\.\b\..\c\"), r"C:\a\c");
+            assert_eq!(clean_path("C:/x/y"), r"C:\x\y");
+            assert_eq!(clean_path(r"C:\"), r"C:\");
+            assert!(is_drive_root(r"C:\"));
+            assert!(is_drive_root(r"\\host\share\"));
+            assert!(!is_drive_root(r"C:\Users"));
+            assert!(is_inside(r"c:\users\me\x", r"C:\Users"));
+            assert!(same_path(r"C:\Users\", r"c:\users"));
+            assert_eq!(dir_of(r"C:\a\b"), r"C:\a");
+            assert_eq!(dir_of(r"C:\a"), r"C:\");
+        } else {
+            assert_eq!(clean_path("/a/./b/../c/"), "/a/c");
+            assert!(is_drive_root("/"));
+            assert!(!is_drive_root("/home"));
+            assert_eq!(dir_of("/a/b"), "/a");
+            assert_eq!(dir_of("/a"), "/");
+        }
+        let r = TempDir::new();
+        assert!(is_inside(&r.join(&["x", "y"]), &r.str()));
+        assert!(!is_inside(&r.str(), &r.str()));
+        assert!(!is_inside(&format!("{}-other", r.str()), &r.str()));
+        assert_eq!(count_text(1, "folder"), "1 folder");
+        assert_eq!(count_text(3, "folder"), "3 folders");
+    }
+
+    #[test]
+    fn cleanup_finds_clutter_in_the_scan() {
+        let (_dir, root, home, mut env) = world();
+        let h = |p: &[&str]| j(&home, p);
+        let r = |p: &[&str]| j(&root, p);
+
+        // JavaScript projects: only the outer node_modules is listed, in the user's folder and
+        // in projects elsewhere on the drive.
+        write_sized(&h(&["code", "web", "package.json"]), 10);
+        write_sized(&h(&["code", "web", "node_modules", "react", "index.js"]), 1000);
+        write_sized(&h(&["code", "web", "node_modules", "react", "node_modules", "x", "y.js"]), 500);
+        write_sized(&r(&["projects", "api", "node_modules", "express", "index.js"]), 2000);
+        // Programs' and other people's node_modules are left alone.
+        write_sized(&r(&[system_skips()[0], "Editor", "resources", "node_modules", "a.js"]), 3000);
+        write_sized(&r(&["Users", "other", "code", "node_modules", "a.js"]), 3000);
+        write_sized(&h(&["AppData", "Local", "Programs", "Editor", "node_modules", "a.js"]), 3000);
+        write_sized(&h(&[".vscode", "extensions", "ext", "node_modules", "a.js"]), 3000);
+        // Rust: target counts only beside Cargo.toml.
+        write_sized(&h(&["code", "rs", "Cargo.toml"]), 10);
+        write_sized(&h(&["code", "rs", "target", "debug", "app"]), 4000);
+        write_sized(&h(&["code", "notrust", "target", "keep.txt"]), 4000);
+        // Python: a .venv needs pyvenv.cfg.
+        write_sized(&h(&["code", "py", ".venv", "pyvenv.cfg"]), 10);
+        write_sized(&h(&["code", "py", ".venv", "lib", "x.py"]), 600);
+        write_sized(&h(&["code", "py2", "venv", "data.csv"]), 600);
+        // Caches at fixed places.
+        write_sized(&h(&["AppData", "Local", "npm-cache", "_cacache", "a"]), 700);
+        write_sized(&h(&[".npm", "_cacache", "b"]), 300);
+        write_sized(&h(&["AppData", "Local", "Google", "Chrome", "User Data", "Default", "Cache", "f"]), 900);
+        write_sized(&h(&["AppData", "Local", "Google", "Chrome", "User Data", "Profile 1", "Cache", "f"]), 100);
+        write_sized(&h(&["AppData", "Local", "Google", "Chrome", "User Data", "Default", "Bookmarks"]), 50);
+        // Installers: only old ones.
+        write_sized(&h(&["Downloads", "old-setup.exe"]), 1200);
+        write_sized(&h(&["Downloads", "new-setup.msi"]), 1200);
+        set_mtime(&h(&["Downloads", "old-setup.exe"]), SystemTime::now() - Duration::from_secs(60 * 24 * 3600));
+        // Agent worktrees: one in use, one free, one whose repository forgot it.
+        for name in ["busy", "free", "orphan"] {
+            write_sized(&h(&[".t3", "worktrees", "app", name, ".git"]), 20);
+            write_sized(&h(&[".t3", "worktrees", "app", name, "node_modules", "dep.js"]), 1500);
+        }
+        write_sized(&r(&["projects", "repo", ".claude", "worktrees", "feat", ".git"]), 20);
+        write_sized(&r(&["projects", "repo", ".claude", "worktrees", "feat", "main.go"]), 400);
+        env.worktree_busy = Some(Arc::new(|dir: &str, _: &AtomicBool| {
+            match Path::new(dir).file_name().and_then(|n| n.to_str()) {
+                Some("busy") => "with changes".to_string(),
+                Some("orphan") => "orphaned".to_string(),
+                _ => String::new(),
+            }
+        }));
+
+        let tree = scan(&root);
+        let st = find(&tree, &env);
+        assert!(st.home_in, "the user's folder is in the scan");
+        assert!(st.warnings.is_empty());
+
+        let nm = named(&st, "node_modules folders").expect("node_modules");
+        let mut want = vec![r(&["projects", "api", "node_modules"]), h(&["code", "web", "node_modules"])];
+        want.sort();
+        assert_eq!(paths(nm), want);
+        assert_eq!(nm.size, 3500);
+        assert!(nm.detail.starts_with("2 folders. "));
+        assert_eq!(nm.id, "projects:node_modules folders");
+        assert_eq!(paths(named(&st, "Rust build output").unwrap()), vec![h(&["code", "rs", "target"])]);
+        assert_eq!(paths(named(&st, "Python virtual environments").unwrap()), vec![h(&["code", "py", ".venv"])]);
+        let npm = named(&st, "npm cache").unwrap();
+        assert_eq!((npm.size, npm.count), (1000, 2));
+        let chrome = named(&st, "Chrome cache").unwrap();
+        assert_eq!((chrome.size, chrome.count), (1000, 2));
+        assert!(chrome.warning.is_some() && !chrome.is_recommended());
+        assert_eq!(paths(named(&st, "Old installers").unwrap()), vec![h(&["Downloads", "old-setup.exe"])]);
+        let t3 = named(&st, "T3 Code worktrees").unwrap();
+        assert_eq!(paths(t3), vec![h(&[".t3", "worktrees", "app", "free"])]);
+        assert!(t3.kept.as_deref().unwrap_or("").contains("1 with changes"), "{t3:?}");
+        let orphans = named(&st, "Orphaned worktrees").unwrap();
+        assert!(orphans.warning.is_some());
+        assert_eq!(paths(orphans), vec![h(&[".t3", "worktrees", "app", "orphan"])]);
+        assert_eq!(named(&st, "Claude Code worktrees").unwrap().count, 1);
+
+        // Nothing is listed twice.
+        let mut seen: HashMap<String, String> = HashMap::new();
+        for it in &st.items {
+            for p in &it.paths {
+                for (q, other) in &seen {
+                    assert!(
+                        !(p.path == *q || is_inside(&p.path, q) || is_inside(q, &p.path)),
+                        "{} ({}) overlaps {q} ({other})",
+                        p.path,
+                        it.title
+                    );
+                }
+                seen.insert(p.path.clone(), it.title.clone());
+            }
+        }
+
+        // Groups come in order with their totals, and items largest first within each.
+        let order: Vec<CleanGroup> = st.groups.iter().map(|g| g.group).collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+        for g in &st.groups {
+            assert_eq!(g.size, st.items_in(g.group).map(|i| i.size).sum::<u64>());
+        }
+        // Recommended chooses everything without a warning.
+        let mut st = st;
+        st.select_recommended();
+        assert!(st.items.iter().all(|i| i.selected == i.warning.is_none()));
+        assert!(st.recommended_ids().contains(&"projects:node_modules folders".to_string()));
+    }
+
+    #[test]
+    fn home_outside_the_scan_is_reported() {
+        let (_dir, root, _home, mut env) = world();
+        write_sized(&j(&root, &["p", "node_modules", "a.js"]), 10);
+        env.home = Some(j(&root, &["elsewhere"]));
+        let st = find(&scan(&root), &env);
+        assert!(!st.home_in);
+        assert_eq!(st.warnings, vec!["Your user folder was not scanned, so its caches are not listed.".to_string()]);
+        assert!(named(&st, "node_modules folders").is_some());
+    }
+
+    #[test]
+    fn cleanup_clears_and_the_scan_forgets_it() {
+        let (_dir, root, home, env) = world();
+        let h = |p: &[&str]| j(&home, p);
+        write_sized(&h(&["code", "a", "node_modules", "zzqqdep.js"]), 1000);
+        write_sized(&h(&["code", "a", "index.js"]), 10);
+        write_sized(&h(&[".gradle", "caches", "c"]), 800);
+        write_sized(&h(&["AppData", "Local", "Temp", "t1.tmp"]), 100);
+        write_sized(&h(&["AppData", "Local", "Temp", "sub", "t2.tmp"]), 100);
+
+        let mut tree = scan(&root);
+        let code_a = node(&tree, &["Users", "me", "code", "a"]);
+        let (before_size, before_files) = (tree.nodes[tree.root].size, tree.nodes[tree.root].files);
+        let mut st = find(&tree, &env);
+        let ids: Vec<String> = ["node_modules folders", "Temporary files"]
+            .iter()
+            .map(|n| named(&st, n).unwrap_or_else(|| panic!("no {n}")).id.clone())
+            .collect();
+        st.check_tree(&tree).unwrap();
+        let sel = st.selection(&ids).unwrap();
+        let progress = CleanupProgress::default();
+        let out = run_cleanup_with(sel, &progress, &env);
+        assert!(out.error.is_none() && out.errors.is_empty(), "{out:?}");
+        assert_eq!(out.freed, 1200);
+        assert_eq!(progress.snapshot(), (1200, 1200, 1200));
+        assert!(progress.finished.load(Ordering::Relaxed));
+        for gone in [h(&["code", "a", "node_modules"]), h(&["AppData", "Local", "Temp", "t1.tmp"]), h(&["AppData", "Local", "Temp", "sub"])] {
+            assert!(!exists_no_follow(&gone), "{gone} is still there");
+        }
+        for kept in [h(&["code", "a", "index.js"]), h(&[".gradle", "caches", "c"]), h(&["AppData", "Local", "Temp"])] {
+            assert!(exists_no_follow(&kept), "{kept} was removed");
+        }
+        st.apply_outcome(&out);
+        assert!(named(&st, "node_modules folders").is_none());
+        assert!(named(&st, "Gradle caches").is_some());
+
+        // The scan's views no longer show what was cleared, and the folders above shrank.
+        assert_eq!(apply_removed(&mut tree, &out.removed), 3);
+        assert_eq!(names(&tree, code_a), vec!["index.js".to_string()]);
+        assert!(names(&tree, node(&tree, &["Users", "me", "AppData", "Local", "Temp"])).is_empty());
+        let root_node = &tree.nodes[tree.root];
+        assert_eq!(before_size - root_node.size, 1200);
+        assert_eq!(before_files - root_node.files, 3);
+        // Looking again does not offer what is gone.
+        let st = find(&tree, &env);
+        assert!(named(&st, "node_modules folders").is_none());
+    }
+
+    #[test]
+    fn delete_from_the_scan() {
+        use crate::backend::delete::{DeleteProgress, delete_with, prepare_delete};
+        let (_dir, root, home, mut env) = world();
+        write_sized(&j(&home, &["big.iso"]), 5000);
+        write_sized(&j(&home, &["keep.txt"]), 7);
+        write_sized(&j(&home, &["old", "a.bin"]), 300);
+        let mut tree = scan(&root);
+        let me = node(&tree, &["Users", "me"]);
+        let trashed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let t2 = trashed.clone();
+        env.trash = Arc::new(move |p| {
+            t2.lock().unwrap().push(p.to_string());
+            remove_all(Path::new(p)).map_err(|(_, e)| e.to_string())
+        });
+
+        let big = node(&tree, &["Users", "me", "big.iso"]);
+        let job = prepare_delete(&tree, &[big]).unwrap();
+        let out = delete_with(&job, false, &DeleteProgress::default(), &env);
+        assert!(out.errors.is_empty() && out.freed == 5000, "{out:?}");
+        assert_eq!(*trashed.lock().unwrap(), vec![j(&home, &["big.iso"])]);
+        apply_removed(&mut tree, &out.removed);
+
+        let old = node(&tree, &["Users", "me", "old"]);
+        let job = prepare_delete(&tree, &[old]).unwrap();
+        let out = delete_with(&job, true, &DeleteProgress::default(), &env);
+        assert!(out.errors.is_empty() && out.freed == 300, "{out:?}");
+        assert!(!exists_no_follow(&j(&home, &["old"])));
+        apply_removed(&mut tree, &out.removed);
+        assert_eq!(names(&tree, me), vec!["keep.txt".to_string()]);
+
+        // The scanned folder itself, and scans of a server, are refused.
+        assert!(prepare_delete(&tree, &[tree.root]).is_err());
+        assert!(check_removable(&tree, tree.root).is_err());
+        let keep = node(&tree, &["Users", "me", "keep.txt"]);
+        tree.is_local = false;
+        assert_eq!(prepare_delete(&tree, &[keep]).unwrap_err(), REMOTE_REFUSED);
+    }
+
+    #[test]
+    fn check_removable_stays_inside_scanned_folders() {
+        let root = TempDir::new();
+        let other = TempDir::new();
+        write_sized(&root.join(&["p", "node_modules", "x"]), 1);
+        write_sized(&other.join(&["precious", "x"]), 1);
+        let roots = vec![root.str()];
+        check_removable_path(&roots, &root.join(&["p", "node_modules"])).unwrap();
+        let vol_root = {
+            let s = root.str();
+            let vl = volume_len(&s);
+            format!("{}{SEP}", &s[..vl])
+        };
+        let other_name = other.path().file_name().unwrap().to_string_lossy().into_owned();
+        let sneaky = format!("{}{SEP}p{SEP}..{SEP}..{SEP}{other_name}", root.str());
+        for p in [root.str(), other.str(), other.join(&["precious"]), "relative".to_string(), vol_root, sneaky] {
+            assert!(check_removable_path(&roots, &p).is_err(), "{p} was allowed");
+        }
+        assert!(check_removable_path(&roots, &root.join(&["p", "missing"])).is_err());
+        // A folder reached through a link is refused, whatever it points at.
+        let link = root.join(&["link"]);
+        if make_dir_link(&other.join(&["precious"]), &link).is_err() {
+            eprintln!("cannot make a link here");
+            return;
+        }
+        let err = check_removable_path(&roots, &j(&link, &["x"])).unwrap_err();
+        assert!(err.contains("reached through a link"), "{err}");
+        assert!(exists_no_follow(&other.join(&["precious", "x"])));
+    }
+
+    #[test]
+    fn cleanup_removes_folder_links_not_their_targets() {
+        let root = TempDir::new();
+        let other = TempDir::new();
+        write_sized(&other.join(&["keep.txt"]), 5);
+        let nm = root.join(&["p", "node_modules"]);
+        write_sized(&j(&nm, &["a.js"]), 5);
+        if make_dir_link(&other.str(), &j(&nm, &["linked"])).is_err() {
+            eprintln!("cannot make a link here");
+            return;
+        }
+        let t = CleanTarget::new(TargetKind::RemovePath, nm.clone(), 5);
+        let (_, res) = clear_target(&[root.str()], &t, &CleanupEnv::system(), &AtomicBool::new(false));
+        res.unwrap();
+        assert!(!exists_no_follow(&nm));
+        assert!(exists_no_follow(&other.join(&["keep.txt"])), "the link's target lost its files");
+    }
+
+    #[test]
+    fn worktree_removed_with_git() {
+        if look_path("git").is_none() {
+            eprintln!("git is not installed");
+            return;
+        }
+        let dir = TempDir::new();
+        let root = dir.str();
+        let repo = j(&root, &["repo"]);
+        let git = |cwd: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        write_sized(&j(&repo, &["a.txt"]), 3);
+        git(&root, &["init", "-q", &repo]);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "first"]);
+        let wt = j(&root, &[".t3", "worktrees", "repo", "wt"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "feature", &wt]);
+
+        // A worktree just made counts as recently used.
+        let mut env = CleanupEnv::system();
+        assert_eq!(env.worktree_busy(&wt, &AtomicBool::new(false)), "used recently");
+        env.worktree_busy = Some(Arc::new(|_, _| String::new()));
+        let t = CleanTarget::new(TargetKind::RemoveWorktree, wt.clone(), 3);
+        let (_, res) = clear_target(&[root.clone()], &t, &env, &AtomicBool::new(false));
+        res.unwrap();
+        assert!(!exists_no_follow(&wt), "worktree folder is still there");
+        // The branch stays.
+        git(&repo, &["rev-parse", "--verify", "feature"]);
+    }
+
+    #[test]
+    fn orphaned_worktree() {
+        let dir = TempDir::new();
+        let gitfile = dir.join(&[".git"]);
+        fs::write(&gitfile, format!("gitdir: {}\n", dir.join(&["gone", ".git", "worktrees", "x"]))).unwrap();
+        let env = CleanupEnv::system();
+        assert_eq!(env.worktree_busy(&dir.str(), &AtomicBool::new(false)), "used recently");
+        let old = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
+        set_mtime(&gitfile, old);
+        set_mtime(&dir.str(), old);
+        assert_eq!(env.worktree_busy(&dir.str(), &AtomicBool::new(false)), "orphaned");
+    }
+
+    #[test]
+    fn docker_and_recycle_bin_use_the_injected_programs() {
+        struct Docker(Mutex<Vec<String>>);
+        impl CommandRunner for Docker {
+            fn look_path(&self, p: &str) -> Option<String> {
+                (p == "docker").then(|| "docker".into())
+            }
+            fn run(&self, _: &str, args: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+                self.0.lock().unwrap().push(args.join(" "));
+                let stdout = if args[0] == "system" {
+                    "Images\t1.5GB (40%)\nContainers\t0B\nLocal Volumes\t2GB\nBuild Cache\t512.3MB\n".into()
+                } else {
+                    String::new()
+                };
+                Ok(CommandOutput { success: true, stdout, ..Default::default() })
+            }
+        }
+        let (_dir, root, _home, mut env) = world();
+        let docker = Arc::new(Docker(Mutex::new(Vec::new())));
+        let bin = Arc::new(FakeBin { size: Some((4096, 3)), ..Default::default() });
+        env.runner = docker.clone();
+        env.recycle_bin = bin.clone();
+        let st = find(&scan(&root), &env);
+        let images = named(&st, "Unused Docker images").unwrap();
+        assert_eq!(images.size, 1_500_000_000);
+        assert!(images.warning.is_some());
+        assert_eq!(named(&st, "Docker build cache").unwrap().size, 512_300_000);
+        let rb = named(&st, "Recycle Bin").unwrap();
+        assert_eq!((rb.size, rb.detail.as_str()), (4096, "3 deleted items on all drives"));
+        assert!(named(&st, "Local Volumes").is_none());
+
+        let ids = vec![images.id.clone(), rb.id.clone()];
+        let out = run_cleanup_with(st.selection(&ids).unwrap(), &CleanupProgress::default(), &env);
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(out.freed, 1_500_004_096);
+        assert_eq!(*bin.emptied.lock().unwrap(), 1);
+        assert!(docker.0.lock().unwrap().contains(&"image prune -af".to_string()));
+    }
+
+    #[test]
+    fn cancel_stops_before_the_next_target() {
+        let (_dir, root, home, env) = world();
+        write_sized(&j(&home, &["a", "node_modules", "x"]), 10);
+        write_sized(&j(&home, &["b", "node_modules", "x"]), 10);
+        let tree = scan(&root);
+        let st = find(&tree, &env);
+        let sel = st.selection(&["projects:node_modules folders".to_string()]).unwrap();
+        let progress = CleanupProgress::default();
+        progress.cancel();
+        let out = run_cleanup_with(sel, &progress, &env);
+        assert!(out.cancelled);
+        assert_eq!(out.error.as_deref(), Some("Stopped. What was cleared before stopping is gone."));
+        assert_eq!(out.freed, 0);
+        assert!(exists_no_follow(&j(&home, &["a", "node_modules"])));
+        assert_eq!(out.items[0].targets.len(), 2);
+    }
+
+    #[test]
+    fn docker_bytes_reads_sizes() {
+        for (s, want) in [("1.25GB", 1_250_000_000u64), ("512.3MB (40%)", 512_300_000), ("0B", 0), ("10kB", 10_000), ("2TB", 2_000_000_000_000)] {
+            assert_eq!(docker_bytes(s), Some(want), "{s}");
+        }
+        assert_eq!(docker_bytes("n/a"), None);
+    }
 }
