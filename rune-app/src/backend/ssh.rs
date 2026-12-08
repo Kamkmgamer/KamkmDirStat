@@ -235,5 +235,6 @@ print(json.dumps({
         interfaces: Vec::<NetIfaceSample>::new(),
         total_process_count: 0,
         processes: Vec::<ProcessSample>::new(),
+        ..Default::default()
     })
 }

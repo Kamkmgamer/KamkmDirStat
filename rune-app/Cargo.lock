@@ -1665,6 +1665,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dirs",
+ "flate2",
  "libc",
  "open",
  "rayon",
