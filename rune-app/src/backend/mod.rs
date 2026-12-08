@@ -1,8 +1,10 @@
 pub mod cleanup;
+pub mod cleanup_rules;
 pub mod delete;
 pub mod drives;
 pub mod history;
 pub mod monitor;
+pub mod open;
 pub mod scanner;
 pub mod search;
 pub mod ssh;
