@@ -83,6 +83,10 @@ pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             true
         }
         Key::Delete if !typing && !m.alt && !m.ctrl && !m.cmd => {
+            // Drive search results are never deleted from the app.
+            if files && crate::ui::drives_state::showing_drive_hits(s) {
+                return false;
+            }
             let target = if files { sw(s).selected_hit_ref() } else { sw(s).selected_ref() };
             match target {
                 Some(t) if st::can_delete(s) => {

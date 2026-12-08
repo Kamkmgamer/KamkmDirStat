@@ -55,9 +55,8 @@ pub enum SortKey {
     Files,
 }
 
-/// What the search box searches. `Drives` is the hook for "All drives" (searching every
-/// drive without a scan, Windows); until it is wired, only `Scan` is offered and
-/// [`drives_search_available`] is false.
+/// What the search box searches: the scan, or every drive of this computer without a scan
+/// ("All drives", Windows; see `drives_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FindScope {
     #[default]
@@ -65,10 +64,10 @@ pub enum FindScope {
     Drives,
 }
 
-/// Whether "All drives" can be searched. The agent adding drive indexes makes this true on
-/// Windows and runs [`FindScope::Drives`] queries in [`start_search`].
+/// Whether "All drives" can be searched (Windows); [`start_search`] hands those queries to
+/// `drives_state`.
 pub fn drives_search_available() -> bool {
-    false
+    crate::ui::drives_state::available()
 }
 
 /// A file or folder of the scan that a menu, a key or a dialog acts on, as `target` in the
@@ -379,6 +378,8 @@ pub enum PendingAction {
     Download { path: String, name: String },
     Clear { ids: Vec<String> },
     RestartAdmin,
+    /// Set up (`install`) or remove the background indexer of every-drive search.
+    SetupIndexer { install: bool },
 }
 
 /// A question asked before something that cannot be undone, as `confirmAction` in the Go
@@ -1073,9 +1074,11 @@ pub fn ask_restart_admin(s: &mut AppState) {
 fn restart_admin(s: &mut AppState) {
     bg(s, "restart-admin", drives::launch_elevated, |s, res| match res {
         Ok(()) => {
-            // The new window takes over: this one's results close with it.
+            // The new window takes over: this one's results close with it, and the drive
+            // indexes, monitors, history and tray icon are put away first.
             s.local.storage.close_results();
             s.remote.storage.close_results();
+            crate::shell::shutdown(s);
             std::process::exit(0);
         }
         Err(e) => toast_error(s, e),
@@ -1206,11 +1209,12 @@ pub fn start_search(s: &mut AppState) {
     let tab = s.machine_tab;
     let st = sw_mut(s);
     let seq = st.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    let Some(results) = st.results.clone() else {
-        // FindScope::Drives is searched by the drive index once it is wired.
+    let drives = st.scope == FindScope::Drives && drives_search_available();
+    let results = st.results.clone();
+    if results.is_none() && !drives {
         st.search = None;
         return;
-    };
+    }
     let seqs = st.search_seq.clone();
     // "Searching…" appears only when a search takes a while.
     if let Some(h) = s.handle.clone() {
@@ -1227,6 +1231,10 @@ pub fn start_search(s: &mut AppState) {
             }
         });
     }
+    let Some(results) = results.filter(|_| !drives) else {
+        crate::ui::drives_state::start_search(s, q, tab, seq, seqs);
+        return;
+    };
     let text = q.text.clone();
     if matches!(*results, ScanResults::Remote(_)) {
         // A server scan is searched through its machine, one query at a time.
@@ -1338,6 +1346,10 @@ pub fn show_in_folder(s: &mut AppState, item: &ItemRef) {
 
 /// Double-click or Enter on a result: a folder opens in the list, a file with its program.
 pub fn open_hit(s: &mut AppState, item: &ItemRef) {
+    if crate::ui::drives_state::showing_drive_hits(s) {
+        crate::ui::drives_state::open_selected(s);
+        return;
+    }
     if item.dir {
         exit_files(s);
         go(s, item.id);
@@ -1383,7 +1395,7 @@ pub fn open_item(s: &mut AppState, item: &ItemRef, action: OpenAction, folder_it
     );
 }
 
-fn after_open(s: &mut AppState, action: OpenAction, res: Result<OpenStatus, String>) {
+pub(crate) fn after_open(s: &mut AppState, action: OpenAction, res: Result<OpenStatus, String>) {
     match res {
         Ok(st) if st.confirm == Some(ConfirmKind::Run) => {
             s.storage_ui.confirm = Some(StorageConfirm {
@@ -1771,6 +1783,7 @@ pub fn confirm_ok(s: &mut AppState) {
         PendingAction::Download { path, name } => crate::ui::server_state::download(s, path, name),
         PendingAction::Clear { ids } => clean_run(s, ids),
         PendingAction::RestartAdmin => restart_admin(s),
+        PendingAction::SetupIndexer { install } => crate::ui::drives_state::run_setup(s, install),
     }
 }
 

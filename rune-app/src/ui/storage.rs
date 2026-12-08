@@ -15,18 +15,18 @@ use crate::ui::shortcuts_storage::SEARCH_KEY;
 use crate::ui::state::{AppState, MachineTab};
 use crate::ui::storage_state::{self as st, FindScope, ItemRef, SortKey, StorageWs, sw, sw_mut};
 use crate::ui::treemap::{LeafKind, RenderedTreemap, file_color, rgb_color};
-use crate::ui::{fs, fs_medium};
+use crate::ui::{drives_bar, drives_state, fs, fs_medium};
 use rune::{
     Align, Color, Cursor, El, Phase, PointerButton, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col,
     el, row, text, text_input,
 };
 
-const ROW_H: f32 = 32.0;
-const C_SIZE: f32 = 104.0;
+pub(crate) const ROW_H: f32 = 32.0;
+pub(crate) const C_SIZE: f32 = 104.0;
 const C_SHARE: f32 = 180.0;
 const C_FILES: f32 = 96.0;
-const C_WHERE: f32 = 300.0;
-const C_ACT: f32 = 30.0;
+pub(crate) const C_WHERE: f32 = 300.0;
+pub(crate) const C_ACT: f32 = 30.0;
 const TOOLBAR_H: f32 = 74.0;
 const SPLITTER_H: f32 = 10.0;
 
@@ -40,16 +40,17 @@ fn pct(a: u64, b: u64) -> String {
 }
 
 /// A bottom border line inside a row-based table.
-fn rule(p: Palette) -> El {
+pub(crate) fn rule(p: Palette) -> El {
     el().w_full().h(1.0).fill(p.border)
 }
 
 /// A square icon button: `.icon-btn` (30 px) or `.icon-btn.sm` (24 px).
-fn icon_btn(key: &str, label: &str, icon: El, size: f32, enabled: bool, p: Palette) -> El {
+pub(crate) fn icon_btn(key: &str, label: &str, icon: El, size: f32, enabled: bool, p: Palette) -> El {
     let b = row()
         .key(key.to_string())
         .role("button")
         .label(label)
+        .help(label)
         .focusable(enabled)
         .disabled(!enabled)
         .size(size, size)
@@ -60,7 +61,7 @@ fn icon_btn(key: &str, label: &str, icon: El, size: f32, enabled: bool, p: Palet
 }
 
 /// `.btn.sm`: a bordered 26 px button with an optional icon.
-fn btn_sm(key: &str, icon: Option<El>, label: &str, active: bool, p: Palette) -> El {
+pub(crate) fn btn_sm(key: &str, icon: Option<El>, label: &str, active: bool, p: Palette) -> El {
     let mut b = row()
         .key(key.to_string())
         .role("button")
@@ -144,7 +145,7 @@ fn link(key: &str, label: &str, enabled: bool, p: Palette) -> El {
 }
 
 /// A file's colour swatch or a folder icon.
-fn item_icon(dir: bool, name: &str, tm: Option<&RenderedTreemap>, p: Palette) -> El {
+pub(crate) fn item_icon(dir: bool, name: &str, tm: Option<&RenderedTreemap>, p: Palette) -> El {
     if dir {
         icons::folder(16.0, p.text_faint)
     } else {
@@ -153,7 +154,7 @@ fn item_icon(dir: bool, name: &str, tm: Option<&RenderedTreemap>, p: Palette) ->
 }
 
 /// A row is drawn selected, flashed ("Show in its folder") or plain.
-fn row_fill(selected: bool, flash: bool, p: Palette) -> Color {
+pub(crate) fn row_fill(selected: bool, flash: bool, p: Palette) -> Color {
     if flash {
         p.accent_surface
     } else if selected {
@@ -491,7 +492,7 @@ fn entry_row(stw: &StorageWs, entry: &Entry, total: u64, tm: Option<&RenderedTre
 // The Files view (search)
 
 /// A name with its matched characters marked, from code point positions.
-fn marked_name(name: &str, matched: &[usize], p: Palette) -> El {
+pub(crate) fn marked_name(name: &str, matched: &[usize], p: Palette) -> El {
     let mut out = row().min_w(0.0).shrink().center_y().clip_rounded(0.0);
     if matched.is_empty() {
         return out.child(text(name.to_string()).font(fs(13.0)).color(p.text).truncate());
@@ -597,13 +598,14 @@ fn check_box(on: bool, p: Palette) -> El {
 fn search_panel(s: &AppState, p: Palette) -> El {
     let stw = sw(s);
     let text_now = s.search_edit.text.trim().to_string();
-    let mut bar = files_bar(p);
+    // The filters wrap onto a second line when they don't fit, as the page's `.files-bar`.
+    let mut bar = files_bar(p).flex_wrap();
     if stw.ready() && st::drives_search_available() {
         let scope = stw.scope;
         bar = bar.child(
             segmented(p)
-                .child(seg_btn("scope-scan", "This scan", scope == FindScope::Scan, p).on_press(|s: &mut AppState| sw_mut(s).scope = FindScope::Scan))
-                .child(seg_btn("scope-drives", "All drives", scope == FindScope::Drives, p).on_press(|s: &mut AppState| sw_mut(s).scope = FindScope::Drives)),
+                .child(seg_btn("scope-scan", "This scan", scope == FindScope::Scan, p).on_press(|s: &mut AppState| drives_state::set_scope(s, FindScope::Scan)))
+                .child(seg_btn("scope-drives", "All drives", scope == FindScope::Drives, p).on_press(|s: &mut AppState| drives_state::set_scope(s, FindScope::Drives))),
         );
     }
     let mut pills = row().gap(4.0).center_y();
@@ -641,7 +643,6 @@ fn search_panel(s: &AppState, p: Palette) -> El {
                 .child(seg_btn("sort-size", "Largest", !best, p).on_press(|s: &mut AppState| st::set_find_sort(s, "size"))),
         );
     }
-    bar = bar.child(el().grow(1.0));
     // The count of what was found, as the Go page's `#found`.
     let found: El = if let Some(e) = &stw.search_error {
         text(e.clone()).font(fs(12.0)).color(p.error_fg).truncate()
@@ -662,7 +663,16 @@ fn search_panel(s: &AppState, p: Palette) -> El {
     } else {
         el()
     };
-    bar = bar.child(found).child(close_btn("btn-search-close", p).on_press(st::exit_files));
+    // The count and Close keep to the right, also when the filters wrap.
+    bar = bar.child(
+        row()
+            .grow(1.0)
+            .justify_end()
+            .gap(10.0)
+            .center_y()
+            .child(found)
+            .child(close_btn("btn-search-close", p).on_press(st::exit_files)),
+    );
 
     let has_text = !text_now.is_empty();
     let sort_mark = |sort: &str| -> Option<bool> {
@@ -679,8 +689,10 @@ fn search_panel(s: &AppState, p: Palette) -> El {
     let tm = stw.treemap.as_ref();
     let mut list = col().w_full();
     if let Some(r) = &stw.search {
+        let drives = r.scope == FindScope::Drives;
         for (i, h) in r.result.hits.iter().enumerate() {
-            list = list.child(hit_row(stw, i, h, tm, p)).child(rule(p));
+            let row = if drives { drives_bar::hit_row(stw, i, h, p) } else { hit_row(stw, i, h, tm, p) };
+            list = list.child(row).child(rule(p));
         }
         let shown = r.result.hits.len();
         if r.result.total > shown {
@@ -692,7 +704,7 @@ fn search_panel(s: &AppState, p: Palette) -> El {
             ));
         }
         if r.result.hits.is_empty() {
-            let msg = if r.scope == FindScope::Drives {
+            let msg = if r.scope == FindScope::Drives && s.drives_ui.busy {
                 "Nothing found yet. The drives are still being indexed."
             } else if !r.text.is_empty() {
                 "Nothing matches. Check the spelling, or choose All above."
@@ -706,6 +718,9 @@ fn search_panel(s: &AppState, p: Palette) -> El {
     }
 
     let mut c = col().w_full().h_full().min_h(0.0).child(bar).child(rule(p));
+    if let Some(drive_bar) = drives_bar::view(s, p) {
+        c = c.child(drive_bar).child(rule(p));
+    }
     if stw.ext_open {
         c = c.child(ext_list(stw, p));
     }
@@ -1230,7 +1245,7 @@ fn map_body(stw: &StorageWs, p: Palette) -> El {
 // -----------------------------------------------------------------------------------------
 // Toasts
 
-fn toast_view(s: &AppState, p: Palette) -> Option<El> {
+pub(crate) fn toast_view(s: &AppState, p: Palette) -> Option<El> {
     let (msg, error, progress, sub, action, notice) = match &s.storage_ui.toast {
         Some(t) => (t.text.clone(), t.error, t.progress, t.sub.clone(), t.action.clone(), false),
         None => (s.notice.clone()?, true, None, None, None, true),

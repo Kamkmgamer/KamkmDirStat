@@ -159,6 +159,10 @@ pub struct AppState {
     /// The SSH server tab: the rest of the connection form, the server and its host key
     /// question (see `server_state`).
     pub server: crate::ui::server_state::ServerUi,
+    /// Searching every drive without a scan (see `drives_state`).
+    pub drives_ui: crate::ui::drives_state::DrivesUi,
+    /// Background mode: the window hidden in the notification area (see `crate::shell`).
+    pub shell: crate::shell::ShellState,
 }
 
 impl Default for AppState {
@@ -236,6 +240,8 @@ impl AppState {
             notice: None,
             storage_ui: StorageUi::default(),
             server: Default::default(),
+            drives_ui: Default::default(),
+            shell: Default::default(),
         }
     }
 

@@ -4,6 +4,7 @@
 mod backend;
 mod format;
 mod settings;
+mod shell;
 mod theme;
 mod ui;
 
@@ -148,6 +149,18 @@ fn demo_server_sudo(s: &mut AppState) {
     if let Some(p) = p {
         s.ask_end_process(&p, false);
     }
+}
+
+/// Every-drive search over demo drives in state `kind` (see `drives_state::demo_status`),
+/// before any scan, with `text` typed.
+fn drives_scene(s: &mut AppState, kind: &str, text: &str) {
+    snap_overrides(s);
+    s.handle = None;
+    s.active_tab = ViewTab::Storage;
+    ui::drives_state::use_demo(s, kind);
+    s.search_edit = rune::TextEdit::new(text);
+    ui::storage_state::enter_files(s);
+    ui::storage_state::poll(s);
 }
 
 /// The app with its scenes and hooks; `main` runs it and the tests drive it headless.
@@ -311,6 +324,29 @@ fn build_app() -> App<AppState> {
             ("server-download", |s| server_scene(s, ViewTab::Storage, ui::server_state::demo_download)),
             ("server-activity", |s| server_scene(s, ViewTab::Activity, demo_server_activity)),
             ("server-sudo", |s| server_scene(s, ViewTab::Activity, demo_server_sudo)),
+            ("drives-search", |s| drives_scene(s, "indexing", "report")),
+            ("drives-largest", |s| drives_scene(s, "live", "")),
+            ("drives-service", |s| drives_scene(s, "service", "report")),
+            ("drives-outdated", |s| drives_scene(s, "outdated", "report")),
+            ("drives-setup", |s| drives_scene(s, "setup", "report")),
+            ("drives-unreachable", |s| drives_scene(s, "unreachable", "report")),
+            ("drives-looking", |s| drives_scene(s, "empty", "report")),
+            ("drives-setup-confirm", |s| {
+                drives_scene(s, "indexing", "report");
+                ui::drives_state::ask_service(s);
+            }),
+            ("drives-remove-confirm", |s| {
+                drives_scene(s, "service", "report");
+                ui::drives_state::ask_remove(s);
+            }),
+            ("drives-scope", |s| {
+                storage_scene(s);
+                ui::drives_state::use_demo(s, "live");
+                s.search_edit = rune::TextEdit::new("report");
+                ui::storage_state::enter_files(s);
+                ui::storage_state::poll(s);
+                ui::drives_state::set_scope(s, ui::storage_state::FindScope::Drives);
+            }),
         ],
         poll: Some(ui::poll),
         ..AppSpec::new("KamkmDirStat", (1320.0, 850.0), AppState::default, ui::view)
@@ -321,6 +357,9 @@ fn build_app() -> App<AppState> {
         .titlebar(Titlebar::new(44.0))
         // Platforms without native pop-up menus (Linux) draw them in the window.
         .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req))
+        // Windows: closing the window hides it in the notification area; Exit there quits.
+        .on_close_request(shell::on_close_request)
+        .on_quit(|s, _| shell::shutdown(s))
         .on_key_capture(|s, ev, tx| {
             ui::server_view::on_key_capture(s, ev, tx) || ui::shortcuts::on_key_capture(s, ev, tx) || ui::shortcuts_storage::on_key_capture(s, ev, tx)
         })
@@ -330,8 +369,17 @@ fn main() {
     if backend::driveindex::handle_service_command(&std::env::args().skip(1).collect::<Vec<_>>()) {
         return;
     }
+    // A window run (not a --snap or other headless run) is the app's only copy: a second
+    // launch shows the first copy's window and ends here.
+    let windowed = !rune::is_headless();
+    if windowed && !shell::claim_single_instance(backend::drives::was_restarted()) {
+        return;
+    }
     let app = build_app();
     let handle = app.handle();
+    if windowed {
+        shell::start(handle.clone());
+    }
     let ready_handle = handle.clone();
     app.init(move || AppState::new(Some(handle)))
         .on_ready(move |_| {
@@ -622,7 +670,8 @@ mod tests {
         tap_settled(&mut rt, "btn-clear-scan");
         assert!(rt.state.local.storage.results.is_none());
         assert!(rt.state.local.storage.view.is_none());
-        assert!(!st::find_available(&rt.state));
+        // Without a scan the search box stays only where every drive can be searched.
+        assert_eq!(st::find_available(&rt.state), st::drives_search_available());
     }
 
     #[test]
@@ -693,6 +742,132 @@ mod tests {
         assert!(rt.state.local.monitor_running);
         tap(&mut rt, "machine-This PC");
         assert_eq!(rt.state.machine_tab, MachineTab::Local);
+    }
+
+    /// A runtime with the app's real hooks before any scan.
+    fn bare_runtime() -> Runtime<AppState> {
+        let mut rt = build_app().init(AppState::default).headless_runtime((1320.0, 850.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn closing_hides_to_the_tray_and_exit_stops_everything() {
+        use rune::{CloseResponse, QuitReason};
+        // Without a tray icon (Linux, macOS, Explorer not running) closing quits, as in Go.
+        let mut rt = bare_runtime();
+        assert_eq!(rt.request_close(), CloseResponse::Close);
+
+        shell::TEST_TRAY.with(|t| t.set(true));
+        let mut rt = bare_runtime();
+        assert_eq!(rt.request_close(), CloseResponse::Defer, "the window hides instead");
+        assert!(rt.state.shell.hidden && rt.state.shell.notified, "the notice is shown the first time");
+        assert!(!rt.window_closed());
+        shell::show_window(&mut rt.state);
+        assert!(!rt.state.shell.hidden);
+        assert_eq!(rt.request_close(), CloseResponse::Defer);
+
+        // The tray's Exit quits, which stops the monitors and drive search.
+        rt.update(|s, _| s.start_local_monitor());
+        rt.request_quit(QuitReason::User);
+        assert!(rt.quitted());
+        assert!(rt.state.shell.exiting);
+        assert!(!rt.state.local.monitor_running && rt.state.local.mon.session.is_none());
+        shell::TEST_TRAY.with(|t| t.set(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn every_drive_search_lists_drives_and_runs_the_indexer_buttons() {
+        use crate::ui::drives_state as ds;
+        use crate::ui::storage_state::{self as st, FindScope, PendingAction};
+        let mut rt = bare_runtime();
+        ds::use_demo(&mut rt.state, "indexing");
+        tap(&mut rt, "tab-Storage");
+        assert!(st::find_available(&rt.state), "every drive can be searched before a scan");
+
+        // Ctrl+F searches every drive, since there is no scan.
+        rt.key(rune::KeyEvent { key: rune::Key::Command('f'), mods: rune::Mods { cmd: true, ctrl: true, ..Default::default() } });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.local.storage.files_mode);
+        assert_eq!(rt.state.local.storage.scope, FindScope::Drives);
+        assert!(rt.find("drive-bar").is_some());
+        assert!(rt.find("drive:C:").is_some() && rt.find("drive:F:").is_some());
+        assert!(rt.state.drives_ui.busy, "C: and D: are still being read");
+
+        // With nothing typed, the largest files of every drive; then typed text matches names.
+        let shown = rt.state.local.storage.search.as_ref().expect("searched");
+        assert_eq!(shown.scope, FindScope::Drives);
+        assert_eq!(shown.result.hits[0].name, "holiday.mp4");
+        rt.state.search_edit = rune::TextEdit::new("report");
+        settle(&mut rt);
+        let shown = rt.state.local.storage.search.as_ref().unwrap();
+        assert_eq!(shown.result.total, 5);
+        assert!(rt.find("hit:0").is_some());
+
+        // Delete never deletes a drive result; opening demo results changes nothing.
+        tap_settled(&mut rt, "hit:0");
+        key(&mut rt, rune::Key::Delete, Default::default());
+        assert!(rt.state.storage_ui.confirm.is_none());
+        key(&mut rt, rune::Key::Enter, Default::default());
+        assert!(rt.state.storage_ui.toast.as_ref().is_some_and(|t| t.text.contains("demo data")));
+
+        // Refresh reads the snapshot drives again; a ready snapshot drive refreshes alone.
+        tap_settled(&mut rt, "drive-refresh");
+        tap_settled(&mut rt, "drive:E:");
+        assert_eq!(rt.state.drives_ui.demo.as_ref().unwrap().calls, vec!["refresh ".to_string(), "refresh E:\\".to_string()]);
+
+        // Set up asks first, with Go's wording, then the bar shows the setup.
+        tap_settled(&mut rt, "drive-service");
+        let c = rt.state.storage_ui.confirm.as_ref().expect("Set up asks first");
+        assert_eq!(c.title, "Set up the background indexer?");
+        assert!(matches!(c.action, PendingAction::SetupIndexer { install: true }));
+        tap_settled(&mut rt, "storage-confirm-ok");
+        assert_eq!(rt.state.drives_ui.demo.as_ref().unwrap().calls.last().map(String::as_str), Some("install"));
+        let status = rt.state.drives_ui.status.as_ref().unwrap();
+        assert_eq!(ds::hint(status), "Setting up the background indexer. Approve the Windows prompt to continue.");
+        assert!(rt.find("drive-service").is_none(), "no second setup while one runs");
+
+        // Restart as administrator from the bar asks with the drive wording.
+        rt.update(|s, _| {
+            ds::use_demo(s, "indexing");
+            s.drives_ui.status = Some(ds::demo_status("indexing"));
+        });
+        rt.frame(1.0 / 60.0);
+        tap_settled(&mut rt, "drive-admin");
+        let c = rt.state.storage_ui.confirm.as_ref().expect("asks first");
+        assert!(c.text.contains("change journal"));
+        tap_settled(&mut rt, "storage-confirm-cancel");
+
+        // Esc closes the Files view.
+        rt.state.search_edit = rune::TextEdit::default();
+        settle(&mut rt);
+        key(&mut rt, rune::Key::Escape, Default::default());
+        assert!(!rt.state.local.storage.files_mode);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_scan_offers_this_scan_and_all_drives() {
+        use crate::ui::drives_state as ds;
+        use crate::ui::storage_state::{self as st, FindScope};
+        let mut rt = storage_runtime();
+        ds::use_demo(&mut rt.state, "service");
+        tap(&mut rt, "tab-Storage");
+        st::enter_files(&mut rt.state);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.local.storage.scope, FindScope::Scan);
+        assert!(rt.find("drive-bar").is_none());
+        tap_settled(&mut rt, "scope-drives");
+        assert_eq!(rt.state.local.storage.scope, FindScope::Drives);
+        assert!(rt.find("drive-bar").is_some());
+        assert!(rt.find("drive-remove").is_some() && rt.find("drive-service").is_none());
+        tap_settled(&mut rt, "drive-remove");
+        assert_eq!(rt.state.storage_ui.confirm.as_ref().unwrap().title, "Remove the background indexer?");
+        tap_settled(&mut rt, "storage-confirm-cancel");
+        tap_settled(&mut rt, "scope-scan");
+        assert_eq!(rt.state.local.storage.search.as_ref().unwrap().scope, FindScope::Scan);
+        assert!(rt.find("drive-bar").is_none());
     }
 
     #[test]

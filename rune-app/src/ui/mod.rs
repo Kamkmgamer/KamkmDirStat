@@ -2,6 +2,8 @@ pub mod activity;
 pub mod activity_layout;
 pub mod activity_state;
 pub mod dialogs;
+pub mod drives_bar;
+pub mod drives_state;
 pub mod history_state;
 pub mod history_view;
 pub mod icons;
@@ -93,6 +95,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             ),
     );
 
+    // The Storage toast (deletes, Clean up, opening files, drive search) shows on every tab, as
+    // the Go page's one toast does; the Storage view draws it itself.
+    if s.active_tab != ViewTab::Storage {
+        if let Some(t) = storage::toast_view(s, p) {
+            root = root.child(t.key("storage-toast-global"));
+        }
+    }
     if let Some(toast) = monitor_dialog::toast(s, p) {
         root = root.child(toast);
     }
