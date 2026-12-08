@@ -1,0 +1,39 @@
+{
+  "allow_commands": [],
+  "budget": {
+    "idle_minutes": 3,
+    "monthly_usd": 12.0,
+    "session_minutes": 8,
+    "warn_percent": 80
+  },
+  "gui": [
+    {
+      "name": "KamkmDirStat",
+      "os": "macos",
+      "run": "./kamkmdirstat",
+      "window": "KamkmDirStat"
+    },
+    {
+      "name": "KamkmDirStat",
+      "os": "linux",
+      "run": "./kamkmdirstat",
+      "window": "KamkmDirStat"
+    },
+    {
+      "name": "KamkmDirStat",
+      "os": "windows",
+      "run": "intersects-prebuilt\\KamkmDirStat.exe",
+      "window": "KamkmDirStat"
+    }
+  ],
+  "launch": [],
+  "mcp": [],
+  "platforms": [
+    "macos",
+    "windows",
+    "linux"
+  ],
+  "setup": [],
+  "step_timeout_minutes": 20,
+  "tests": []
+}

@@ -1,0 +1,22 @@
+KamkmDirStat for Linux
+
+The .deb and .rpm packages on the releases page install everything below for you. This
+archive is for other distributions.
+
+1. Install the keyboard and Wayland libraries if they are not already installed:
+     Debian, Ubuntu:  sudo apt install libxkbcommon0 libxkbcommon-x11-0 libwayland-client0
+     Fedora:          sudo dnf install libxkbcommon libxkbcommon-x11 libwayland-client
+     Arch:            sudo pacman -S libxkbcommon libxkbcommon-x11 wayland
+   A Vulkan driver (mesa-vulkan-drivers, vulkan-radeon, vulkan-intel or the NVIDIA driver)
+   makes drawing faster; without one the app draws in software. Monitoring this computer
+   also needs Python 3, which most distributions include.
+
+2. Run ./kamkmdirstat from this folder.
+
+3. Optional: add it to your applications menu.
+     install -Dm755 kamkmdirstat ~/.local/bin/kamkmdirstat
+     install -Dm644 kamkmdirstat.desktop ~/.local/share/applications/kamkmdirstat.desktop
+     install -Dm644 kamkmdirstat.png ~/.local/share/icons/hicolor/256x256/apps/kamkmdirstat.png
+   Make sure ~/.local/bin is on your PATH.
+
+See https://github.com/Kamkmgamer/KamkmDirStat for details.
