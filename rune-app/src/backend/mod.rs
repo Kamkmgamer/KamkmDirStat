@@ -19,6 +19,7 @@ mod monitor_windows;
 pub mod scanner;
 pub mod search;
 pub mod ssh;
+pub mod sshc;
 pub mod tree;
 pub mod dirview;
 pub mod tree_disk;
