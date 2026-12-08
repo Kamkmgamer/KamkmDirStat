@@ -286,8 +286,15 @@ impl AppState {
         storage_state::rerender_maps(self);
     }
 
+    /// Lists the drives again, keeping the ticks of drives still there (Go: `loadDrives`).
     pub fn refresh_drives(&mut self) {
+        let was: std::collections::HashMap<String, bool> = self.drives.iter().map(|d| (d.path.clone(), d.selected)).collect();
         self.drives = drives::list_drives();
+        for d in &mut self.drives {
+            if let Some(&sel) = was.get(&d.path) {
+                d.selected = sel;
+            }
+        }
     }
 
     /// Scans the ticked drives or the typed folder (see `storage_state::start_local_scan`).

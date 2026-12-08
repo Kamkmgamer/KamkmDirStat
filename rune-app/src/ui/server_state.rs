@@ -277,6 +277,11 @@ pub fn connect(s: &mut AppState) {
     start_poller(s);
 }
 
+/// Closes the server connection when the app quits (`shell::shutdown`).
+pub fn shutdown(s: &mut AppState) {
+    close_machine(s);
+}
+
 /// Stops and forgets the current server: its monitor, scan, results and session.
 fn close_machine(s: &mut AppState) {
     s.server.poll_gen.fetch_add(1, Ordering::SeqCst);

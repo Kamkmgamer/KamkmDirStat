@@ -47,7 +47,7 @@ fn machine_segment(s: &AppState, p: Palette) -> El {
         .fill(p.surface_raised)
         .border(1.0, p.border)
         .child(seg_btn(
-            "This PC",
+            crate::backend::scanner::local_root_name(),
             MachineTab::Local,
             local_active,
             icons::pc(15.0, if local_active { p.text } else { p.text_muted }),
@@ -92,6 +92,37 @@ fn action_btn(key: &str, label: &str, icon: Option<El>, primary: bool, danger: b
     )
 }
 
+/// The kind shown after a drive's name (Go: `renderDrives`); fixed drives show none.
+fn kind_label(kind: drives::DriveKind) -> Option<&'static str> {
+    match kind {
+        drives::DriveKind::Fixed => None,
+        drives::DriveKind::Removable => Some("Removable"),
+        drives::DriveKind::Network => Some("Network"),
+        drives::DriveKind::Optical => Some("Disc"),
+        drives::DriveKind::Ram => Some("RAM disk"),
+        drives::DriveKind::Boot => Some("Boot"),
+    }
+}
+
+/// A drive row's tooltip, as the Go page's title: path, file system, free space and use.
+fn drive_help(d: &drives::DriveInfo) -> String {
+    let used = d.total.saturating_sub(d.free);
+    let pct = if d.total > 0 { format!("{:.1}%", 100.0 * used as f64 / d.total as f64) } else { "0.0%".into() };
+    let fs_name = if d.fs.is_empty() { "unknown file system" } else { d.fs.as_str() };
+    format!("{} · {} · {} free of {} · {} used", d.path, fs_name, format_bytes(d.free), format_bytes(d.total), pct)
+}
+
+/// The folder field's example path for this platform (Go: `localFolder.placeholder`).
+fn folder_placeholder() -> &'static str {
+    if cfg!(windows) {
+        "C:\\Users\\you\\Downloads"
+    } else if cfg!(target_os = "macos") {
+        "/Users/you/Downloads"
+    } else {
+        "/home/you/Downloads"
+    }
+}
+
 fn local_panel(s: &AppState, p: Palette) -> El {
     let header = row()
         .w_full()
@@ -103,6 +134,9 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 .gap(10.0)
                 .child(
                     text("All")
+                        .key("drives-all")
+                        .role("button")
+                        .focusable(true)
                         .font(fs(12.0))
                         .color(p.accent_text)
                         .on_press(|s: &mut AppState| {
@@ -113,6 +147,9 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 )
                 .child(
                     text("None")
+                        .key("drives-none")
+                        .role("button")
+                        .focusable(true)
                         .font(fs(12.0))
                         .color(p.accent_text)
                         .on_press(|s: &mut AppState| {
@@ -123,6 +160,9 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 )
                 .child(
                     text("Refresh")
+                        .key("drives-refresh")
+                        .role("button")
+                        .focusable(true)
                         .font(fs(12.0))
                         .color(p.accent_text)
                         .on_press(|s: &mut AppState| s.refresh_drives()),
@@ -145,6 +185,7 @@ fn local_panel(s: &AppState, p: Palette) -> El {
         } else {
             format!("{short_path} {}", d.label)
         };
+        let title_for_label = title.clone();
         let free_text = format!("{} free", format_bytes(d.free));
         let (free_col, bar_col) = if used_frac >= 0.95 {
             (p.error_fg, p.error)
@@ -170,8 +211,8 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 .color(p.text)
                 .truncate(),
         );
-        if matches!(d.kind, drives::DriveKind::Removable) {
-            name_row = name_row.child(text("Removable").font(fs(11.0)).color(p.text_faint));
+        if let Some(kind) = kind_label(d.kind) {
+            name_row = name_row.child(text(kind).font(fs(11.0)).color(p.text_faint));
         }
 
         let bar = row()
@@ -185,6 +226,11 @@ fn local_panel(s: &AppState, p: Palette) -> El {
 
         let item = row()
             .key(format!("drive-{idx}"))
+            .role("checkbox")
+            .label(title_for_label)
+            .checked(d.selected)
+            .focusable(true)
+            .help(drive_help(d))
             .w_full()
             .px(12.0)
             .py(9.0)
@@ -214,6 +260,11 @@ fn local_panel(s: &AppState, p: Palette) -> El {
         drive_rows = drive_rows.child(item);
     }
 
+    if s.drives.is_empty() {
+        drive_rows = drive_rows.child(
+            text("No drives found. Enter a folder below instead.").font(fs(12.0)).color(p.text_muted).w_full().wrap().px(12.0).py(10.0),
+        );
+    }
     let drives_card = col()
         .w_full()
         .radius(9.0)
@@ -243,9 +294,15 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                         .label("Folder path to scan")
                         .single_line()
                         .w_full()
-                        .placeholder("C:\\Users\\you\\Downloads", p.text_faint)
+                        .placeholder(folder_placeholder(), p.text_faint)
                         .color(p.text)
-                        .on_edit(|s: &mut AppState| &mut s.local_folder_edit),
+                        .on_edit(|s: &mut AppState| &mut s.local_folder_edit)
+                        // Enter scans, as submitting the Go page's form does.
+                        .on_submit(|s: &mut AppState, _| {
+                            if !s.local.scanning {
+                                s.start_local_scan();
+                            }
+                        }),
                 ),
         );
 
@@ -317,22 +374,16 @@ fn remote_panel(s: &AppState, p: Palette) -> El {
 
 pub fn view(s: &AppState, p: Palette) -> El {
     let ws = s.active_ws();
-    let (dot_col, status_msg, status_col) = if let Some(err) = &ws.scan_error {
-        (p.error, err.clone(), p.error_fg)
-    } else if ws.scanning {
-        (p.accent_text, ws.scan_status.clone(), p.text_muted)
-    } else if !ws.scan_status.is_empty() {
-        (p.success, ws.scan_status.clone(), p.text_muted)
+    // Status in plain text, without a coloured dot.
+    let (status_msg, status_col) = if let Some(err) = &ws.scan_error {
+        (err.clone(), p.error_fg)
+    } else if ws.scanning || !ws.scan_status.is_empty() {
+        (ws.scan_status.clone(), p.text_muted)
     } else {
-        (p.success, "Ready".to_string(), p.text_muted)
+        ("Ready".to_string(), p.text_muted)
     };
 
-    let status_row = row()
-        .w_full()
-        .gap(9.0)
-        .center_y()
-        .child(el().size(7.0, 7.0).radius(3.5).fill(dot_col))
-        .child(text(status_msg).font(fs(12.5)).color(status_col));
+    let status_row = row().w_full().child(text(status_msg).font(fs(12.5)).color(status_col).w_full().wrap());
 
     let privacy = row()
         .w_full()
@@ -367,4 +418,29 @@ pub fn view(s: &AppState, p: Palette) -> El {
         .fill(p.chrome)
         .child(top.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
         .child(privacy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_kinds_and_tooltip_use_the_go_wording() {
+        assert_eq!(kind_label(drives::DriveKind::Fixed), None);
+        assert_eq!(kind_label(drives::DriveKind::Optical), Some("Disc"));
+        assert_eq!(kind_label(drives::DriveKind::Ram), Some("RAM disk"));
+        let d = drives::DriveInfo {
+            path: "D:\\".into(),
+            label: String::new(),
+            fs: String::new(),
+            kind: drives::DriveKind::Network,
+            total: 1000,
+            used: 250,
+            free: 750,
+            selected: false,
+        };
+        let help = drive_help(&d);
+        assert!(help.starts_with(r"D:\ · unknown file system · "), "{help}");
+        assert!(help.ends_with(" · 25.0% used"), "{help}");
+    }
 }

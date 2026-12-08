@@ -186,6 +186,7 @@ pub fn shutdown(s: &mut AppState) {
         }
         ws.monitor_running = false;
     }
+    crate::ui::server_state::shutdown(s);
     crate::ui::drives_state::shutdown(s);
     s.history.close();
 }
