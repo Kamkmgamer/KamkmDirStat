@@ -6,15 +6,15 @@
 //! the actions waiting for an answer. The session records every sample in the history through
 //! its sample hook. Switching machines never stops the other one's monitor.
 //!
-//! The SSH server's monitor is started by [`AppState::start_remote_monitor`] with the system
-//! `ssh` command; other code can attach its own with [`AppState::start_monitor_target`] (a
-//! target to start, the history hook is added) or [`AppState::attach_monitor_session`] (a
-//! session already running).
+//! The SSH server's monitor runs on the server's shared SSH session (`server_state`, through
+//! `RemoteMachine::start_monitor`) and is shown with [`AppState::attach_monitor_session`];
+//! other code can start its own with [`AppState::start_monitor_target`] (a target to start,
+//! the history hook is added).
 
 use crate::backend::history::HistoryStore;
 use crate::backend::monitor::{
     MonitorAction, MonitorHello, MonitorSample, MonitorSession, MonitorStatus, MonitorTarget, ProcessSample,
-    ProtoTransport, RemoteConnector, SampleHook,
+    SampleHook,
 };
 use crate::format::format_bytes;
 use crate::ui::activity_layout::DashState;
@@ -22,7 +22,7 @@ use crate::ui::state::{AppState, MachineTab, MachineWorkspace, ProcSortCol};
 use rune::TextEdit;
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What the notice bar under the Activity header says, and how.
@@ -244,42 +244,6 @@ fn signature(st: &MonitorStatus) -> (u64, bool, bool, bool, usize, Option<i64>, 
     )
 }
 
-/// The ssh command that runs the monitor script on a server, as `SshConfig` connects.
-pub fn ssh_connector(cfg: &crate::backend::ssh::SshConfig) -> RemoteConnector {
-    let cfg = cfg.clone();
-    Arc::new(move |_cancel| {
-        let mut cmd = std::process::Command::new("ssh");
-        cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new"]);
-        if !cfg.port.trim().is_empty() {
-            cmd.args(["-p", cfg.port.trim()]);
-        }
-        if !cfg.key_file.trim().is_empty() {
-            cmd.args(["-i", cfg.key_file.trim()]);
-        }
-        cmd.arg(cfg.target_spec()).arg(crate::backend::monitor_proto::remote_command());
-        cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("Could not run ssh: {e}"))?;
-        let reader = Box::new(child.stdout.take().ok_or("Could not read from ssh.")?);
-        let writer = Box::new(child.stdin.take().ok_or("Could not write to ssh.")?);
-        let child = Arc::new(Mutex::new(child));
-        Ok(ProtoTransport {
-            reader,
-            writer,
-            abort: Arc::new(move || {
-                if let Ok(mut c) = child.lock() {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }),
-        })
-    })
-}
-
 /// The sample hook that records every sample, with its full process list, in the history.
 pub fn history_hook(store: &HistoryStore) -> SampleHook {
     let store = store.clone();
@@ -374,17 +338,10 @@ impl AppState {
         self.start_monitor_target(MachineTab::Local, MonitorTarget::local(), "This computer");
     }
 
-    /// Monitors the SSH server in the connection form, over the system ssh command.
+    /// Monitors the SSH server: restarts the connected server's monitor on its shared
+    /// session, or connects with the form (see `server_state`).
     pub fn start_remote_monitor(&mut self) {
-        self.sync_ssh_from_edits();
-        let cfg = self.ssh.clone();
-        if cfg.host.trim().is_empty() {
-            self.remote.monitor_error = Some("Enter an SSH host first.".into());
-            self.remote.mon.sub = "Enter an SSH host first.".into();
-            return;
-        }
-        let target = MonitorTarget::remote(&cfg.machine_key(), ssh_connector(&cfg));
-        self.start_monitor_target(MachineTab::Remote, target, &cfg.target_spec());
+        crate::ui::server_state::start_monitor(self);
     }
 
     pub fn stop_active_monitor(&mut self) {

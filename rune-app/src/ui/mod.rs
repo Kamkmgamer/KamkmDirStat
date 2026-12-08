@@ -7,6 +7,10 @@ pub mod history_view;
 pub mod icons;
 pub mod menus;
 pub mod results;
+pub mod server_state;
+pub mod server_view;
+#[cfg(test)]
+mod server_tests;
 pub mod shortcuts_storage;
 pub mod monitor_dialog;
 pub mod shortcuts;
@@ -97,6 +101,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     if let Some(c) = &s.act.confirm {
         root = root.child(monitor_dialog::view(s, c, p));
+    }
+    if let Some(d) = server_view::trust_dialog(s, p) {
+        root = root.child(d);
     }
     for layer in popup_fallback(s, p) {
         root = root.child(layer);

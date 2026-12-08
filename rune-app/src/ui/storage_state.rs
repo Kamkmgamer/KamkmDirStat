@@ -197,6 +197,10 @@ pub struct StorageWs {
     // Layout, in points, reported by the view.
     pub map_size: (u32, u32),
     pub storage_h: f32,
+
+    /// The results are a server scan still running (streamed results shown as they grow):
+    /// searching and clearing wait for its end.
+    pub partial: bool,
 }
 
 impl Default for StorageWs {
@@ -239,6 +243,7 @@ impl Default for StorageWs {
             clean: None,
             map_size: (0, 0),
             storage_h: 0.0,
+            partial: false,
         }
     }
 }
@@ -314,6 +319,12 @@ impl StorageWs {
         Some(ItemRef { parent: h.parent, name: h.name.clone(), dir: h.dir, id: h.id, size: h.size.max(0) as u64, nav: true })
     }
 
+    /// The counter that numbers searches; a search whose number is no longer the latest is
+    /// dropped.
+    pub fn search_seq_handle(&self) -> Arc<AtomicU64> {
+        self.search_seq.clone()
+    }
+
     fn close_results(&mut self) {
         if let Some(r) = self.results.take() {
             r.close();
@@ -364,6 +375,8 @@ pub fn natural_cmp(a: &str, b: &str) -> CmpOrdering {
 pub enum PendingAction {
     Delete { tab: MachineTab, item: ItemRef, permanent: bool },
     Run { path: String },
+    /// Copy a server file to this computer and open it.
+    Download { path: String, name: String },
     Clear { ids: Vec<String> },
     RestartAdmin,
 }
@@ -384,6 +397,8 @@ pub struct StorageConfirm {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastAction {
     StopCleanup,
+    /// Stops copying a server file.
+    CancelDownload,
 }
 
 /// A short message at the bottom of the Storage view, as `toast` in the Go page.
@@ -570,7 +585,7 @@ pub fn toast_error(s: &mut AppState, text: impl Into<String>) {
     show_toast(s, Toast { seq: 0, text: text.into(), error: true, progress: None, sub: None, action: None }, false);
 }
 
-fn toast_busy(s: &mut AppState, text: String, progress: Option<f32>, sub: Option<String>, action: Option<(String, ToastAction)>) {
+pub(crate) fn toast_busy(s: &mut AppState, text: String, progress: Option<f32>, sub: Option<String>, action: Option<(String, ToastAction)>) {
     show_toast(s, Toast { seq: 0, text, error: false, progress: Some(progress), sub, action }, true);
 }
 
@@ -582,6 +597,7 @@ pub fn hide_toast(s: &mut AppState) {
 pub fn toast_act(s: &mut AppState, a: ToastAction) {
     match a {
         ToastAction::StopCleanup => clean_stop(s),
+        ToastAction::CancelDownload => crate::ui::server_state::cancel_download(s),
     }
 }
 
@@ -594,7 +610,7 @@ pub fn refresh(s: &mut AppState) {
     refresh_tab(s, tab);
 }
 
-fn refresh_tab(s: &mut AppState, tab: MachineTab) {
+pub(crate) fn refresh_tab(s: &mut AppState, tab: MachineTab) {
     let st = &mut ws_of(s, tab).storage;
     let Some(results) = st.results.clone() else { return };
     st.view_seq += 1;
@@ -974,16 +990,18 @@ pub fn cancel_scan(s: &mut AppState) {
         }
         return;
     }
-    // The server scan has no cancel of its own yet: stop waiting for it.
-    if let Some(p) = &s.remote.scan_progress {
-        p.cancel();
-    }
-    s.remote.scanning = false;
-    s.remote.scan_status = "Scan cancelled.".into();
+    crate::ui::server_state::cancel_scan(s);
 }
 
 /// Closes the results of the selected tab and frees their memory and cache files.
 pub fn clear_results(s: &mut AppState) {
+    if s.machine_tab == MachineTab::Remote {
+        // The report kept on the server is closed too.
+        if let Err(e) = crate::ui::server_state::clear_results(s) {
+            toast_error(s, e);
+            return;
+        }
+    }
     let st = sw_mut(s);
     st.close_results();
     let keep_sort = (st.sort_key, st.sort_desc);
@@ -1069,7 +1087,7 @@ fn restart_admin(s: &mut AppState) {
 
 /// Whether the search box is offered: once a scan is shown (or every drive can be searched).
 pub fn find_available(s: &AppState) -> bool {
-    sw(s).ready() || drives_search_available()
+    (sw(s).ready() && !sw(s).partial) || drives_search_available()
 }
 
 /// Shows the Files view in place of the folder list and searches.
@@ -1210,6 +1228,11 @@ pub fn start_search(s: &mut AppState) {
         });
     }
     let text = q.text.clone();
+    if matches!(*results, ScanResults::Remote(_)) {
+        // A server scan is searched through its machine, one query at a time.
+        crate::ui::server_state::search(s, q, move |s, res, types, ms| apply_search(s, tab, seq, text, res, types, ms));
+        return;
+    }
     bg(
         s,
         "storage-search",
@@ -1221,33 +1244,44 @@ pub fn start_search(s: &mut AppState) {
             let types = if q.types { results.types(TYPE_LIMIT).ok() } else { None };
             (r, types, started.elapsed().as_secs_f64() * 1000.0)
         },
-        move |s, (res, types, ms)| {
-            let st = &mut ws_of(s, tab).storage;
-            if st.search_seq.load(Ordering::Relaxed) != seq || !st.files_mode {
-                return;
-            }
-            st.searching = false;
-            if let Some(t) = types {
-                st.types = t;
+        move |s, (res, types, ms)| apply_search(s, tab, seq, text, res, types, ms),
+    );
+}
+
+/// Shows a finished search unless a newer one replaced it.
+fn apply_search(
+    s: &mut AppState,
+    tab: MachineTab,
+    seq: u64,
+    text: String,
+    res: Result<QueryResult, String>,
+    types: Option<Vec<TypeStat>>,
+    ms: f64,
+) {
+    let st = &mut ws_of(s, tab).storage;
+    if st.search_seq.load(Ordering::Relaxed) != seq || !st.files_mode {
+        return;
+    }
+    st.searching = false;
+    if let Some(t) = types {
+        st.types = t;
+        st.types_loaded = true;
+    }
+    match res {
+        Ok(mut r) => {
+            if !r.types.is_empty() {
+                st.types = std::mem::take(&mut r.types);
                 st.types_loaded = true;
             }
-            match res {
-                Ok(mut r) => {
-                    if !r.types.is_empty() {
-                        st.types = std::mem::take(&mut r.types);
-                        st.types_loaded = true;
-                    }
-                    st.search_error = None;
-                    st.search_selected = None;
-                    st.search = Some(ShownSearch { result: r, text, ms, scope: FindScope::Scan });
-                }
-                Err(e) => {
-                    st.search = None;
-                    st.search_error = Some(e);
-                }
-            }
-        },
-    );
+            st.search_error = None;
+            st.search_selected = None;
+            st.search = Some(ShownSearch { result: r, text, ms, scope: FindScope::Scan });
+        }
+        Err(e) => {
+            st.search = None;
+            st.search_error = Some(e);
+        }
+    }
 }
 
 /// A kind chip: the extension list is cleared.
@@ -1330,7 +1364,7 @@ fn item_path(results: &ScanResults, item: &ItemRef, folder_itself: bool) -> Resu
 pub fn open_item(s: &mut AppState, item: &ItemRef, action: OpenAction, folder_itself: bool) {
     let Some(results) = sw(s).results.clone() else { return };
     if !results.is_local() {
-        toast(s, "Files on a server are opened from the server's own tools.");
+        crate::ui::server_state::open_item(s, item, action, folder_itself);
         return;
     }
     if sw(s).meta.demo {
@@ -1734,6 +1768,7 @@ pub fn confirm_ok(s: &mut AppState) {
     match c.action {
         PendingAction::Delete { tab, item, permanent } => run_delete(s, tab, item, permanent),
         PendingAction::Run { path } => run_confirmed(s, path),
+        PendingAction::Download { path, name } => crate::ui::server_state::download(s, path, name),
         PendingAction::Clear { ids } => clean_run(s, ids),
         PendingAction::RestartAdmin => restart_admin(s),
     }

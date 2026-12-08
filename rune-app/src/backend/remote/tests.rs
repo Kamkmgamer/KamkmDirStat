@@ -3,7 +3,7 @@
 //! against an in-process SSH server), the report protocol over recorded frames, and in
 //! `tests/linux.rs` the Linux-only tests that run real `find`, Python and the helper.
 
-mod server;
+pub(crate) mod server;
 #[cfg(unix)]
 mod linux;
 
@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub(super) fn temp_dir(name: &str) -> PathBuf {
+pub(crate) fn temp_dir(name: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let d = std::env::temp_dir().join(format!("kds-remote-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
     let _ = std::fs::remove_dir_all(&d);
@@ -31,7 +31,7 @@ pub(super) fn temp_dir(name: &str) -> PathBuf {
     d
 }
 
-pub(super) fn write_file(p: &Path, size: usize) {
+pub(crate) fn write_file(p: &Path, size: usize) {
     std::fs::create_dir_all(p.parent().unwrap()).unwrap();
     std::fs::write(p, vec![0u8; size]).unwrap();
 }
@@ -193,7 +193,7 @@ pub(super) static HELPER_LOCK: Mutex<()> = Mutex::new(());
 // ---------------------------------------------------------------------------------------
 // The report protocol over recorded frames
 
-fn frame(v: serde_json::Value) -> Vec<u8> {
+pub(crate) fn frame(v: serde_json::Value) -> Vec<u8> {
     let mut b = Vec::new();
     write_frame(&mut b, &v).unwrap();
     b
@@ -258,7 +258,7 @@ fn fixture_transport(chunks: Vec<Vec<u8>>) -> (ReportTransport, Arc<Mutex<Option
 }
 
 /// A small scan tree and its views, as the server program would report them.
-fn sample_tree() -> Arc<RemoteTree> {
+pub(crate) fn sample_tree() -> Arc<RemoteTree> {
     let (tree, _, _) = build_from_records(
         "/srv",
         &find_stream(&["d 0 0 srv", "d 0 1 media", "f 400 2 Holiday Clip.mp4", "f 6 2 cover.JPG", "f 10 1 notes.txt", "d 0 1 empty"]),
@@ -567,7 +567,7 @@ fn cancellation_on_last_directory() {
 }
 
 /// A server whose find script and report programs answer with canned output.
-fn fixture_server(root: Option<PathBuf>, f: impl Fn(&str) -> Option<Reply> + Send + Sync + 'static) -> server::TestServer {
+pub(crate) fn fixture_server(root: Option<PathBuf>, f: impl Fn(&str) -> Option<Reply> + Send + Sync + 'static) -> server::TestServer {
     let f: Fixture = Arc::new(f);
     server::start(Opts { root, exec: Exec::Fixture(f), ..Default::default() })
 }
@@ -662,7 +662,7 @@ fn shell_scan_shows_progress_and_cancels() {
 }
 
 /// The views and search of `local` served by an interactive fixture report program.
-fn report_responder(local: Arc<RemoteTree>, search: QueryResult) -> Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync> {
+pub(crate) fn report_responder(local: Arc<RemoteTree>, search: QueryResult) -> Arc<dyn Fn(&str) -> Vec<u8> + Send + Sync> {
     Arc::new(move |line: &str| {
         let req: serde_json::Value = serde_json::from_str(line).unwrap();
         match req["type"].as_str() {

@@ -11,17 +11,23 @@
 //! results in an `Arc` and hands clones to the threads that load views and search.
 
 use crate::backend::dirview::View;
+use crate::backend::remote::RemoteTree;
 use crate::backend::search::{Query, QueryResult, TypeStat};
 use crate::backend::tree::ScanTree;
 use crate::backend::tree_store::{StoreItem, TreeStore};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// The results of one scan. See the module documentation.
 pub enum ScanResults {
     /// A scan whose tree was moved to a cache file on this computer ([`TreeStore`]): every
-    /// local scan, and for now the SSH scan, whose report is downloaded whole.
+    /// local scan, and demo data.
     Stored(TreeStore),
+    /// A scan of an SSH server ([`RemoteTree`]): a report kept on the server and asked for
+    /// folder by folder, or a streamed scan held here (in memory while it runs, then in a
+    /// cache file). Its files are never deleted from here.
+    Remote(Arc<RemoteTree>),
 }
 
 impl ScanResults {
@@ -40,6 +46,7 @@ impl ScanResults {
     pub fn view(&self, id: usize) -> Result<View, String> {
         match self {
             ScanResults::Stored(t) => t.view(id),
+            ScanResults::Remote(t) => t.view(id),
         }
     }
 
@@ -48,6 +55,7 @@ impl ScanResults {
     pub fn path(&self, id: usize) -> Result<String, String> {
         match self {
             ScanResults::Stored(t) => t.path(id),
+            ScanResults::Remote(t) => t.path(id),
         }
     }
 
@@ -55,6 +63,7 @@ impl ScanResults {
     pub fn item(&self, dir: usize, name: &str) -> Result<StoreItem, String> {
         match self {
             ScanResults::Stored(t) => t.item(dir, name),
+            ScanResults::Remote(t) => t.item(dir, name),
         }
     }
 
@@ -62,6 +71,7 @@ impl ScanResults {
     pub fn search(&self, q: &Query, cancel: Option<&AtomicBool>) -> Result<QueryResult, String> {
         match self {
             ScanResults::Stored(t) => t.search(q, cancel),
+            ScanResults::Remote(t) => t.search(q, cancel),
         }
     }
 
@@ -69,6 +79,7 @@ impl ScanResults {
     pub fn types(&self, limit: usize) -> Result<Vec<TypeStat>, String> {
         match self {
             ScanResults::Stored(t) => t.types(limit),
+            ScanResults::Remote(t) => t.types(limit),
         }
     }
 
@@ -76,6 +87,8 @@ impl ScanResults {
     pub fn remove(&self, dir: usize, name: &str) -> Result<StoreItem, String> {
         match self {
             ScanResults::Stored(t) => t.remove(dir, name),
+            // Deleting is never allowed on servers.
+            ScanResults::Remote(t) => t.remove(dir, name),
         }
     }
 
@@ -84,6 +97,7 @@ impl ScanResults {
     pub fn is_local(&self) -> bool {
         match self {
             ScanResults::Stored(t) => t.is_local(),
+            ScanResults::Remote(_) => false,
         }
     }
 
@@ -96,6 +110,7 @@ impl ScanResults {
     pub fn close(&self) {
         match self {
             ScanResults::Stored(t) => t.close(),
+            ScanResults::Remote(t) => t.close(),
         }
     }
 }
@@ -128,5 +143,27 @@ mod tests {
         { let v = r.view(0).unwrap(); assert_eq!((v.size as u64, v.files as u64), (30, 1)); }
         r.close();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_results_answer_views_and_refuse_deletes() {
+        let tree = RemoteTree::new("/srv");
+        tree.with_live(|l| {
+            let d = l.add_child(0, "data".into(), true, 0);
+            l.add_child(d, "a.mp4".into(), false, 100);
+            l.add_child(0, "b.txt".into(), false, 40);
+        });
+        let r = ScanResults::Remote(tree.clone());
+        assert!(!r.is_local());
+        assert_eq!(r.separator(), '/');
+        let v = r.view(0).unwrap();
+        assert_eq!((v.size, v.files as u64), (140, 2));
+        let data = v.entries.iter().find(|e| e.directory).unwrap().id;
+        assert_eq!(r.path(data).unwrap(), "/srv/data");
+        assert_eq!(r.item(data, "a.mp4").unwrap().path, "/srv/data/a.mp4");
+        assert_eq!(r.remove(data, "a.mp4").unwrap_err(), crate::backend::remote::DELETE_NOT_ALLOWED);
+        assert_eq!(r.search(&Query::default(), None).unwrap_err(), "Search is available when the scan finishes.");
+        r.close();
+        assert!(r.view(0).is_err());
     }
 }

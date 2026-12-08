@@ -63,6 +63,18 @@ impl HostKeyCheck {
             key,
         }
     }
+
+    /// A check with the given fingerprint and no key, for the UI's demo scenes. It cannot
+    /// be trusted ([`super::trust_host_key`] refuses a check without a key).
+    pub fn demo(hostname: &str, key_type: &str, fingerprint: &str, trust: Trust) -> HostKeyCheck {
+        HostKeyCheck {
+            hostname: hostname.to_string(),
+            key_type: key_type.to_string(),
+            fingerprint: fingerprint.to_string(),
+            trust,
+            key: Vec::new(),
+        }
+    }
 }
 
 /// The SHA256 fingerprint of a wire-format key, as ssh-keygen -l prints it.

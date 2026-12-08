@@ -6,9 +6,8 @@ use crate::backend::drives::{self, DriveInfo};
 use crate::backend::history::{EventSeverity, HistoryStore};
 use crate::backend::monitor::{self, MonitorHistoryRing, MonitorSample};
 use crate::backend::scanner::ScanProgress;
-use crate::backend::ssh::{self, SshConfig};
+use crate::backend::ssh::SshConfig;
 use crate::backend::tree::ScanTree;
-use crate::format::format_bytes;
 use crate::settings::{self, Settings};
 use crate::theme::{self, AppearanceMode, Palette, ThemeDef};
 use crate::ui::storage_state::{self, StorageUi, StorageWs};
@@ -157,6 +156,9 @@ pub struct AppState {
     pub notice: Option<String>,
     /// The Storage view's confirmation dialog and toast (see `storage_state`).
     pub storage_ui: StorageUi,
+    /// The SSH server tab: the rest of the connection form, the server and its host key
+    /// question (see `server_state`).
+    pub server: crate::ui::server_state::ServerUi,
 }
 
 impl Default for AppState {
@@ -192,6 +194,7 @@ impl AppState {
         ssh_path_edit.text = "/".to_string();
 
         let act = crate::ui::activity_state::ActivityUi::new(&settings.activity_layout);
+        let machine_tab = if settings.last_target == "remote" { MachineTab::Remote } else { MachineTab::Local };
         let history_metric = crate::ui::history_state::metric_from_key(&settings.history_metric);
         Self {
             act,
@@ -205,7 +208,8 @@ impl AppState {
             settings,
             themes,
             active_tab: ViewTab::Activity,
-            machine_tab: MachineTab::Local,
+            // The tab last used is remembered (Go's `target`); nothing about the server is.
+            machine_tab,
             is_elevated,
             drives,
             local_folder_edit: TextEdit::default(),
@@ -231,6 +235,7 @@ impl AppState {
             confirm: None,
             notice: None,
             storage_ui: StorageUi::default(),
+            server: Default::default(),
         }
     }
 
@@ -290,52 +295,6 @@ impl AppState {
         self.ssh.user = self.ssh_user_edit.text.trim().to_string();
         let rp = self.ssh_path_edit.text.trim();
         self.ssh.remote_path = if rp.is_empty() { "/".to_string() } else { rp.to_string() };
-    }
-
-    pub fn start_remote_scan(&mut self, _system_dark: bool) {
-        if self.remote.scanning {
-            return;
-        }
-        self.sync_ssh_from_edits();
-        let cfg = self.ssh.clone();
-        if cfg.host.trim().is_empty() {
-            self.remote.scan_error = Some("Enter an SSH host or config alias.".into());
-            return;
-        }
-        let progress = Arc::new(ScanProgress::default());
-        self.remote.scanning = true;
-        self.remote.scan_error = None;
-        self.remote.scan_status = format!("Connecting to {}...", cfg.target_spec());
-        self.remote.scan_progress = Some(progress.clone());
-        self.active_tab = ViewTab::Storage;
-
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
-
-        std::thread::Builder::new()
-            .name("ssh-scanner".into())
-            .spawn(move || {
-                let res = ssh::scan_remote_ssh(&cfg, progress);
-                handle.update(move |s, _| {
-                    s.remote.scanning = false;
-                    s.remote.scan_progress = None;
-                    match res {
-                        Ok(tree) => {
-                            s.remote.scan_status = format!(
-                                "Scanned {} ({})",
-                                cfg.target_spec(),
-                                format_bytes(tree.nodes[tree.root].size)
-                            );
-                            storage_state::set_tree(s, MachineTab::Remote, tree, None);
-                        }
-                        Err(e) => {
-                            s.remote.scan_error = Some(e);
-                        }
-                    }
-                });
-            })
-            .ok();
     }
 
     pub fn cancel_active_scan(&mut self) {

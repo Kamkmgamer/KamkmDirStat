@@ -25,7 +25,12 @@ fn machine_segment(s: &AppState, p: Palette) -> El {
             .fill(if active { p.surface_overlay } else { Color::TRANSPARENT })
             .border(1.0, if active { p.border_strong } else { Color::TRANSPARENT })
             .hover(p.hover)
-            .on_press(move |s: &mut AppState| s.machine_tab = tab)
+            .on_press(move |s: &mut AppState| {
+                s.machine_tab = tab;
+                // The tab is remembered, as Go's `target`; nothing about the server is.
+                s.settings.last_target = if tab == MachineTab::Remote { "remote" } else { "local" }.into();
+                s.save_prefs();
+            })
             .child(icon)
             .child(
                 text(label)
@@ -305,141 +310,9 @@ fn local_panel(s: &AppState, p: Palette) -> El {
         .child(actions)
 }
 
+/// The SSH server form (see `server_view`).
 fn remote_panel(s: &AppState, p: Palette) -> El {
-    let field_box = |label: &str, icon: El, input: El| {
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(text(label).font(fs(12.0)).color(p.text_muted))
-            .child(
-                row()
-                    .w_full()
-                    .h(32.0)
-                    .px(9.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(p.input_bg)
-                    .border(1.0, p.input)
-                    .child(icon)
-                    .child(input),
-            )
-    };
-
-    let host_input = text_input(&s.ssh_host_edit, fs(12.0))
-        .key("input-ssh-host")
-        .label("SSH host")
-        .single_line()
-        .w_full()
-        .placeholder("SSH alias or hostname", p.text_faint)
-        .color(p.text)
-        .on_edit(|s: &mut AppState| &mut s.ssh_host_edit);
-    let user_input = text_input(&s.ssh_user_edit, fs(12.0))
-        .key("input-ssh-user")
-        .label("SSH username")
-        .single_line()
-        .w_full()
-        .placeholder("From ~/.ssh/config", p.text_faint)
-        .color(p.text)
-        .on_edit(|s: &mut AppState| &mut s.ssh_user_edit);
-    let path_input = text_input(&s.ssh_path_edit, fs(12.0))
-        .key("input-ssh-path")
-        .label("Remote folder path")
-        .single_line()
-        .w_full()
-        .placeholder("/", p.text_faint)
-        .color(p.text)
-        .on_edit(|s: &mut AppState| &mut s.ssh_path_edit);
-
-    let toggle = |key: &str, label: &str, sub: &str, on: bool, on_click: fn(&mut AppState)| {
-        row()
-            .key(key.to_string())
-            .w_full()
-            .gap(10.0)
-            .on_press(on_click)
-            .child(
-                el().size(28.0, 16.0)
-                    .radius(8.0)
-                    .fill(if on { p.accent } else { p.border_strong })
-                    .child(
-                        el().size(12.0, 12.0)
-                            .radius(6.0)
-                            .fill(p.accent_fg)
-                            .absolute(if on { 14.0 } else { 2.0 }, 2.0),
-                    ),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .gap(1.0)
-                    .child(text(label).font(fs_medium(12.5)).color(p.text))
-                    .child(text(sub).font(fs(11.0)).color(p.text_muted)),
-            )
-    };
-
-    let mut actions = col().w_full().gap(8.0);
-    if s.remote.scanning {
-        actions = actions.child(
-            action_btn("btn-cancel-remote", "Cancel scan", None, false, true, p)
-                .on_press(|s: &mut AppState| s.cancel_active_scan()),
-        );
-    } else {
-        actions = actions.child(
-            action_btn(
-                "btn-scan-remote",
-                "Connect & scan files",
-                Some(icons::scan(15.0, p.accent_fg)),
-                true,
-                false,
-                p,
-            )
-            .on_press(|s: &mut AppState| s.start_remote_scan(true)),
-        );
-    }
-    actions = actions.child(
-        action_btn(
-            "btn-mon-remote",
-            if s.remote.monitor_running {
-                "Stop server monitor"
-            } else {
-                "Monitor server activity"
-            },
-            Some(icons::pulse(15.0, p.text_muted)),
-            false,
-            false,
-            p,
-        )
-        .on_press(|s: &mut AppState| {
-            if s.remote.monitor_running {
-                s.remote.monitor_running = false;
-            } else {
-                s.start_remote_monitor();
-            }
-        }),
-    );
-
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(text("Server").font(fs_bold(12.0)).color(p.text))
-        .child(field_box("Host", icons::server(15.0, p.text_faint), host_input))
-        .child(field_box("Username (optional)", icons::pc(15.0, p.text_faint), user_input))
-        .child(field_box("Remote folder", icons::folder(15.0, p.text_faint), path_input))
-        .child(toggle(
-            "ssh-xdev",
-            "Stay on this file system",
-            "Skip /proc, /sys and other mounts",
-            s.ssh.stay_on_fs,
-            |s| s.ssh.stay_on_fs = !s.ssh.stay_on_fs,
-        ))
-        .child(toggle(
-            "ssh-fast",
-            "Fast server scan",
-            "Uses native helper or GNU find over SSH",
-            s.ssh.fast_helper,
-            |s| s.ssh.fast_helper = !s.ssh.fast_helper,
-        ))
-        .child(actions)
+    crate::ui::server_view::panel(s, p)
 }
 
 pub fn view(s: &AppState, p: Palette) -> El {
@@ -480,7 +353,10 @@ pub fn view(s: &AppState, p: Palette) -> El {
             MachineTab::Local => local_panel(s, p),
             MachineTab::Remote => remote_panel(s, p),
         })
-        .child(status_row);
+        .child(match s.machine_tab {
+            MachineTab::Local => status_row,
+            MachineTab::Remote => crate::ui::server_view::status_box(s, p),
+        });
 
     col()
         .w(296.0)

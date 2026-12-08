@@ -94,6 +94,62 @@ fn storage_scene(s: &mut AppState) {
     demo_scene(s, ViewTab::Storage);
 }
 
+/// A scene of the SSH server tab, from demo state (nothing is connected).
+fn server_scene(s: &mut AppState, tab: ViewTab, f: fn(&mut AppState)) {
+    snap_overrides(s);
+    s.handle = None;
+    s.machine_tab = ui::state::MachineTab::Remote;
+    s.active_tab = tab;
+    f(s);
+}
+
+/// The server's Activity tab with a Linux sample where sudo needs a password.
+fn demo_server_activity(s: &mut AppState) {
+    let dark = s.settings.mode != AppearanceMode::Light;
+    s.load_demo_data(dark);
+    ui::server_state::demo_connected(s);
+    let Some(mut sample) = s.local.monitor_sample.as_deref().cloned() else { return };
+    sample.host_name = "buildbox".into();
+    sample.os_name = "Ubuntu 24.04.1 LTS".into();
+    sample.cpu_brand = "AMD EPYC 7B13".into();
+    sample.load_avg = vec![1.42, 1.18, 0.97];
+    let names = [("python3", "kamal", true), ("postgres", "postgres", false), ("nginx", "www-data", false), ("sshd", "root", false), ("systemd", "root", false)];
+    for (p, (name, user, own)) in sample.processes.iter_mut().zip(names) {
+        p.name = name.into();
+        p.user = user.into();
+        p.own = own;
+        p.cmd = format!("/usr/bin/{name}");
+        p.kernel = false;
+        p.protected = name == "systemd";
+    }
+    let hello = backend::monitor::MonitorHello {
+        platform: "linux".into(),
+        privilege: "sudo-password".into(),
+        user: "kamal".into(),
+        host: "buildbox".into(),
+        system: "Ubuntu 24.04.1 LTS".into(),
+        machine: "x86_64".into(),
+        cpu_model: "AMD EPYC 7B13".into(),
+    };
+    s.remote.mon.machine = "kamal@buildbox:2222".into();
+    s.remote.mon.sub = String::new();
+    for i in 0..40 {
+        let mut x = sample.clone();
+        x.cpu_pct = 18.0 + ((i as f32) * 0.4).sin() * 9.0;
+        x.timestamp_ms = chrono::Utc::now().timestamp_millis() - (40 - i) * 1000;
+        s.show_demo_sample(ui::state::MachineTab::Remote, x, hello.clone(), "kamal@buildbox:2222");
+    }
+}
+
+/// Asks for the sudo password to end another account's process on the server.
+fn demo_server_sudo(s: &mut AppState) {
+    demo_server_activity(s);
+    let p = s.remote.monitor_sample.as_ref().and_then(|m| m.processes.iter().find(|p| p.name == "postgres").cloned());
+    if let Some(p) = p {
+        s.ask_end_process(&p, false);
+    }
+}
+
 /// The app with its scenes and hooks; `main` runs it and the tests drive it headless.
 fn build_app() -> App<AppState> {
     let spec = AppSpec::<AppState> {
@@ -240,6 +296,21 @@ fn build_app() -> App<AppState> {
                 snap_overrides(s);
                 s.active_tab = ViewTab::Storage;
             }),
+            ("server-connect", |s| server_scene(s, ViewTab::Storage, ui::server_state::demo_form)),
+            ("server-connect-key", |s| {
+                server_scene(s, ViewTab::Storage, ui::server_state::demo_form);
+                ui::server_state::set_method(s, ui::server_state::AuthMethod::Key);
+                s.server.key_file_edit = rune::TextEdit::new("~/.ssh/id_ed25519");
+            }),
+            ("server-host-key-new", |s| server_scene(s, ViewTab::Storage, |s| ui::server_state::demo_trust(s, false))),
+            ("server-host-key-changed", |s| server_scene(s, ViewTab::Storage, |s| ui::server_state::demo_trust(s, true))),
+            ("server-connecting", |s| server_scene(s, ViewTab::Storage, ui::server_state::demo_connecting)),
+            ("server-prompt", |s| server_scene(s, ViewTab::Storage, ui::server_state::demo_connected)),
+            ("server-scanning", |s| server_scene(s, ViewTab::Storage, ui::server_state::demo_scanning)),
+            ("server-results", |s| server_scene(s, ViewTab::Storage, ui::server_state::demo_results)),
+            ("server-download", |s| server_scene(s, ViewTab::Storage, ui::server_state::demo_download)),
+            ("server-activity", |s| server_scene(s, ViewTab::Activity, demo_server_activity)),
+            ("server-sudo", |s| server_scene(s, ViewTab::Activity, demo_server_sudo)),
         ],
         poll: Some(ui::poll),
         ..AppSpec::new("KamkmDirStat", (1320.0, 850.0), AppState::default, ui::view)
@@ -250,7 +321,9 @@ fn build_app() -> App<AppState> {
         .titlebar(Titlebar::new(44.0))
         // Platforms without native pop-up menus (Linux) draw them in the window.
         .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req))
-        .on_key_capture(|s, ev, tx| ui::shortcuts::on_key_capture(s, ev, tx) || ui::shortcuts_storage::on_key_capture(s, ev, tx))
+        .on_key_capture(|s, ev, tx| {
+            ui::server_view::on_key_capture(s, ev, tx) || ui::shortcuts::on_key_capture(s, ev, tx) || ui::shortcuts_storage::on_key_capture(s, ev, tx)
+        })
 }
 
 fn main() {

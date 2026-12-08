@@ -5,7 +5,7 @@
 use super::tree::RemoteTree;
 use super::util::Hook;
 use super::{CancelToken, RemoteProgress, SCAN_CANCELLED, ScanOptions, clean_remote_path, scan_into};
-use crate::backend::monitor::{MonitorAction, MonitorSession, MonitorStatus, MonitorTarget, ProtoTransport, RemoteConnector};
+use crate::backend::monitor::{MonitorAction, MonitorSession, MonitorStatus, MonitorTarget, ProtoTransport, RemoteConnector, SampleHook};
 use crate::backend::search::{Query, QueryResult};
 use crate::backend::sshc::{self, Connection, HostKeyCheck, Session, Trust};
 use std::path::PathBuf;
@@ -175,7 +175,9 @@ struct Inner {
     session: Mutex<Option<Session>>,
     connecting: Mutex<()>,
     state: Mutex<State>,
-    monitor: MonitorSession,
+    monitor: Arc<MonitorSession>,
+    /// Called with every monitor sample (the UI records them in the history).
+    sample_hook: Mutex<Option<SampleHook>>,
 }
 
 /// Why no session could be had.
@@ -207,7 +209,8 @@ impl RemoteMachine {
                 session: Mutex::new(None),
                 connecting: Mutex::new(()),
                 state: Mutex::new(State { machine, ..Default::default() }),
-                monitor: MonitorSession::new(),
+                monitor: Arc::new(MonitorSession::new()),
+                sample_hook: Mutex::new(None),
             }),
         }
     }
@@ -635,8 +638,24 @@ impl RemoteMachine {
                 };
                 monitor_transport(&session)
             });
-            me.inner.monitor.start(MonitorTarget::remote(&machine, connect));
+            let mut target = MonitorTarget::remote(&machine, connect);
+            if let Some(hook) = me.inner.sample_hook.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                target = target.with_sample_hook(hook);
+            }
+            me.inner.monitor.start(target);
         });
+    }
+
+    /// Sets the hook the monitor calls with every sample, from the next
+    /// [`RemoteMachine::start_monitor`] on.
+    pub fn set_sample_hook(&self, hook: SampleHook) {
+        *self.inner.sample_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(hook);
+    }
+
+    /// The monitor session, for UI code that polls and sends actions to it directly. It is
+    /// the same session [`RemoteMachine::start_monitor`] starts.
+    pub fn monitor_session(&self) -> Arc<MonitorSession> {
+        self.inner.monitor.clone()
     }
 
     /// Stops the monitor.

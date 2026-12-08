@@ -23,6 +23,9 @@ pub fn item_entries(s: &AppState, t: &ItemRef) -> Vec<(&'static str, String)> {
         }
     } else if local {
         items.push(("open", "Open".into()));
+    } else {
+        // A server file is copied to this computer first (pictures, videos and music).
+        items.push(("open", format!("Copy to {} and open", st::local_name_lower())));
     }
     if t.nav {
         items.push(("show-folder", "Show in its folder".into()));

@@ -762,6 +762,22 @@ fn sftp_listing_and_download() {
     assert!(sftp.download("/missing", &dir.join("x"), &mut |_, _| {}, &AtomicBool::new(false)).is_err());
 }
 
+/// A server that refuses the SFTP subsystem but leaves the channel open: `sftp()` must fail
+/// on the refusal, not after russh-sftp's init timeout.
+#[test]
+fn sftp_refused_fails_fast() {
+    let server = start_server(ServerOpts { password: Some("pw".into()), ..Default::default() });
+    let dir = temp_dir("sftp-refused");
+    let session = password_session(&server, &dir);
+    let started = std::time::Instant::now();
+    let err = session.sftp().err().expect("SFTP is refused");
+    assert_eq!(err, super::sftp::SFTP_REFUSED);
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
+    // The session still works afterwards.
+    assert_eq!(session.run("echo hello", None).unwrap().stdout, b"hello
+");
+}
+
 #[test]
 fn connection_errors() {
     let dir = temp_dir("errors");

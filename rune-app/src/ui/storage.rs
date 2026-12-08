@@ -225,7 +225,11 @@ fn toolbar(s: &AppState, p: Palette) -> El {
             sub = sub.child(text("Incomplete").font(fs(12.0)).color(p.warning_fg));
         }
     } else if stw.placeholder.is_none() && !ws.scanning {
-        sub = sub.child(text("Pick drives or a server on the left.").font(fs(12.0)).color(p.text_muted));
+        let line = match crate::ui::server_view::monitoring_line(s) {
+            Some(l) => l,
+            None => "Pick drives or a server on the left.".to_string(),
+        };
+        sub = sub.child(text(line).font(fs(12.0)).color(p.text_muted));
     }
 
     let mut right = row().gap(8.0).center_y();
@@ -284,10 +288,13 @@ fn toolbar(s: &AppState, p: Palette) -> El {
                 }),
             );
         }
-        right = right.child(
-            icon_btn("btn-clear-scan", "Clear results: close these results and free their memory", icons::x(16.0, p.text_muted), 30.0, true, p)
-                .on_press(st::clear_results),
-        );
+        // A server scan still running shows its partial results but cannot be cleared.
+        if !stw.partial {
+            right = right.child(
+                icon_btn("btn-clear-scan", "Clear results: close these results and free their memory", icons::x(16.0, p.text_muted), 30.0, true, p)
+                    .on_press(st::clear_results),
+            );
+        }
     }
 
     row()
@@ -1277,6 +1284,8 @@ pub fn view(s: &AppState, p: Palette) -> El {
         folder_listing(s, p)
     } else if stw.placeholder.is_some() || ws.scanning {
         placeholder_box(s, p)
+    } else if let Some(prompt) = crate::ui::server_view::scan_prompt(s, p) {
+        prompt
     } else {
         welcome(p)
     };

@@ -61,15 +61,46 @@ pub struct Sftp {
     _session: Session,
 }
 
+/// The error of [`Session::sftp`] on a server that does not allow SFTP.
+pub const SFTP_REFUSED: &str = "sftp: the server refused the SFTP subsystem";
+/// How long [`Session::sftp`] waits for the server to accept the subsystem.
+const SUBSYSTEM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 impl Session {
-    /// Opens an SFTP channel.
+    /// Opens an SFTP channel. Fails at once with [`SFTP_REFUSED`] when the server refuses
+    /// the SFTP subsystem.
     pub fn sftp(&self) -> Result<Sftp, String> {
         rt().block_on(async {
-            let channel = self.open_channel().await?;
+            let mut channel = self.open_channel().await?;
             channel
                 .request_subsystem(true, "sftp")
                 .await
                 .map_err(|e| format!("sftp: {e}"))?;
+            // Wait for the server's answer, so a server that refuses SFTP fails at once
+            // instead of after the SFTP init timeout.
+            let answer = async {
+                loop {
+                    match channel.wait().await {
+                        Some(russh::ChannelMsg::Success) => return Ok(()),
+                        Some(russh::ChannelMsg::Failure) => return Err(SFTP_REFUSED.to_string()),
+                        Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                            return Err(SFTP_REFUSED.to_string());
+                        }
+                        Some(_) => {}
+                    }
+                }
+            };
+            match tokio::time::timeout(SUBSYSTEM_TIMEOUT, answer).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    let _ = channel.close().await;
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = channel.close().await;
+                    return Err("sftp: the server did not answer the SFTP request in time".into());
+                }
+            }
             let sftp = SftpSession::new(channel.into_stream())
                 .await
                 .map_err(|e| format!("sftp: {e}"))?;

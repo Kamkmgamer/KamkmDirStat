@@ -59,7 +59,7 @@ mod tree;
 mod util;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use download::{download_remote, local_file_name, opened_dir};
 pub use findscan::find_script;
