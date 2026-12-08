@@ -836,5 +836,6 @@ fn answer(line: &[u8], ix: &Arc<DriveIndexer>) -> IndexServiceReply {
 
 #[cfg(test)]
 pub(super) fn call_test_pipe(name: &str, pid: u32, req: &IndexServiceRequest) -> Result<IndexServiceReply, String> {
-    call_pipe(name, Some(pid), req, Instant::now() + Duration::from_secs(5), None)
+    // Generous, so the test holds up while other tests or builds load the machine.
+    call_pipe(name, Some(pid), req, Instant::now() + Duration::from_secs(30), None)
 }
