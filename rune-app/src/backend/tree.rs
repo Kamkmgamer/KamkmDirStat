@@ -1,5 +1,10 @@
 //! In-memory arena tree for scanned files and folders, plus `DirView` / `MapNode` builder
 //! matching `internal/dirview/dirview.go`.
+//!
+//! Scanners fill a `ScanTree` while they run. Once a scan has finished, it moves to a
+//! [`crate::backend::tree_store::TreeStore`] (`TreeStore::from_tree`), which keeps it in a
+//! cache file and offers views in Go's JSON shape (`crate::backend::dirview::View`),
+//! search, and deletions; the `ScanTree` can then be dropped to free its memory.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
