@@ -3,6 +3,11 @@ name = "kamkmdirstat-rune"
 version = "0.1.0"
 edition = "2024"
 description = "KamkmDirStat ported to Rust + Rune native GPU UI"
+build = "build.rs"
+
+[[bin]]
+name = "kamkmdirstat"
+path = "src/main.rs"
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e", features = ["native-file-dialog"] }
@@ -23,6 +28,9 @@ ring = "0.17.14"
 data-encoding = "2.11.1"
 bytes = "1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [dev-dependencies]
 rand = "0.10.4"
@@ -62,6 +70,11 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_UI_Shell_Common",
 ] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = "symbols"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
