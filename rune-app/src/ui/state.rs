@@ -157,6 +157,10 @@ pub struct AppState {
     pub notice: Option<String>,
     /// The Storage view's confirmation dialog and toast (see `storage_state`).
     pub storage_ui: StorageUi,
+    /// Searching every drive without a scan (see `drives_state`).
+    pub drives_ui: crate::ui::drives_state::DrivesUi,
+    /// Background mode: the window hidden in the notification area (see `crate::shell`).
+    pub shell: crate::shell::ShellState,
 }
 
 impl Default for AppState {
@@ -231,6 +235,8 @@ impl AppState {
             confirm: None,
             notice: None,
             storage_ui: StorageUi::default(),
+            drives_ui: Default::default(),
+            shell: Default::default(),
         }
     }
 

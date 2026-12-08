@@ -31,12 +31,25 @@ fn dialog_open(s: &AppState) -> bool {
     s.confirm.is_some() || s.act.confirm.is_some() || s.appearance_open || s.popup_request.is_some()
 }
 
-/// Ctrl+1 to Ctrl+4 switch tabs: Storage, Activity, History, Events.
+/// Ctrl+1 to Ctrl+4 switch tabs: Storage, Activity, History, Events. Ctrl+comma opens
+/// Appearance and Ctrl+B shows or hides the connection panel (⌘ on macOS), as in Go.
 pub fn global(s: &mut AppState, ev: &KeyEvent) -> bool {
     if dialog_open(s) {
         return false;
     }
     if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
+        match &ev.key {
+            Key::Command(',') => {
+                s.appearance_open = true;
+                return true;
+            }
+            Key::Command('b') | Key::Command('B') => {
+                s.settings.sidebar_open = !s.settings.sidebar_open;
+                s.save_prefs();
+                return true;
+            }
+            _ => {}
+        }
         let tab = match &ev.key {
             Key::Command('1') => Some(ViewTab::Storage),
             Key::Command('2') => Some(ViewTab::Activity),
@@ -106,6 +119,19 @@ mod tests {
             assert_eq!(s.active_tab, tab);
         }
         assert!(!handle_key(&mut s, &cmd('5')));
+    }
+
+    #[test]
+    fn ctrl_comma_opens_appearance_and_ctrl_b_toggles_the_panel() {
+        let mut s = AppState::default();
+        // Tests never write the settings file (`settings::settings_isolated`).
+        let open = s.settings.sidebar_open;
+        assert!(handle_key(&mut s, &cmd(',')));
+        assert!(s.appearance_open);
+        assert!(!handle_key(&mut s, &cmd('b')), "quiet while a dialog is open");
+        s.appearance_open = false;
+        assert!(handle_key(&mut s, &cmd('b')));
+        assert_eq!(s.settings.sidebar_open, !open);
     }
 
     #[test]

@@ -5,14 +5,46 @@ use crate::theme::Palette;
 use crate::ui::icons;
 use crate::ui::state::{AppState, ViewTab};
 use crate::ui::{fs, fs_medium};
-use rune::{ChromeInsets, Color, El, el, row, text};
+use rune::{ChromeInsets, Color, El, Key, KeyEvent, Tx, el, row, text};
 
-fn nav_tab(label: &str, tab: ViewTab, active: bool, live: bool, icon: El, p: Palette) -> El {
+/// The tabs in the order they are drawn, with their names.
+const TABS: [(ViewTab, &str); 4] =
+    [(ViewTab::Activity, "Activity"), (ViewTab::Storage, "Storage"), (ViewTab::History, "History"), (ViewTab::Events, "Events")];
+
+/// Left and Right move to the previous or next tab, Home and End to the first or last, as the
+/// Go page's tab buttons do (`monitor.js`). Returns the tab to show.
+pub fn tab_key(current: ViewTab, key: &Key) -> Option<ViewTab> {
+    let i = TABS.iter().position(|(t, _)| *t == current)?;
+    let n = TABS.len();
+    let next = match key {
+        Key::Home => 0,
+        Key::End => n - 1,
+        Key::Left => (i + n - 1) % n,
+        Key::Right => (i + 1) % n,
+        _ => return None,
+    };
+    Some(TABS[next].0)
+}
+
+/// A view tab, with its shortcut in its tooltip as the Go page's titles have it.
+fn nav_tab(label: &str, tab: ViewTab, active: bool, shortcut: &str, icon: El, p: Palette) -> El {
     let key = format!("tab-{label}");
-    let mut r = row()
+    row()
         .key(key)
         .role("tab")
         .label(label)
+        .help(format!("{label} ({shortcut})"))
+        .on_key(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.shift {
+                return false;
+            }
+            let Some(next) = tab_key(tab, &ev.key) else { return false };
+            s.set_tab(next);
+            if let Some((_, name)) = TABS.iter().find(|(t, _)| *t == next) {
+                tx.focus(format!("tab-{name}"), true);
+            }
+            true
+        })
         .checked(active)
         .focusable(true)
         .h(30.0)
@@ -23,19 +55,18 @@ fn nav_tab(label: &str, tab: ViewTab, active: bool, live: bool, icon: El, p: Pal
         .fill(if active { p.surface_raised } else { Color::TRANSPARENT })
         .border(1.0, if active { p.border } else { Color::TRANSPARENT })
         .hover(p.hover)
-        .on_press(move |s: &mut AppState| {
-            s.active_tab = tab;
-        })
+        .on_press(move |s: &mut AppState| s.set_tab(tab))
         .child(icon)
         .child(
             text(label)
                 .font(if active { fs_medium(12.5) } else { fs(12.5) })
                 .color(if active { p.text } else { p.text_muted }),
-        );
-    if live {
-        r = r.child(el().size(6.0, 6.0).radius(3.0).fill(p.success));
-    }
-    r
+        )
+}
+
+/// "Ctrl+1", or "⌘1" on macOS.
+fn shortcut(n: char) -> String {
+    if cfg!(target_os = "macos") { format!("⌘{n}") } else { format!("Ctrl+{n}") }
 }
 
 pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
@@ -44,7 +75,6 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
     let sto_active = s.active_tab == ViewTab::Storage;
     let his_active = s.active_tab == ViewTab::History;
     let evt_active = s.active_tab == ViewTab::Events;
-    let live = s.active_ws().monitor_running;
 
     let tabs = row()
         .gap(2.0)
@@ -53,7 +83,7 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
             "Activity",
             ViewTab::Activity,
             act_active,
-            live,
+            &shortcut('2'),
             icons::pulse(15.0, ic_col(act_active)),
             p,
         ))
@@ -61,7 +91,7 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
             "Storage",
             ViewTab::Storage,
             sto_active,
-            false,
+            &shortcut('1'),
             icons::drive(15.0, ic_col(sto_active)),
             p,
         ))
@@ -69,7 +99,7 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
             "History",
             ViewTab::History,
             his_active,
-            false,
+            &shortcut('3'),
             icons::history(15.0, ic_col(his_active)),
             p,
         ))
@@ -77,7 +107,7 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
             "Events",
             ViewTab::Events,
             evt_active,
-            false,
+            &shortcut('4'),
             icons::alert(15.0, ic_col(evt_active)),
             p,
         ));
@@ -86,6 +116,7 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
         .key("btn-appearance")
         .role("button")
         .label("Appearance")
+        .help(if cfg!(target_os = "macos") { "Appearance (⌘,)" } else { "Appearance (Ctrl+,)" })
         .focusable(true)
         .size(30.0, 30.0)
         .center()
@@ -98,7 +129,12 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
     let side_btn = row()
         .key("btn-sidebar")
         .role("button")
-        .label("Toggle connection panel")
+        .label("Connection panel")
+        .help(if cfg!(target_os = "macos") {
+            "Show or hide the connection panel (⌘B)"
+        } else {
+            "Show or hide the connection panel (Ctrl+B)"
+        })
         .focusable(true)
         .size(30.0, 30.0)
         .center()
@@ -148,4 +184,19 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
     }
 
     bar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_keys_home_and_end_move_between_tabs() {
+        assert_eq!(tab_key(ViewTab::Activity, &Key::Right), Some(ViewTab::Storage));
+        assert_eq!(tab_key(ViewTab::Activity, &Key::Left), Some(ViewTab::Events));
+        assert_eq!(tab_key(ViewTab::Events, &Key::Right), Some(ViewTab::Activity));
+        assert_eq!(tab_key(ViewTab::History, &Key::Home), Some(ViewTab::Activity));
+        assert_eq!(tab_key(ViewTab::Storage, &Key::End), Some(ViewTab::Events));
+        assert_eq!(tab_key(ViewTab::Storage, &Key::Enter), None);
+    }
 }
