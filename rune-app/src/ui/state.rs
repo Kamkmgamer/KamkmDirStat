@@ -480,8 +480,13 @@ impl AppState {
         std::thread::Builder::new()
             .name("local-scanner".into())
             .spawn(move || {
-                let res = scanner::scan_local_paths(&paths, progress);
+                let res = scanner::scan_local_paths(&paths, progress.clone());
                 handle.update(move |s, _| {
+                    // A cancelled scan, or one replaced by a newer scan, leaves the status alone.
+                    let current = s.local.scan_progress.as_ref().is_some_and(|p| Arc::ptr_eq(p, &progress));
+                    if progress.is_cancelled() || !current {
+                        return;
+                    }
                     s.local.scanning = false;
                     s.local.scan_progress = None;
                     match res {
