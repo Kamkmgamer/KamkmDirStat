@@ -135,6 +135,7 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 .child(
                     text("All")
                         .key("drives-all")
+                        .py(3.0)
                         .role("button")
                         .focusable(true)
                         .font(fs(12.0))
@@ -148,6 +149,7 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 .child(
                     text("None")
                         .key("drives-none")
+                        .py(3.0)
                         .role("button")
                         .focusable(true)
                         .font(fs(12.0))
@@ -161,6 +163,7 @@ fn local_panel(s: &AppState, p: Palette) -> El {
                 .child(
                     text("Refresh")
                         .key("drives-refresh")
+                        .py(3.0)
                         .role("button")
                         .focusable(true)
                         .font(fs(12.0))
