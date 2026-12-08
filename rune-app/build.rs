@@ -1,7 +1,29 @@
 //! Embeds the icon, version information and manifest in the Windows executable, from the same
 //! files the Go app used (winres/). KAMKM_VERSION (a tag such as v1.2.3) sets the version.
+//!
+//! Embeds the native server scanner builds from ../helperbin when they are there (they are
+//! made by `go run ./tools/buildhelper` and not committed). Without them the app scans
+//! servers with its Python report instead, as the Go app does.
 
 fn main() {
+    embed_helpers();
+    embed_windows_resources();
+}
+
+fn embed_helpers() {
+    println!("cargo::rustc-check-cfg=cfg(kds_helper_amd64)");
+    println!("cargo::rustc-check-cfg=cfg(kds_helper_arm64)");
+    println!("cargo::rerun-if-changed=../helperbin");
+    for arch in ["amd64", "arm64"] {
+        let file = format!("../helperbin/kamkm-helper-linux-{arch}.gz");
+        println!("cargo::rerun-if-changed={file}");
+        if std::path::Path::new(&file).is_file() {
+            println!("cargo::rustc-cfg=kds_helper_{arch}");
+        }
+    }
+}
+
+fn embed_windows_resources() {
     println!("cargo:rerun-if-changed=../winres/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=KAMKM_VERSION");
