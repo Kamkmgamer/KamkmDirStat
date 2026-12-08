@@ -670,14 +670,12 @@ pub fn view_events(s: &AppState, p: Palette) -> El {
     ).child(h_div(p.border));
 
     let mut list = col().w_full().padding(14.0).gap(8.0);
-    let filtered: Vec<_> = s
-        .history
-        .events
-        .iter()
-        .rev()
-        .filter(|e| s.event_filter_kind.is_none_or(|k| e.kind == k))
-        .filter(|e| s.event_filter_severity.is_none_or(|sv| e.severity == sv))
-        .collect();
+    let query = crate::backend::history::EventQuery {
+        kind: s.event_filter_kind.map_or(Default::default(), crate::backend::history::EventTypeFilter::Kind),
+        severity: s.event_filter_severity,
+        ..Default::default()
+    };
+    let filtered = s.history.events(&history_machine(s), &query, 0, 0).events;
 
     if filtered.is_empty() {
         list = list.child(
