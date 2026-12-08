@@ -773,6 +773,7 @@ impl AppState {
                     mem_total_mb: 4096,
                     temp_c: None,
                     power_w: None,
+                    ..Default::default()
                 }],
                 net_rx_bps: 10_500.0 + ((i as f64 * 0.9).sin().abs() * 35_000.0),
                 net_tx_bps: 345.0 + ((i as f64 * 0.7).cos().abs() * 1_800.0),
@@ -808,6 +809,7 @@ impl AppState {
                         cpu_pct: 18.4,
                         mem_bytes: 2_450_000_000,
                         start_time: 100,
+                        ..Default::default()
                     },
                     monitor::ProcessSample {
                         pid: 8824,
@@ -816,6 +818,7 @@ impl AppState {
                         cpu_pct: 6.2,
                         mem_bytes: 3_810_000_000,
                         start_time: 100,
+                        ..Default::default()
                     },
                     monitor::ProcessSample {
                         pid: 2210,
@@ -824,8 +827,10 @@ impl AppState {
                         cpu_pct: 1.4,
                         mem_bytes: 112_000_000,
                         start_time: 100,
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             };
             self.local.monitor_ring.push(&sample);
             self.history.record("local", &sample);
