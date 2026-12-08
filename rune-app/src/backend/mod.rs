@@ -18,6 +18,7 @@ mod monitor_unix;
 mod monitor_windows;
 pub mod scanner;
 pub mod search;
+pub mod remote;
 pub mod ssh;
 pub mod sshc;
 pub mod tree;

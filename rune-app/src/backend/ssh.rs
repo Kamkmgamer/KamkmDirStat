@@ -1,10 +1,14 @@
-//! SSH remote disk scanning and remote Linux activity monitoring using the system OpenSSH
-//! client (inherits `~/.ssh/config`, SSH agent, `IdentityFile`, and `known_hosts`).
+//! The SSH connection form's settings and the calls the current UI makes. The real work is
+//! in [`crate::backend::remote`] (scanning, server reports, downloads, the monitor, the
+//! per-server connection manager [`crate::backend::remote::RemoteMachine`]) and
+//! [`crate::backend::sshc`] (the SSH client). The functions here are thin wrappers kept
+//! until the UI moves to `RemoteMachine`.
 
 use crate::backend::monitor::{MonitorSample, NetIfaceSample, ProcessSample};
+use crate::backend::remote::{self, CancelToken, RemoteProgress, RemoteTree, ScanOptions};
 use crate::backend::scanner::ScanProgress;
+use crate::backend::sshc::{self, Connection, Session, Trust};
 use crate::backend::tree::ScanTree;
-use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -41,16 +45,34 @@ impl SshConfig {
         }
     }
 
+    /// The connection for [`sshc`] and [`remote::RemoteMachine`]: the agent and the SSH
+    /// config's keys, or the key file when one is given.
+    pub fn connection(&self) -> Connection {
+        let key_file = self.key_file.trim().to_string();
+        Connection {
+            host: self.host.trim().to_string(),
+            port: self.port.trim().to_string(),
+            user: self.user.trim().to_string(),
+            method: if key_file.is_empty() { String::new() } else { "key".into() },
+            key_file,
+            ..Default::default()
+        }
+    }
+
+    /// The scan settings of the form. `server_report` follows "Fast server scan" here,
+    /// since the current UI shows the results as an in-memory tree.
+    pub fn scan_options(&self) -> ScanOptions {
+        ScanOptions {
+            path: self.remote_path.trim().to_string(),
+            skip_virtual: self.stay_on_fs,
+            server_report: self.fast_helper,
+            server_helper: self.fast_helper,
+        }
+    }
+
     fn base_command(&self) -> Command {
         let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=15",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-        ]);
+        cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new"]);
         if !self.port.trim().is_empty() {
             cmd.args(["-p", self.port.trim()]);
         }
@@ -68,94 +90,75 @@ impl SshConfig {
     }
 }
 
-/// Runs a remote `find` scan over SSH and builds a `ScanTree` locally.
+/// Connects for the current UI, which has no host key dialog yet: a new key is trusted for
+/// this run only (like `StrictHostKeyChecking=accept-new`, without saving it), a changed
+/// key is refused.
+fn connect_accepting_new(cfg: &SshConfig) -> Result<Session, String> {
+    let mut c = sshc::resolve(&cfg.connection())?;
+    let check = sshc::host_key_status(&c)?;
+    match check.trust {
+        Trust::Known => {}
+        Trust::New => sshc::trust_host_key(&check, false)?,
+        Trust::Changed => return Err(sshc::HOST_KEY_CHANGED.into()),
+    }
+    c.fingerprint = check.fingerprint;
+    Session::connect(&c)
+}
+
+/// Scans a server for the current UI and returns the tree in memory: the streamed find
+/// scan, or the SFTP walk where find cannot run (no server report, since its results stay
+/// on the server). Sizes are space on disk as `du` counts it.
 pub fn scan_remote_ssh(cfg: &SshConfig, progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
     if cfg.host.trim().is_empty() {
         return Err("Enter an SSH host or config alias.".into());
     }
-    let root_path = if cfg.remote_path.trim().is_empty() {
-        "/"
-    } else {
-        cfg.remote_path.trim()
+    let root = remote::clean_remote_path(&cfg.remote_path)?;
+    let session = connect_accepting_new(cfg)?;
+    let cancel = CancelToken::new();
+    let watcher = {
+        let (cancel, progress) = (cancel.clone(), progress.clone());
+        std::thread::spawn(move || {
+            while !progress.done.load(Ordering::Relaxed) {
+                if progress.is_cancelled() {
+                    cancel.cancel();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        })
     };
-    let xdev = if cfg.stay_on_fs { "-xdev" } else { "" };
-    // Output: type<TAB>size_bytes<TAB>path
-    let remote_cmd = format!(
-        "LC_ALL=C find '{}' {} -printf '%y\\t%s\\t%p\\n' 2>/dev/null",
-        root_path.replace('\'', "'\\''"),
-        xdev
-    );
-
-    let mut cmd = cfg.base_command();
-    cmd.arg(remote_cmd);
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to start ssh: {e}"))?;
-    if !output.status.success() && output.stdout.is_empty() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            format!("SSH command failed with status {}", output.status)
-        } else {
-            err
-        });
-    }
-
-    let mut tree = ScanTree::new_root(root_path.to_string(), root_path.to_string(), false);
-    let mut dir_ids: HashMap<String, usize> = HashMap::new();
-    dir_ids.insert(root_path.trim_end_matches('/').to_string(), 0);
-    dir_ids.insert(root_path.to_string(), 0);
-
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if progress.is_cancelled() {
-            break;
+    let tree = RemoteTree::new(&root);
+    let opts = ScanOptions { server_report: false, server_helper: false, ..cfg.scan_options() };
+    let report = {
+        let progress = progress.clone();
+        move |p: &RemoteProgress| {
+            progress.files.store(p.files as usize, Ordering::Relaxed);
+            progress.dirs.store(p.directories as usize, Ordering::Relaxed);
+            progress.bytes.store(p.bytes.max(0) as u64, Ordering::Relaxed);
+            progress.set_current_path(&p.current_path);
         }
-        let mut parts = line.splitn(3, '\t');
-        let Some(kind) = parts.next() else { continue };
-        let Some(size_s) = parts.next() else { continue };
-        let Some(path) = parts.next() else { continue };
-        if path == root_path {
-            continue;
-        }
-        let size = size_s.parse::<u64>().unwrap_or(0);
-        let is_dir = kind == "d";
-        let trimmed = path.trim_end_matches('/');
-        let (parent_path, name) = match trimmed.rfind('/') {
-            Some(0) => ("/", &trimmed[1..]),
-            Some(i) => (&trimmed[..i], &trimmed[i + 1..]),
-            None => (root_path, trimmed),
-        };
-        if name.is_empty() {
-            continue;
-        }
-        let parent_id = *dir_ids
-            .get(parent_path)
-            .or_else(|| dir_ids.get(parent_path.trim_end_matches('/')))
-            .unwrap_or(&0);
-        let id = tree.add_node(
-            parent_id,
-            name.to_string(),
-            path.to_string(),
-            if is_dir { 0 } else { size },
-            is_dir,
-            false,
-        );
-        if is_dir {
-            dir_ids.insert(trimmed.to_string(), id);
-            progress.dirs.fetch_add(1, Ordering::Relaxed);
-        } else {
-            progress.files.fetch_add(1, Ordering::Relaxed);
-            progress.bytes.fetch_add(size, Ordering::Relaxed);
-        }
-    }
-
-    tree.finalize();
-    tree.source_note = format!("SSH scan of {}", cfg.target_spec());
+    };
+    let (result, err) = remote::scan_into(&session, &opts, &tree, Some(&report), &cancel);
     progress.done.store(true, Ordering::Relaxed);
-    Ok(tree)
+    let _ = watcher.join();
+    session.close();
+    for e in &result.errors {
+        progress.add_error(e.clone());
+    }
+    if let Err(e) = err {
+        if e != remote::SCAN_CANCELLED {
+            return Err(e);
+        }
+        tree.mark_root_incomplete();
+    }
+    let mut out = tree.take_live().ok_or("The scan results are no longer available.")?.into_sorted_tree();
+    out.source_note = format!("SSH scan of {} ({})", cfg.target_spec(), remote::mode_note(&result.mode));
+    Ok(out)
 }
 
-/// Takes a one-shot snapshot of CPU, memory, network and top processes on a Linux SSH host.
+/// Takes a one-shot snapshot of CPU and memory on a Linux SSH host through the system ssh.
+/// Superseded by [`remote::RemoteMachine::start_monitor`] (the full monitor on a channel of
+/// the scan's session); kept until the UI moves to it.
 pub fn sample_remote_linux(cfg: &SshConfig) -> Result<MonitorSample, String> {
     let py = r#"python3 -c '
 import json, os, time
