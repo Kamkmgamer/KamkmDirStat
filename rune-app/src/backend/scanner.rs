@@ -59,6 +59,7 @@ impl ScanProgress {
     }
 
     /// Files, folders, bytes and errors so far.
+    #[allow(dead_code)] // the app reads `snapshot_full`
     pub fn snapshot(&self) -> (usize, usize, u64, usize) {
         (
             self.files.load(Ordering::Relaxed),
@@ -395,6 +396,7 @@ fn scan_local_inner<P: AsRef<Path>>(paths: &[P], progress: &ScanProgress) -> Res
 
 /// Scans one or more local paths (drives or a folder) and returns the finalized tree. A
 /// thin wrapper over [`scan_local`] for existing callers: notes and errors are dropped.
+#[cfg_attr(not(test), allow(dead_code))] // the app calls `scan_local`
 pub fn scan_local_paths(paths: &[PathBuf], progress: Arc<ScanProgress>) -> Result<ScanTree, String> {
     scan_local(paths, &progress).map(|r| r.tree).map_err(|e| e.to_string())
 }

@@ -2,9 +2,14 @@ pub mod activity;
 pub mod dialogs;
 pub mod history_view;
 pub mod icons;
+pub mod menus;
+pub mod results;
+pub mod shortcuts_storage;
 pub mod sidebar;
 pub mod state;
 pub mod storage;
+pub mod storage_dialogs;
+pub mod storage_state;
 pub mod theme_edit;
 pub mod titlebar;
 pub mod treemap;
@@ -30,6 +35,11 @@ pub fn h_div(c: Color) -> El {
 
 pub fn v_div(c: Color) -> El {
     el().w(1.0).h_full().fill(c)
+}
+
+/// The app's `AppSpec::poll` hook: starts a search when the search box's text changed.
+pub fn poll(s: &mut AppState, _t: f64, _tx: &mut rune::Tx) -> bool {
+    storage_state::poll(s)
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {

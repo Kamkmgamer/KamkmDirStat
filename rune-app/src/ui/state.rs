@@ -2,23 +2,19 @@
 //! Both This PC and SSH server keep independent scan trees, navigation history,
 //! and live monitor sessions, so switching tabs never discards background work.
 
-use crate::backend::cleanup::{self, CleanItem};
-use crate::backend::delete;
 use crate::backend::drives::{self, DriveInfo};
 use crate::backend::history::{EventKind, EventSeverity, HistoryStore};
 use crate::backend::monitor::{
     self, LocalSampler, MonitorHistoryRing, MonitorSample,
 };
-use crate::backend::scanner::{self, ScanProgress};
-use crate::backend::search::{self, SearchKind, SearchResult, SearchSort};
+use crate::backend::scanner::ScanProgress;
 use crate::backend::ssh::{self, SshConfig};
-use crate::backend::tree::{DirView, ScanTree};
-use crate::format::{format_bytes, format_count};
+use crate::backend::tree::ScanTree;
+use crate::format::format_bytes;
 use crate::settings::{self, Settings};
 use crate::theme::{self, AppearanceMode, Palette, ThemeDef};
-use crate::ui::treemap::{RenderedTreemap, render_treemap};
+use crate::ui::storage_state::{self, StorageUi, StorageWs};
 use rune::{AppHandle, TextEdit};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -58,10 +54,7 @@ pub enum HistoryMetric {
 
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {
-    DeleteTrash { node_id: usize, name: String, path: String, size: u64 },
-    DeletePermanent { node_id: usize, name: String, path: String, size: u64 },
     EndProcess { pid: u32, name: String, force: bool },
-    ExecuteCleanup { total_size: u64, count: usize },
     DeleteTheme { id: String, label: String },
     ClearHistory { machine: String, label: String },
 }
@@ -83,130 +76,20 @@ impl ConfirmAction {
 
 #[derive(Default)]
 pub struct MachineWorkspace {
-    pub tree: Option<ScanTree>,
-    pub current_dir: usize,
-    pub current_view: Option<DirView>,
-    pub nav_back: Vec<usize>,
-    pub nav_forward: Vec<usize>,
     pub scanning: bool,
     pub scan_progress: Option<Arc<ScanProgress>>,
     pub scan_status: String,
     pub scan_error: Option<String>,
-    pub treemap: Option<RenderedTreemap>,
-    pub treemap_hover: Option<usize>,
 
-    // Search
-    pub search_open: bool,
-    pub search_query: String,
-    pub search_kind: SearchKind,
-    pub search_ext: String,
-    pub search_sort: SearchSort,
-    pub search_result: Option<SearchResult>,
-
-    // Cleanup (local only)
-    pub cleanup_open: bool,
-    pub cleanup_items: Vec<CleanItem>,
+    /// The Storage view of this machine: its scan results, open folder, map, search and
+    /// Clean up (see `storage_state`).
+    pub storage: StorageWs,
 
     // Live monitor
     pub monitor_running: bool,
     pub monitor_sample: Option<MonitorSample>,
     pub monitor_ring: MonitorHistoryRing,
     pub monitor_error: Option<String>,
-
-    // Storage layout, in points, reported by the view.
-    pub map_size: (u32, u32),
-    pub storage_h: f32,
-}
-
-impl MachineWorkspace {
-    /// The treemap's drawing size: the map's laid-out size once known.
-    pub fn map_dims(&self) -> (u32, u32) {
-        if self.map_size.0 >= 16 && self.map_size.1 >= 16 {
-            self.map_size
-        } else {
-            (900, 340)
-        }
-    }
-
-    pub fn set_tree(&mut self, tree: ScanTree, palette: Palette, map_labels: bool) {
-        let root = tree.root;
-        let view = tree.build_view(root);
-        let tm = render_treemap(&view, self.map_dims().0, self.map_dims().1, palette, map_labels, tree.separator);
-        self.tree = Some(tree);
-        self.current_dir = root;
-        self.current_view = Some(view);
-        self.treemap = Some(tm);
-        self.treemap_hover = None;
-        self.nav_back.clear();
-        self.nav_forward.clear();
-        self.search_open = false;
-        self.search_result = None;
-        self.cleanup_open = false;
-        self.cleanup_items.clear();
-    }
-
-    pub fn navigate_to(&mut self, dir_id: usize, palette: Palette, map_labels: bool) {
-        let Some(tree) = &self.tree else { return };
-        if dir_id >= tree.nodes.len() || !tree.nodes[dir_id].is_dir || dir_id == self.current_dir {
-            return;
-        }
-        self.nav_back.push(self.current_dir);
-        self.nav_forward.clear();
-        self.current_dir = dir_id;
-        self.refresh_view(palette, map_labels);
-    }
-
-    pub fn go_back(&mut self, palette: Palette, map_labels: bool) {
-        if let Some(prev) = self.nav_back.pop() {
-            self.nav_forward.push(self.current_dir);
-            self.current_dir = prev;
-            self.refresh_view(palette, map_labels);
-        }
-    }
-
-    pub fn go_forward(&mut self, palette: Palette, map_labels: bool) {
-        if let Some(next) = self.nav_forward.pop() {
-            self.nav_back.push(self.current_dir);
-            self.current_dir = next;
-            self.refresh_view(palette, map_labels);
-        }
-    }
-
-    pub fn go_up(&mut self, palette: Palette, map_labels: bool) {
-        let parent = self
-            .tree
-            .as_ref()
-            .and_then(|t| t.nodes.get(self.current_dir))
-            .and_then(|n| n.parent);
-        if let Some(p) = parent {
-            self.navigate_to(p, palette, map_labels);
-        }
-    }
-
-    pub fn refresh_view(&mut self, palette: Palette, map_labels: bool) {
-        let Some(tree) = &self.tree else {
-            self.current_view = None;
-            self.treemap = None;
-            return;
-        };
-        let view = tree.build_view(self.current_dir);
-        let tm = render_treemap(&view, self.map_dims().0, self.map_dims().1, palette, map_labels, tree.separator);
-        self.current_view = Some(view);
-        self.treemap = Some(tm);
-        self.treemap_hover = None;
-    }
-
-    pub fn run_search(&mut self) {
-        let Some(tree) = &self.tree else { return };
-        self.search_result = Some(search::search_tree(
-            tree,
-            &self.search_query,
-            self.search_kind,
-            &self.search_ext,
-            self.search_sort,
-            250,
-        ));
-    }
 }
 
 pub struct AppState {
@@ -264,6 +147,8 @@ pub struct AppState {
     pub theme_file_msg: Option<crate::ui::theme_edit::PaneMsg>,
     pub confirm: Option<ConfirmAction>,
     pub notice: Option<String>,
+    /// The Storage view's confirmation dialog and toast (see `storage_state`).
+    pub storage_ui: StorageUi,
 }
 
 impl Default for AppState {
@@ -334,6 +219,7 @@ impl AppState {
             theme_file_msg: None,
             confirm: None,
             notice: None,
+            storage_ui: StorageUi::default(),
         }
     }
 
@@ -374,10 +260,8 @@ impl AppState {
     }
 
     pub fn rerender_treemaps(&mut self, system_dark: bool) {
-        let p = self.palette(system_dark);
-        let labels = self.settings.map_labels;
-        self.local.refresh_view(p, labels);
-        self.remote.refresh_view(p, labels);
+        self.last_system_dark.set(system_dark);
+        storage_state::rerender_maps(self);
     }
 
     pub fn refresh_drives(&mut self) {
@@ -424,88 +308,10 @@ impl AppState {
         self.active_ws_mut().monitor_running = false;
     }
 
-    pub fn start_local_scan(&mut self, system_dark: bool) {
-        if self.local.scanning {
-            return;
-        }
-        let folder = self.local_folder_edit.text.trim();
-        let paths: Vec<PathBuf> = if !folder.is_empty() {
-            vec![PathBuf::from(folder)]
-        } else {
-            self.drives
-                .iter()
-                .filter(|d| d.selected)
-                .map(|d| PathBuf::from(&d.path))
-                .collect()
-        };
-        if paths.is_empty() {
-            self.local.scan_error = Some("Select at least one drive or enter a folder.".into());
-            return;
-        }
-
-        let progress = Arc::new(ScanProgress::default());
-        self.local.scanning = true;
-        self.local.scan_error = None;
-        self.local.scan_status = "Scanning local files...".into();
-        self.local.scan_progress = Some(progress.clone());
-        self.active_tab = ViewTab::Storage;
-
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
-        let palette = self.palette(system_dark);
-        let map_labels = self.settings.map_labels;
-
-        // Progress poller thread
-        let prog_poll = progress.clone();
-        let h_poll = handle.clone();
-        std::thread::spawn(move || {
-            while !prog_poll.done.load(Ordering::Relaxed) && !prog_poll.is_cancelled() {
-                std::thread::sleep(std::time::Duration::from_millis(180));
-                let (files, dirs, bytes, _) = prog_poll.snapshot();
-                h_poll.update(move |s, _| {
-                    if s.local.scanning {
-                        s.local.scan_status = format!(
-                            "Scanning: {} files in {} folders ({})",
-                            format_count(files),
-                            format_count(dirs),
-                            format_bytes(bytes)
-                        );
-                    }
-                });
-            }
-        });
-
-        // Scanner worker thread
-        std::thread::Builder::new()
-            .name("local-scanner".into())
-            .spawn(move || {
-                let res = scanner::scan_local_paths(&paths, progress.clone());
-                handle.update(move |s, _| {
-                    // A cancelled scan, or one replaced by a newer scan, leaves the status alone.
-                    let current = s.local.scan_progress.as_ref().is_some_and(|p| Arc::ptr_eq(p, &progress));
-                    if progress.is_cancelled() || !current {
-                        return;
-                    }
-                    s.local.scanning = false;
-                    s.local.scan_progress = None;
-                    match res {
-                        Ok(tree) => {
-                            let msg = format!(
-                                "Scanned {} files ({})",
-                                format_count(tree.nodes[tree.root].files),
-                                format_bytes(tree.nodes[tree.root].size)
-                            );
-                            s.local.scan_status = msg;
-                            s.local.set_tree(tree, palette, map_labels);
-                        }
-                        Err(e) => {
-                            s.local.scan_error = Some(e);
-                        }
-                    }
-                });
-            })
-            .ok();
+    /// Scans the ticked drives or the typed folder (see `storage_state::start_local_scan`).
+    /// The map is drawn in the palette on screen when the results arrive.
+    pub fn start_local_scan(&mut self) {
+        storage_state::start_local_scan(self);
     }
 
     pub fn sync_ssh_from_edits(&mut self) {
@@ -515,7 +321,7 @@ impl AppState {
         self.ssh.remote_path = if rp.is_empty() { "/".to_string() } else { rp.to_string() };
     }
 
-    pub fn start_remote_scan(&mut self, system_dark: bool) {
+    pub fn start_remote_scan(&mut self, _system_dark: bool) {
         if self.remote.scanning {
             return;
         }
@@ -535,8 +341,6 @@ impl AppState {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let palette = self.palette(system_dark);
-        let map_labels = self.settings.map_labels;
 
         std::thread::Builder::new()
             .name("ssh-scanner".into())
@@ -552,7 +356,7 @@ impl AppState {
                                 cfg.target_spec(),
                                 format_bytes(tree.nodes[tree.root].size)
                             );
-                            s.remote.set_tree(tree, palette, map_labels);
+                            storage_state::set_tree(s, MachineTab::Remote, tree, None);
                         }
                         Err(e) => {
                             s.remote.scan_error = Some(e);
@@ -611,62 +415,14 @@ impl AppState {
     }
 
     pub fn cancel_active_scan(&mut self) {
-        if let Some(p) = &self.active_ws().scan_progress {
-            p.cancel();
-        }
-        self.active_ws_mut().scanning = false;
-        self.active_ws_mut().scan_status = "Scan cancelled.".into();
+        storage_state::cancel_scan(self);
     }
 
-    pub fn open_cleanup(&mut self) {
-        if self.machine_tab != MachineTab::Local {
-            return;
-        }
-        let items = self
-            .local
-            .tree
-            .as_ref()
-            .and_then(|t| cleanup::analyze_cleanup(t).ok())
-            .map(|r| r.items)
-            .unwrap_or_default();
-        self.local.cleanup_items = items;
-        self.local.cleanup_open = true;
-        self.local.search_open = false;
-    }
-
-    pub fn execute_confirmed(&mut self, system_dark: bool) {
+    pub fn execute_confirmed(&mut self, _system_dark: bool) {
         let Some(action) = self.confirm.take() else {
             return;
         };
-        let palette = self.palette(system_dark);
-        let map_labels = self.settings.map_labels;
         match action {
-            ConfirmAction::DeleteTrash { node_id, path, .. } => {
-                let res = match &mut self.local.tree {
-                    Some(tree) => delete::delete_node(tree, node_id, false),
-                    None => Err("Scan this computer first.".to_string()),
-                };
-                match res {
-                    Ok(_) => {
-                        self.local.refresh_view(palette, map_labels);
-                        self.notice = Some(format!("Moved {path} to Recycle Bin."));
-                    }
-                    Err(e) => self.notice = Some(e),
-                }
-            }
-            ConfirmAction::DeletePermanent { node_id, path, .. } => {
-                let res = match &mut self.local.tree {
-                    Some(tree) => delete::delete_node(tree, node_id, true),
-                    None => Err("Scan this computer first.".to_string()),
-                };
-                match res {
-                    Ok(_) => {
-                        self.local.refresh_view(palette, map_labels);
-                        self.notice = Some(format!("Permanently deleted {path}."));
-                    }
-                    Err(e) => self.notice = Some(e),
-                }
-            }
             ConfirmAction::EndProcess { pid, name, force } => {
                 match monitor::end_local_process(pid, force) {
                     Ok(()) => {
@@ -676,26 +432,6 @@ impl AppState {
                         ));
                     }
                     Err(e) => self.notice = Some(e),
-                }
-            }
-            ConfirmAction::ExecuteCleanup { .. } => {
-                if let Some(tree) = &mut self.local.tree {
-                    let items = self.local.cleanup_items.clone();
-                    let (freed, removed, errs) = cleanup::execute_cleanup(&items, tree);
-                    self.local.cleanup_items = cleanup::analyze_cleanup(tree).map(|r| r.items).unwrap_or_default();
-                    self.local.refresh_view(palette, map_labels);
-                    if errs.is_empty() {
-                        self.notice = Some(format!(
-                            "Cleared {removed} items and freed {}.",
-                            format_bytes(freed)
-                        ));
-                    } else {
-                        self.notice = Some(format!(
-                            "Freed {} ({removed} removed, {} errors).",
-                            format_bytes(freed),
-                            errs.len()
-                        ));
-                    }
                 }
             }
             ConfirmAction::ClearHistory { machine, label } => {
@@ -711,46 +447,33 @@ impl AppState {
 
     /// The status bar line under the window, worded like the original app's footer.
     pub fn footer_line(&self) -> String {
-        let ws = self.active_ws();
-        if ws.scanning {
-            return "Scanning…".to_string();
-        }
-        let Some(tree) = &ws.tree else {
-            return String::new();
-        };
-        let root = &tree.nodes[tree.root];
-        let how = match self.machine_tab {
-            MachineTab::Local => "(file sizes) · scanned on this pc",
-            MachineTab::Remote => "on disk · aggregated on the server",
-        };
-        format!("{} files · {} {how}", format_count(root.files), format_bytes(root.size))
+        storage_state::footer(self)
     }
 
     /// Populates realistic sample data for headless `--snap` scenes and visual tests.
-    pub fn load_demo_data(&mut self, system_dark: bool) {
-        let mut t = ScanTree::new_root("C:\\".into(), "C:\\".into(), true);
-        let users = t.add_node(0, "Users".into(), "C:\\Users".into(), 0, true, false);
-        let dev = t.add_node(users, "Projects".into(), "C:\\Users\\Projects".into(), 0, true, false);
-        let nm = t.add_node(dev, "node_modules".into(), "C:\\Users\\Projects\\node_modules".into(), 0, true, false);
-        t.add_node(nm, "bundle.js".into(), "C:\\Users\\Projects\\node_modules\\bundle.js".into(), 4_200_000_000, false, false);
-        let target = t.add_node(dev, "target".into(), "C:\\Users\\Projects\\target".into(), 0, true, false);
-        t.add_node(target, "debug.pdb".into(), "C:\\Users\\Projects\\target\\debug.pdb".into(), 6_800_000_000, false, false);
-        let media = t.add_node(users, "Videos".into(), "C:\\Users\\Videos".into(), 0, true, false);
-        t.add_node(media, "demo_4k.mp4".into(), "C:\\Users\\Videos\\demo_4k.mp4".into(), 18_500_000_000, false, false);
-        t.add_node(media, "capture.mkv".into(), "C:\\Users\\Videos\\capture.mkv".into(), 11_200_000_000, false, false);
-        let games = t.add_node(0, "Games".into(), "C:\\Games".into(), 0, true, false);
-        t.add_node(games, "assets.pak".into(), "C:\\Games\\assets.pak".into(), 32_400_000_000, false, false);
-        t.add_node(games, "textures.bin".into(), "C:\\Games\\textures.bin".into(), 14_100_000_000, false, false);
-        let win = t.add_node(0, "Windows".into(), "C:\\Windows".into(), 0, true, false);
-        t.add_node(win, "WinSxS.dat".into(), "C:\\Windows\\WinSxS.dat".into(), 9_400_000_000, false, false);
-        t.add_node(0, "hiberfil.sys".into(), "C:\\hiberfil.sys".into(), 12_800_000_000, false, false);
-        t.add_node(0, "pagefile.sys".into(), "C:\\pagefile.sys".into(), 8_000_000_000, false, false);
-        t.finalize();
-        t.source_note = "Demo scan".into();
+    /// The demo scan uses this platform's paths, so Clean up finds its node_modules and
+    /// Cargo target folders on Windows, Linux and macOS alike.
+    /// Shows a local scan in progress, for the scanning scene: nothing is read from disk.
+    pub fn demo_scanning(&mut self) {
+        let progress = Arc::new(ScanProgress::default());
+        progress.files.store(184_233, Ordering::Relaxed);
+        progress.dirs.store(21_906, Ordering::Relaxed);
+        progress.bytes.store(96 * 1024 * 1024 * 1024, Ordering::Relaxed);
+        progress.expected_bytes.store(240 * 1024 * 1024 * 1024, Ordering::Relaxed);
+        let root = if cfg!(windows) { "C:\\" } else { "/" };
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        progress.set_current_path(&format!("{root}{}", ["Users", "Projects", "node_modules", "typescript", "lib"].join(&sep)));
+        self.local.scanning = true;
+        self.local.scan_status = "Scanning…".into();
+        self.local.scan_progress = Some(progress);
+        self.local.storage.placeholder =
+            Some(storage_state::Placeholder { text: format!("Scanning {}…", storage_state::local_name_lower()), done: false });
+    }
 
-        let p = self.palette(system_dark);
-        let labels = self.settings.map_labels;
-        self.local.set_tree(t, p, labels);
+    pub fn load_demo_data(&mut self, _system_dark: bool) {
+        let tree = demo_tree();
+        let dir = std::env::temp_dir().join("kamkmdirstat-demo-scans");
+        storage_state::set_tree(self, MachineTab::Local, tree, Some(dir));
 
         // Demo monitor sample + sparkline
         for i in 0..40 {
@@ -846,4 +569,33 @@ impl AppState {
         }
         self.local.monitor_running = true;
     }
+}
+
+/// The demo scan: a drive with projects, videos, games and system files, with this
+/// platform's root and separators.
+pub fn demo_tree() -> ScanTree {
+    let sep = std::path::MAIN_SEPARATOR.to_string();
+    let root = if cfg!(windows) { "C:\\".to_string() } else { "/".to_string() };
+    let mut t = ScanTree::new_root(root.clone(), root.clone(), true);
+    let path = |parts: &[&str]| format!("{root}{}", parts.join(&sep));
+    let users = t.add_node(0, "Users".into(), path(&["Users"]), 0, true, false);
+    let dev = t.add_node(users, "Projects".into(), path(&["Users", "Projects"]), 0, true, false);
+    t.add_node(dev, "Cargo.toml".into(), path(&["Users", "Projects", "Cargo.toml"]), 1_200, false, false);
+    let nm = t.add_node(dev, "node_modules".into(), path(&["Users", "Projects", "node_modules"]), 0, true, false);
+    t.add_node(nm, "bundle.js".into(), path(&["Users", "Projects", "node_modules", "bundle.js"]), 4_200_000_000, false, false);
+    let target = t.add_node(dev, "target".into(), path(&["Users", "Projects", "target"]), 0, true, false);
+    t.add_node(target, "debug.pdb".into(), path(&["Users", "Projects", "target", "debug.pdb"]), 6_800_000_000, false, false);
+    let media = t.add_node(users, "Videos".into(), path(&["Users", "Videos"]), 0, true, false);
+    t.add_node(media, "demo_4k.mp4".into(), path(&["Users", "Videos", "demo_4k.mp4"]), 18_500_000_000, false, false);
+    t.add_node(media, "capture.mkv".into(), path(&["Users", "Videos", "capture.mkv"]), 11_200_000_000, false, false);
+    let games = t.add_node(0, "Games".into(), path(&["Games"]), 0, true, false);
+    t.add_node(games, "assets.pak".into(), path(&["Games", "assets.pak"]), 32_400_000_000, false, false);
+    t.add_node(games, "textures.bin".into(), path(&["Games", "textures.bin"]), 14_100_000_000, false, false);
+    let sys = t.add_node(0, "System files".into(), path(&["System files"]), 0, true, false);
+    t.add_node(sys, "WinSxS.dat".into(), path(&["System files", "WinSxS.dat"]), 9_400_000_000, false, false);
+    t.add_node(0, "hiberfil.sys".into(), path(&["hiberfil.sys"]), 12_800_000_000, false, false);
+    t.add_node(0, "pagefile.sys".into(), path(&["pagefile.sys"]), 8_000_000_000, false, false);
+    t.finalize();
+    t.source_note = "Demo scan".into();
+    t
 }
