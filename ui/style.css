@@ -548,6 +548,10 @@ body.resizing-card,body.resizing-card *{cursor:var(--resize-cursor,nwse-resize)!
 /* The header and footer stay one line high whatever their text says, so the chart never moves
    when the coverage or the readout changes length (for example to "Loading history…" and back). */
 .history-chart-panel>.panel-head{flex-wrap:nowrap}
+/* A narrow chart puts the ranges on a row of their own, always, rather than cutting off the
+   metrics, which scroll out of sight. */
+.history-chart-panel{container-type:inline-size}
+@container (max-width:900px){.history-chart-panel>.panel-head{flex-wrap:wrap}.history-chart-panel .metric-tabs{flex-basis:100%}}
 .history-chart-panel .panel-title{flex:1 1 auto;overflow:hidden;white-space:nowrap}
 .timeline-wrap{position:relative;flex:1;min-height:410px;background:var(--surface)}
 .metric-tabs{display:flex;flex:1 1 auto;gap:4px;min-width:0;overflow-x:auto;scrollbar-width:none}

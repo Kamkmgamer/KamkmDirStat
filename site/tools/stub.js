@@ -253,14 +253,22 @@
     points.push({time:s.time,cpu:s.cpu.total,memory:100*s.memory.used/s.memory.total,gpu:s.gpus[0].util,rx:s.network[0].rx,tx:s.network[0].tx,diskRead:2*MiB*rnd(),diskWrite:1.2*MiB*rnd()});
   }
   (function madeUpHistory(){
-    const end=clock()-90;
+    // As the app keeps it: a sample a second for the last six hours, 10-second averages before.
+    // It runs up to the moment the page opened, so the live samples carry straight on.
+    const end=clock(),detail=end-6*3600;
     // The last two hours lead into what the live samples show, whatever the time of day.
     const mix=(t,a,b)=>{const w=Math.max(0,1-(end-t)/7200);return a*(1-w)+b*w};
-    for(let t=end-3*86400;t<end;t+=60){
-      const h=hourOf(t),work=bump(h,8.5,18.5),play=bump(h,20,23.5),night=h<7?1:0,r=rnd();
-      const build=work&&r<.04?45:0;
-      points.push({time:t,cpu:mix(t,Math.min(99,4+38*work+22*play+build+8*r-3*night),36+10*r),memory:mix(t,Math.min(95,34+30*work+18*play+4*r),52+r),gpu:mix(t,Math.min(99,3+70*play+12*work*r),22+12*r),
-        rx:mix(t,(.05+3*work*r+6*play*r),1.5+2*r)*MiB,tx:mix(t,(.02+.6*work*r+.4*play*r),.4+.3*r)*MiB,diskRead:(.2+8*work*r)*MiB,diskWrite:(.1+4*work*r)*MiB});
+    const live=t=>({cpu:46+6*Math.sin(t*.21)+3*Math.sin(t*.047)+(rnd()-.5)*3,memory:52+.6*Math.sin(t*.01),gpu:28+14*Math.sin(t*.12)+(rnd()-.5)*8,
+      rx:(2.9+2*Math.sin(t*.19)+rnd()-.5)*MiB,tx:(.5+.4*Math.sin(t*.23))*MiB});
+    let slow=0,slowAt=0;
+    for(let t=end-3*86400;t<end;t+=t<detail?10:1){
+      const h=hourOf(t),work=bump(h,8.5,18.5),play=bump(h,20,23.5),night=h<7?1:0;
+      // A slow wander shared by every metric, with a build now and then while working.
+      if(t-slowAt>=60){slow=slow*.7+(rnd()-.5)*.6;slowAt=t}
+      const r=.5+slow,build=work&&Math.sin(t/1700)>.97?45:0,l=live(t);
+      points.push({time:t,cpu:Math.max(0,mix(t,Math.min(99,4+38*work+22*play+build+8*r-3*night+(rnd()-.5)*4),l.cpu)),memory:mix(t,Math.min(95,34+30*work+18*play+4*r),l.memory),
+        gpu:Math.max(0,mix(t,Math.min(99,3+70*play+12*work*r),l.gpu)),rx:Math.max(0,mix(t,(.05+3*work*r+6*play*r)*MiB,l.rx)),tx:Math.max(0,mix(t,(.02+.6*work*r+.4*play*r)*MiB,l.tx)),
+        diskRead:(.2+8*work*r)*MiB,diskWrite:(.1+4*work*r)*MiB});
     }
     const day=t=>{const d=new Date(t*1000);d.setHours(0,0,0,0);return d.getTime()/1000};
     const proc=(name,pid,cmd)=>({pid,name,user:'Sam',cmd:cmd||'',cpu:0,rss:0,mem:0});

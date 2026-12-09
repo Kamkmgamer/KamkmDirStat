@@ -15,6 +15,10 @@
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/png" href="icon.png">
 <link rel="stylesheet" href="style.css">
+<!-- The app's theme engine (copied from ui/theme.js into demo/ by site/tools/demo.mjs). The page
+     keeps its own choice of theme, apart from the app's settings. -->
+<script>(function(){let s=null;try{s=JSON.parse(localStorage.getItem('kamkm.site')||'null')}catch(e){}window.KAMKM_SETTINGS=s&&typeof s==='object'?s:{};window.saveSettings=v=>{try{localStorage.setItem('kamkm.site',v)}catch(e){}}})();</script>
+<script src="demo/theme.js"></script>
 </head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -22,6 +26,10 @@
   <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4z"/><path d="m5.75 8 1.6 1.6 2.9-3.1"/></symbol>
   <symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.25" cy="10.75" r="2.75"/><path d="m7.25 8.75 6-6M11.25 4.75l1.5 1.5"/></symbol>
   <symbol id="i-pulse" viewBox="0 0 16 16"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></symbol>
+  <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.25"/><path d="m10.25 10.25 3.25 3.25"/></symbol>
+  <symbol id="i-broom" viewBox="0 0 16 16"><path d="M13.75 2.25 8.5 7.5"/><path d="M7.25 6.75 9.25 8.75 8.5 9.5c-.4 1.9-1.7 3.4-3.6 4.25H1.75c.1-2.4 1.1-4.3 3.1-5.35z"/><path d="M4.25 11.5 6 9.75"/></symbol>
+  <symbol id="i-import" viewBox="0 0 16 16"><path d="M8 10.75v-8.5M4.75 5.5 8 2.25l3.25 3.25M2.75 13.25h10.5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 16 16"><path d="m4 4 8 8M12 4l-8 8"/></symbol>
   <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v8M4.75 7.5 8 10.75l3.25-3.25M2.75 13.25h10.5"/></symbol>
   <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" stroke="none" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></symbol>
 </svg>
@@ -31,7 +39,7 @@
     <a class="brand" href="#top"><img src="icon.png" alt="" width="28" height="28">KamkmDirStat</a>
     <nav aria-label="Main">
       <a href="demo/" id="navDemo">Demo</a>
-      <a href="#tour">Tour</a>
+      <a href="#themes">Themes</a>
       <a href="#download">Download</a>
       <a class="gh" href="https://github.com/Kamkmgamer/KamkmDirStat" aria-label="Source on GitHub"><svg class="i"><use href="#i-github"/></svg><span>GitHub</span></a>
     </nav>
@@ -50,8 +58,14 @@
         </div>
         <p class="meta" id="heroMeta">Windows, Linux and macOS</p>
       </div>
+      <div class="show" role="group" aria-label="Show in the app">
+        <button type="button" data-show="search" aria-pressed="false"><svg class="i"><use href="#i-search"/></svg>Search</button>
+        <button type="button" data-show="cleanup" aria-pressed="false"><svg class="i"><use href="#i-broom"/></svg>Clean up</button>
+        <button type="button" data-show="activity" aria-pressed="false"><svg class="i"><use href="#i-pulse"/></svg>Activity</button>
+      </div>
+      <p class="show-line" id="showLine" aria-live="polite">The real app, on a made-up drive.</p>
       <figure class="shot hero-shot" id="demo">
-        <picture>
+        <picture id="heroPicture">
           <source srcset="img/storage-dark.webp" media="(prefers-color-scheme: dark)">
           <img src="img/storage-light.webp" width="2640" height="1700" alt="KamkmDirStat showing drive C: folders and files listed by size above a treemap in which a 30 GiB game file and two videos are the largest blocks.">
         </picture>
@@ -72,29 +86,6 @@
     </div>
   </section>
 
-  <section class="band" id="tour">
-    <div class="wrap">
-      <h2 class="center">Find it, clear it, watch it</h2>
-      <div class="tabs" role="tablist" aria-label="Tour">
-        <button role="tab" aria-selected="true" aria-controls="p-search" id="t-search">Search</button>
-        <button role="tab" aria-selected="false" aria-controls="p-cleanup" id="t-cleanup" tabindex="-1">Clean up</button>
-        <button role="tab" aria-selected="false" aria-controls="p-activity" id="t-activity" tabindex="-1">Activity</button>
-      </div>
-      <div class="panel" role="tabpanel" id="p-search" aria-labelledby="t-search">
-        <p class="caption">Fuzzy search through every file in the scan, in a fraction of a second.</p>
-        <figure class="shot"><picture><source srcset="img/search-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/search-light.webp" width="2640" height="1700" loading="lazy" alt="Searching for bundle finds bundle.js in a node_modules folder, 3.9 GiB."></picture></figure>
-      </div>
-      <div class="panel" role="tabpanel" id="p-cleanup" aria-labelledby="t-cleanup" hidden>
-        <p class="caption">node_modules, build output, caches and AI models, found and cleared in one go.</p>
-        <figure class="shot"><picture><source srcset="img/cleanup-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/cleanup-light.webp" width="2640" height="1700" loading="lazy" alt="Clean up lists a Rust build folder, node_modules and the Recycle Bin, 13.5 GiB in all, ready to clear."></picture></figure>
-      </div>
-      <div class="panel" role="tabpanel" id="p-activity" aria-labelledby="t-activity" hidden>
-        <p class="caption">CPU, memory, GPU, network and processes, live.</p>
-        <figure class="shot"><picture><source srcset="img/activity-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/activity-light.webp" width="2640" height="1700" loading="lazy" alt="The Activity tab with CPU, memory, GPU and network charts, eight per-core charts, the graphics card and the network interfaces."></picture></figure>
-      </div>
-    </div>
-  </section>
-
   <section class="band">
     <div class="wrap servers">
       <h2>Your servers too</h2>
@@ -110,17 +101,41 @@
   <section class="band" id="themes">
     <div class="wrap">
       <h2 class="center">Six themes, or your own</h2>
-      <p class="center sub" id="themeHint" hidden>Pick one to try it in the demo.</p>
+      <p class="center sub">Pick one, and this page and the demo change to it.</p>
       <div class="themes">
-        <figure data-theme="graphite"><div class="shot"><picture><source srcset="img/theme-graphite-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-graphite-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Graphite theme."></picture></div><figcaption>Graphite</figcaption></figure>
-        <figure data-theme="mono"><div class="shot"><picture><source srcset="img/theme-mono-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-mono-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Mono theme."></picture></div><figcaption>Mono</figcaption></figure>
-        <figure data-theme="grove"><div class="shot"><picture><source srcset="img/theme-grove-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-grove-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Grove theme."></picture></div><figcaption>Grove</figcaption></figure>
-        <figure data-theme="ocean"><div class="shot"><picture><source srcset="img/theme-ocean-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-ocean-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Ocean theme."></picture></div><figcaption>Ocean</figcaption></figure>
-        <figure data-theme="ember"><div class="shot"><picture><source srcset="img/theme-ember-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-ember-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Ember theme."></picture></div><figcaption>Ember</figcaption></figure>
-        <figure data-theme="iris"><div class="shot"><picture><source srcset="img/theme-iris-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-iris-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Iris theme."></picture></div><figcaption>Iris</figcaption></figure>
+        <figure data-theme="graphite" role="button" tabindex="0" aria-pressed="false" aria-label="Use Graphite"><div class="shot"><picture><source srcset="img/theme-graphite-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-graphite-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Graphite theme."></picture></div><figcaption>Graphite</figcaption></figure>
+        <figure data-theme="mono" role="button" tabindex="0" aria-pressed="false" aria-label="Use Mono"><div class="shot"><picture><source srcset="img/theme-mono-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-mono-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Mono theme."></picture></div><figcaption>Mono</figcaption></figure>
+        <figure data-theme="grove" role="button" tabindex="0" aria-pressed="false" aria-label="Use Grove"><div class="shot"><picture><source srcset="img/theme-grove-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-grove-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Grove theme."></picture></div><figcaption>Grove</figcaption></figure>
+        <figure data-theme="ocean" role="button" tabindex="0" aria-pressed="false" aria-label="Use Ocean"><div class="shot"><picture><source srcset="img/theme-ocean-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-ocean-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Ocean theme."></picture></div><figcaption>Ocean</figcaption></figure>
+        <figure data-theme="ember" role="button" tabindex="0" aria-pressed="false" aria-label="Use Ember"><div class="shot"><picture><source srcset="img/theme-ember-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-ember-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Ember theme."></picture></div><figcaption>Ember</figcaption></figure>
+        <figure data-theme="iris" role="button" tabindex="0" aria-pressed="false" aria-label="Use Iris"><div class="shot"><picture><source srcset="img/theme-iris-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-iris-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Iris theme."></picture></div><figcaption>Iris</figcaption></figure>
       </div>
+      <div class="theme-tools">
+        <div class="segmented" id="modes" role="group" aria-label="Appearance">
+          <button type="button" data-mode="system" aria-pressed="true">System</button><button type="button" data-mode="light" aria-pressed="false">Light</button><button type="button" data-mode="dark" aria-pressed="false">Dark</button>
+        </div>
+        <button class="btn" type="button" id="importOpen"><svg class="i"><use href="#i-import"/></svg>Import a theme</button>
+      </div>
+      <div class="custom-themes" id="customThemes" hidden><span>Your themes</span><div id="customList"></div></div>
+      <p class="center theme-links">T3 Code themes work too. Find more at <a href="https://t3themes.com/">t3themes.com</a> and <a href="https://t3skins.dev/">t3skins.dev</a>.</p>
     </div>
   </section>
+
+  <dialog class="import" id="importDialog" aria-labelledby="importTitle">
+    <form id="importForm" method="dialog">
+      <h3 id="importTitle">Import a theme</h3>
+      <p>Paste a theme file or open one. KamkmDirStat and T3 Code themes both work, from <a href="https://t3themes.com/">t3themes.com</a>, <a href="https://t3skins.dev/">t3skins.dev</a> or your own.</p>
+      <textarea id="importText" rows="9" spellcheck="false" aria-label="Theme file" placeholder='{"version": 1, "name": "…", "appearance": "dark", "colors": {…}}'></textarea>
+      <p class="import-msg" id="importMsg" role="status"></p>
+      <div class="import-actions">
+        <button class="btn" type="button" id="importBrowse">Open file</button>
+        <input type="file" id="importFile" accept=".json,application/json" hidden>
+        <span class="grow"></span>
+        <button class="btn" type="button" id="importCancel">Cancel</button>
+        <button class="btn primary" type="submit" id="importGo">Import</button>
+      </div>
+    </form>
+  </dialog>
 
   <section class="band" id="download">
     <div class="wrap">
