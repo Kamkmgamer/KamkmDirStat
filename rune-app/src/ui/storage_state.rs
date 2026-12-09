@@ -105,6 +105,8 @@ pub struct CleanView {
     /// Set while clearing.
     pub progress: Option<Arc<CleanupProgress>>,
     pub find_cancel: Arc<AtomicBool>,
+    /// Docker is being started; its items come in when it answers.
+    pub docker_starting: bool,
 }
 
 impl CleanView {
@@ -1590,6 +1592,30 @@ pub fn clean_enter(s: &mut AppState) {
             }
         },
     );
+}
+
+/// Starts Docker, waits until it answers, and lists what it can clear.
+pub fn clean_start_docker(s: &mut AppState) {
+    let Some(c) = s.local.storage.clean.as_mut() else { return };
+    if c.docker_starting || c.busy() || !c.report.as_ref().is_some_and(|r| r.docker_down) {
+        return;
+    }
+    c.docker_starting = true;
+    let cancel = c.find_cancel.clone();
+    bg(s, "cleanup-docker", move || cleanup::start_docker(&CleanupEnv::system(), &cancel), |s, res| {
+        let Some(c) = s.local.storage.clean.as_mut() else { return };
+        c.docker_starting = false;
+        match res {
+            Ok(found) => {
+                let n = found.items.len();
+                if let Some(r) = c.report.as_mut() {
+                    r.take_docker(found);
+                }
+                toast(s, if n == 0 { "Docker started. It has nothing to clear.".to_string() } else { "Docker started.".to_string() });
+            }
+            Err(e) => toast_error(s, e),
+        }
+    });
 }
 
 /// Back to the folder list.

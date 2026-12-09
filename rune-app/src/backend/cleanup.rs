@@ -26,17 +26,18 @@
 #![allow(dead_code)]
 
 use crate::backend::tree::ScanTree;
+use rayon::prelude::*;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
 pub use crate::backend::cleanup_rules::{
-    CLEAN_PATH_LIMIT, CleanGroup, CleanItem, CleanPath, CleanTarget, CleanupPlan, TargetKind,
+    DOCKER_DOWN_NOTE, DockerFindings, start_docker, CLEAN_PATH_LIMIT, CleanGroup, CleanItem, CleanPath, CleanTarget, CleanupPlan, TargetKind,
     WorktreeCandidate, docker_bytes, plan_cleanup, worktree_git_dir,
 };
 use crate::backend::cleanup_rules::{
@@ -500,6 +501,10 @@ pub struct CleanupEnv {
     pub worktree_busy: Option<WorktreeBusyFn>,
     /// Moves a path to the Recycle Bin or Trash.
     pub trash: TrashFn,
+    /// Opens Docker Desktop as an app; returns whether it was found.
+    pub open_docker_app: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// How often to ask Docker whether it answers yet while it starts.
+    pub docker_poll: Duration,
 }
 
 impl CleanupEnv {
@@ -511,6 +516,8 @@ impl CleanupEnv {
             recycle_bin: Arc::new(SystemRecycleBin),
             worktree_busy: None,
             trash: Arc::new(platform::move_to_trash),
+            open_docker_app: Arc::new(crate::backend::cleanup_rules::open_docker_app),
+            docker_poll: Duration::from_secs(3),
         }
     }
 
@@ -552,6 +559,10 @@ pub struct CleanupReport {
     pub home_in: bool,
     /// Lines for the top of the list, such as that the user's folder was not scanned.
     pub warnings: Vec<String>,
+    /// Docker's lines for the top of the list, replaced when Docker is started.
+    pub docker_notes: Vec<String>,
+    /// Docker is installed but did not answer.
+    pub docker_down: bool,
     /// The scanned folders the paths are checked against when clearing.
     pub roots: Vec<String>,
     /// Identifies the scan the report was made from.
@@ -655,6 +666,22 @@ impl CleanupReport {
         crate::backend::open::reveal(&p)
     }
 
+    /// Puts what a started Docker can clear in place of its items and notes. What else is
+    /// chosen stays chosen.
+    pub fn take_docker(&mut self, found: DockerFindings) {
+        self.items.retain(|i| !i.targets.iter().any(|t| t.kind == TargetKind::RunDocker));
+        for mut i in found.items {
+            i.finish();
+            if i.size > 0 || i.id == DOCKER_CONTAINERS_ID {
+                self.items.push(i);
+            }
+        }
+        self.items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| b.size.cmp(&a.size)));
+        self.groups = group_totals(&self.items);
+        self.docker_notes = found.notes;
+        self.docker_down = found.down;
+    }
+
     /// Takes the outcome of [`run_cleanup`] into the list: cleared items drop out, the rest
     /// show what was freed and what failed.
     /// Paths that were unticked stay in their item.
@@ -720,12 +747,13 @@ pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) 
     if !plan.home_in {
         warnings.push("Your user folder was not scanned, so its caches are not listed.".to_string());
     }
-    warnings.extend(docker.notes);
     Ok(CleanupReport {
         groups: group_totals(&items),
         items,
         home_in: plan.home_in,
         warnings,
+        docker_notes: docker.notes,
+        docker_down: docker.down,
         roots: plan.roots,
         scan_key: plan.scan_key,
     })
@@ -1000,15 +1028,15 @@ pub(crate) fn clear_target(roots: &[String], t: &CleanTarget, env: &CleanupEnv, 
                 Ok(e) => e,
                 Err(e) => return (0, Err(format!("{}: {}", t.path, os_error_text(&e)))),
             };
-            let mut in_use = 0;
-            for e in entries.flatten() {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
+            // Many at once: a cache often holds thousands of files side by side.
+            let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let in_use = AtomicUsize::new(0);
+            paths.par_iter().for_each(|p| {
+                if !cancel.load(Ordering::Relaxed) && remove_all_or_stop(p, cancel).is_err() && !cancel.load(Ordering::Relaxed) {
+                    in_use.fetch_add(1, Ordering::Relaxed);
                 }
-                if remove_all(&e.path()).is_err() {
-                    in_use += 1;
-                }
-            }
+            });
+            let in_use = in_use.into_inner();
             let freed = size_gone(&t.path, t.size);
             if cancel.load(Ordering::Relaxed) {
                 return (freed, Err(format!("{}: Stopped.", t.path)));
@@ -1034,8 +1062,9 @@ pub(crate) fn remove_tree(path: &str, size: u64, cancel: &AtomicBool) -> (u64, R
     if cancel.load(Ordering::Relaxed) {
         return (0, Err("Stopped.".into()));
     }
-    match remove_all(Path::new(path)) {
+    match remove_all_or_stop(Path::new(path), cancel) {
         Ok(()) => (size, Ok(())),
+        Err(_) if cancel.load(Ordering::Relaxed) => (size_gone(path, size), Err(format!("{path}: Stopped."))),
         Err((failed, e)) => (
             size_gone(path, size),
             Err(format!(
@@ -1051,11 +1080,26 @@ pub(crate) fn remove_tree(path: &str, size: u64, cancel: &AtomicBool) -> (u64, R
 /// removed, never what it points at. Read-only files and folders are made writable first.
 /// On failure, returns a path that is left and the error.
 pub(crate) fn remove_all(p: &Path) -> Result<(), (PathBuf, io::Error)> {
+    remove_all_or_stop(p, &AtomicBool::new(false))
+}
+
+/// [`remove_all`] that stops when `cancel` is set, leaving the rest.
+pub(crate) fn remove_all_or_stop(p: &Path, cancel: &AtomicBool) -> Result<(), (PathBuf, io::Error)> {
     let meta = match fs::symlink_metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err((p.to_path_buf(), e)),
     };
+    // On Windows a folder is first deleted many files at a time, which is several times
+    // faster; anything that way leaves is removed below the slower way.
+    #[cfg(windows)]
+    if meta.is_dir() && !platform::is_link(p, &meta) {
+        match crate::backend::fastdelete::remove_dir(p, cancel) {
+            Ok(()) => return Ok(()),
+            Err(e) if cancel.load(Ordering::Relaxed) => return Err((p.to_path_buf(), e)),
+            Err(_) => {}
+        }
+    }
     let first = if meta.is_dir() && !platform::is_link(p, &meta) {
         // std's remove_dir_all opens each folder relative to its parent and never follows
         // links or junctions, so nothing outside the folder can be reached.
@@ -1337,6 +1381,8 @@ mod tests {
             recycle_bin: Arc::new(FakeBin::default()),
             worktree_busy: Some(Arc::new(|_, _| String::new())),
             trash: Arc::new(|p| remove_all(Path::new(p)).map_err(|(_, e)| e.to_string())),
+            open_docker_app: Arc::new(|| false),
+            docker_poll: Duration::from_millis(1),
         };
         (dir, root, home, env)
     }
@@ -1806,7 +1852,81 @@ mod tests {
         env.runner = Arc::new(Down);
         let st = find(&scan(&root), &env);
         assert!(st.items.iter().all(|i| !i.title.contains("Docker")));
-        assert!(st.warnings.iter().any(|w| w.starts_with("Docker did not answer")), "{:?}", st.warnings);
+        assert_eq!(st.docker_notes, vec![DOCKER_DOWN_NOTE.to_string()]);
+        assert!(st.docker_down);
+    }
+
+    /// A docker that answers only after `docker desktop start`, or never when it has no
+    /// `desktop` command (Docker Engine, or Docker Desktop before 4.37).
+    struct Sleepy {
+        up: AtomicBool,
+        has_desktop: bool,
+        calls: Mutex<Vec<String>>,
+    }
+    impl CommandRunner for Sleepy {
+        fn look_path(&self, p: &str) -> Option<String> {
+            (p == "docker").then(|| "docker".into())
+        }
+        fn run(&self, _: &str, args: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+            self.calls.lock().unwrap().push(args.join(" "));
+            let fail = |m: &str| Ok(CommandOutput { success: false, stderr: m.into(), status: "exit status 1".into(), ..Default::default() });
+            match args[0].as_str() {
+                "desktop" if self.has_desktop => {
+                    self.up.store(true, Ordering::Relaxed);
+                    Ok(CommandOutput { success: true, ..Default::default() })
+                }
+                "desktop" => fail("docker: 'desktop' is not a docker command."),
+                _ if !self.up.load(Ordering::Relaxed) => fail("error during connect"),
+                "system" => Ok(CommandOutput { success: true, stdout: "Build Cache\t2GB\n".into(), ..Default::default() }),
+                "ps" => Ok(CommandOutput { success: true, stdout: "abc123\tweb\tnginx\t1kB\n".into(), ..Default::default() }),
+                _ => Ok(CommandOutput { success: true, ..Default::default() }),
+            }
+        }
+    }
+
+    #[test]
+    fn docker_can_be_started_and_its_items_join_the_list() {
+        let (_dir, root, home, mut env) = world();
+        write_sized(&j(&home, &["a", "node_modules", "x"]), 10);
+        let docker = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: true, calls: Mutex::new(Vec::new()) });
+        env.runner = docker.clone();
+        let mut st = find(&scan(&root), &env);
+        assert!(st.docker_down);
+        st.select_recommended();
+        let found = start_docker(&env, &AtomicBool::new(false)).unwrap();
+        assert!(!found.down);
+        assert!(docker.calls.lock().unwrap().iter().any(|c| c.starts_with("desktop start --timeout")));
+        st.take_docker(found);
+        assert!(!st.docker_down);
+        assert!(st.docker_notes.iter().all(|n| n != DOCKER_DOWN_NOTE));
+        assert_eq!(named(&st, "Docker build cache").unwrap().size, 2_000_000_000);
+        assert!(named(&st, "Stopped Docker containers").is_some());
+        assert!(named(&st, "node_modules folders").unwrap().selected, "what was chosen stays chosen");
+        assert_eq!(st.groups.iter().map(|g| g.items).sum::<usize>(), st.items.len());
+    }
+
+    #[test]
+    fn docker_without_a_desktop_command_is_opened_as_an_app_or_refused() {
+        let (_dir, _root, _home, mut env) = world();
+        env.runner = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: false, calls: Mutex::new(Vec::new()) });
+        let err = start_docker(&env, &AtomicBool::new(false)).unwrap_err();
+        assert!(err.starts_with("Docker could not be started: docker: 'desktop' is not a docker command."), "{err}");
+
+        // An older Docker Desktop opened as an app answers a moment later.
+        let docker = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: false, calls: Mutex::new(Vec::new()) });
+        let d = docker.clone();
+        env.runner = docker.clone();
+        env.open_docker_app = Arc::new(move || {
+            d.up.store(true, Ordering::Relaxed);
+            true
+        });
+        let found = start_docker(&env, &AtomicBool::new(false)).unwrap();
+        assert_eq!(found.items.len(), 2);
+
+        // Stop ends the wait.
+        env.runner = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: false, calls: Mutex::new(Vec::new()) });
+        env.open_docker_app = Arc::new(|| true);
+        assert_eq!(start_docker(&env, &AtomicBool::new(true)).unwrap_err(), "Stopped.");
     }
 
     #[test]
@@ -1894,6 +2014,22 @@ mod tests {
         assert_eq!(out.freed, 0);
         assert!(exists_no_follow(&j(&home, &["a", "node_modules"])));
         assert_eq!(out.items[0].targets.len(), 2);
+    }
+
+    #[test]
+    fn docker_disk_note_says_how_little_docker_holds() {
+        use crate::backend::cleanup_rules::{disk_note_text, docker_used};
+        let out = "Images\t0B\t0B\nContainers\t0B\t0B\nLocal Volumes\t0B\t0B\nBuild Cache\t512MB\t1.5GB\n";
+        assert_eq!(docker_used(out), Some(1_500_000_000));
+        assert_eq!(docker_used("Images\t1.5GB (40%)\n"), None, "an old docker without the size column");
+        let file = 35 * (1u64 << 30);
+        assert_eq!(
+            disk_note_text("D:\\Docker\\disk\\docker_data.vhdx", file, Some(0)),
+            "Docker keeps its data in D:\\Docker\\disk\\docker_data.vhdx, which takes 35.0 GiB, though Docker holds only 0 B in it. \
+The file does not get smaller when Docker frees space inside it, so clearing Docker items gives the drive nothing back."
+        );
+        assert!(!disk_note_text("x", file, Some(file - 1000)).contains("holds only"));
+        assert!(!disk_note_text("x", file, None).contains("holds only"));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! panel; a splitter; and the cushion treemap in a second panel with folder navigation, the
 //! type legend and the Names toggle. Its state and logic live in `storage_state`.
 
-use crate::backend::cleanup::{CleanItem, is_abs};
+use crate::backend::cleanup::{self, CleanItem, is_abs};
 use crate::backend::dirview::Entry;
 use crate::backend::open::file_manager_name;
 use crate::backend::search::Hit;
@@ -885,6 +885,19 @@ fn clean_panel(s: &AppState, p: Palette) -> El {
         (Some(r), false) => {
             for w in &r.warnings {
                 list = list.child(row().w_full().px(14.0).py(8.0).child(text(w.clone()).font(fs(12.0)).color(p.text_muted).wrap()));
+            }
+            for w in &r.docker_notes {
+                let mut line = row().w_full().px(14.0).py(8.0).gap(10.0).center_y().child(
+                    text(w.clone()).font(fs(12.0)).color(p.text_muted).wrap().grow(1.0).min_w(0.0),
+                );
+                if r.docker_down && w == cleanup::DOCKER_DOWN_NOTE {
+                    line = if c.docker_starting {
+                        line.child(text("Starting Docker…").font(fs(12.0)).color(p.text_muted))
+                    } else {
+                        line.child(link("clean-start-docker", "Start Docker", !busy, p).on_press(st::clean_start_docker))
+                    };
+                }
+                list = list.child(line);
             }
             for g in &r.groups {
                 list = list.child(

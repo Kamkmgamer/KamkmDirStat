@@ -4,6 +4,8 @@ pub mod delete;
 pub mod drives;
 pub mod driveindex;
 pub mod fslist;
+#[cfg(windows)]
+pub mod fastdelete;
 pub mod history;
 pub mod monitor;
 pub mod open;
