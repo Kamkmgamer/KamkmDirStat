@@ -95,6 +95,10 @@ pub fn history(s: &mut AppState, ev: &KeyEvent) -> bool {
         s.hist.drag = None;
         return true;
     }
+    if s.hist.pinned {
+        s.unpin_history();
+        return true;
+    }
     false
 }
 

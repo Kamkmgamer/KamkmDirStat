@@ -185,7 +185,7 @@ fn build_app() -> App<AppState> {
                 // A time 60% of the way across the recorded samples.
                 let Some(d) = s.hist.data.as_ref() else { return };
                 let t = d.from_ms + (d.to_ms - d.from_ms) * 3 / 5;
-                read_now(s, |s| s.inspect_history_time(t));
+                read_now(s, |s| { s.inspect_history_time(t); });
                 s.hist.hover = Some(t);
                 s.hist.hover_x = 560.0;
             }),
@@ -626,6 +626,35 @@ mod tests {
         assert!(!clean.finding);
         let items = &clean.report.as_ref().expect("a report").items;
         assert!(items.len() >= 2, "found {:?}", items.iter().map(|i| &i.title).collect::<Vec<_>>());
+        // One path of an item can be chosen on its own; the item's box then shows it is partly
+        // chosen, and the dialog names how many of its paths go.
+        // The demo scan has one folder per item, so give the first item a second one.
+        let multi = items[0].id.clone();
+        {
+            let r = rt.state.local.storage.clean.as_mut().unwrap().report.as_mut().unwrap();
+            let i = &mut r.items[0];
+            let mut t = i.targets[0].clone();
+            t.path.push_str("-copy");
+            t.size /= 2;
+            i.targets.push(t);
+            i.finish();
+        }
+        let item = |rt: &Runtime<AppState>| {
+            rt.state.local.storage.clean.as_ref().unwrap().report.as_ref().unwrap().items.iter().find(|i| i.id == multi).unwrap().clone()
+        };
+        tap_settled(&mut rt, &format!("clean-more-{multi}"));
+        tap_settled(&mut rt, &format!("clean-path-{multi}-0"));
+        let it = item(&rt);
+        assert!(it.selected && it.partly_chosen(), "ticking a path chooses it alone");
+        assert_eq!(it.chosen().0, 1);
+        tap_settled(&mut rt, "btn-clean-go");
+        let confirm = rt.state.storage_ui.confirm.as_ref().expect("Clear asks first");
+        assert!(confirm.detail.contains(&format!("(1 of {})", it.count)), "{}", confirm.detail);
+        assert_eq!(confirm.title, format!("Clear {}?", crate::format::format_bytes(it.chosen().1)));
+        tap_settled(&mut rt, "storage-confirm-cancel");
+        tap_settled(&mut rt, &format!("clean-item-{multi}"));
+        let it = item(&rt);
+        assert!(it.selected && !it.partly_chosen(), "the item's box chooses every path");
         tap_settled(&mut rt, "clean-all");
         tap_settled(&mut rt, "btn-clean-go");
         let confirm = rt.state.storage_ui.confirm.as_ref().expect("Clear asks first");

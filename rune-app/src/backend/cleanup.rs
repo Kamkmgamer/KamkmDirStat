@@ -26,20 +26,23 @@
 #![allow(dead_code)]
 
 use crate::backend::tree::ScanTree;
+use rayon::prelude::*;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
 pub use crate::backend::cleanup_rules::{
-    CLEAN_PATH_LIMIT, CleanGroup, CleanItem, CleanPath, CleanTarget, CleanupPlan, TargetKind,
+    DOCKER_DOWN_NOTE, DockerFindings, start_docker, CLEAN_PATH_LIMIT, CleanGroup, CleanItem, CleanPath, CleanTarget, CleanupPlan, TargetKind,
     WorktreeCandidate, docker_bytes, plan_cleanup, worktree_git_dir,
 };
-use crate::backend::cleanup_rules::{docker_items, recycle_bin_item, worktree_busy_default, worktree_entries};
+use crate::backend::cleanup_rules::{
+    DOCKER_CONTAINERS_ID, docker_items, recycle_bin_item, worktree_busy_default, worktree_entries,
+};
 
 #[cfg(windows)]
 #[path = "cleanup_windows.rs"]
@@ -498,6 +501,10 @@ pub struct CleanupEnv {
     pub worktree_busy: Option<WorktreeBusyFn>,
     /// Moves a path to the Recycle Bin or Trash.
     pub trash: TrashFn,
+    /// Opens Docker Desktop as an app; returns whether it was found.
+    pub open_docker_app: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// How often to ask Docker whether it answers yet while it starts.
+    pub docker_poll: Duration,
 }
 
 impl CleanupEnv {
@@ -509,6 +516,8 @@ impl CleanupEnv {
             recycle_bin: Arc::new(SystemRecycleBin),
             worktree_busy: None,
             trash: Arc::new(platform::move_to_trash),
+            open_docker_app: Arc::new(crate::backend::cleanup_rules::open_docker_app),
+            docker_poll: Duration::from_secs(3),
         }
     }
 
@@ -550,6 +559,10 @@ pub struct CleanupReport {
     pub home_in: bool,
     /// Lines for the top of the list, such as that the user's folder was not scanned.
     pub warnings: Vec<String>,
+    /// Docker's lines for the top of the list, replaced when Docker is started.
+    pub docker_notes: Vec<String>,
+    /// Docker is installed but did not answer.
+    pub docker_down: bool,
     /// The scanned folders the paths are checked against when clearing.
     pub roots: Vec<String>,
     /// Identifies the scan the report was made from.
@@ -580,20 +593,21 @@ impl CleanupReport {
     /// Chooses everything that has no warning (the Recommended button).
     pub fn select_recommended(&mut self) {
         for i in &mut self.items {
-            i.selected = i.is_recommended();
+            let on = i.is_recommended();
+            i.set_selected(on);
         }
     }
 
     /// Chooses nothing (the None button).
     pub fn select_none(&mut self) {
         for i in &mut self.items {
-            i.selected = false;
+            i.set_selected(false);
         }
     }
 
-    /// The chosen items and their total size.
+    /// How many items are chosen and the size of their ticked paths.
     pub fn selected_size(&self) -> (usize, u64) {
-        self.items.iter().filter(|i| i.selected).fold((0, 0), |(n, s), i| (n + 1, s + i.size))
+        self.items.iter().filter(|i| i.selected).fold((0, 0), |(n, s), i| (n + 1, s + i.chosen().1))
     }
 
     /// Refuses a tree other than the one the report was made from.
@@ -604,13 +618,27 @@ impl CleanupReport {
         Ok(())
     }
 
-    /// The items with these ids, to clear with [`run_cleanup`].
+    /// The items with these ids, with only their ticked paths, to clear with [`run_cleanup`].
+    /// Stopped containers go first, so the images they held are unused when images are pruned.
     pub fn selection(&self, ids: &[String]) -> Result<CleanupSelection, String> {
-        let items: Vec<CleanItem> =
-            self.items.iter().filter(|i| ids.contains(&i.id) && !i.targets.is_empty()).cloned().collect();
+        let mut items: Vec<CleanItem> = self
+            .items
+            .iter()
+            .filter(|i| ids.contains(&i.id))
+            .filter_map(|i| {
+                let mut c = i.clone();
+                c.targets.retain(|t| !t.skip);
+                if c.targets.is_empty() {
+                    return None;
+                }
+                c.finish();
+                Some(c)
+            })
+            .collect();
         if items.is_empty() {
             return Err("Choose something to clear first.".into());
         }
+        items.sort_by_key(|i| i.id != DOCKER_CONTAINERS_ID);
         Ok(CleanupSelection { roots: self.roots.clone(), items })
     }
 
@@ -638,12 +666,34 @@ impl CleanupReport {
         crate::backend::open::reveal(&p)
     }
 
+    /// Puts what a started Docker can clear in place of its items and notes. What else is
+    /// chosen stays chosen.
+    pub fn take_docker(&mut self, found: DockerFindings) {
+        self.items.retain(|i| !i.targets.iter().any(|t| t.kind == TargetKind::RunDocker));
+        for mut i in found.items {
+            i.finish();
+            if i.size > 0 || i.id == DOCKER_CONTAINERS_ID {
+                self.items.push(i);
+            }
+        }
+        self.items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| b.size.cmp(&a.size)));
+        self.groups = group_totals(&self.items);
+        self.docker_notes = found.notes;
+        self.docker_down = found.down;
+    }
+
     /// Takes the outcome of [`run_cleanup`] into the list: cleared items drop out, the rest
     /// show what was freed and what failed.
+    /// Paths that were unticked stay in their item.
     pub fn apply_outcome(&mut self, outcome: &CleanupOutcome) {
         for done in &outcome.items {
             if let Some(i) = self.items.iter_mut().find(|i| i.id == done.id) {
+                let mut left: Vec<CleanTarget> = std::mem::take(&mut i.targets).into_iter().filter(|t| t.skip).collect();
+                left.extend(done.targets.iter().cloned());
                 *i = done.clone();
+                i.targets = left;
+                i.set_selected(false);
+                i.finish();
             }
         }
         self.items.retain(|i| !i.targets.is_empty() || !i.failed.is_empty());
@@ -676,7 +726,8 @@ pub fn analyze_cleanup(tree: &ScanTree) -> Result<CleanupReport, String> {
 pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) -> Result<CleanupReport, String> {
     let mut items = plan.entries;
     items.extend(worktree_entries(env, &plan.worktrees, cancel));
-    items.extend(docker_items(env, cancel));
+    let docker = docker_items(env, cancel);
+    items.extend(docker.items);
     if let Some(bin) = recycle_bin_item(env) {
         items.push(bin);
     }
@@ -688,7 +739,8 @@ pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) 
             return false;
         }
         i.finish();
-        i.size > 0
+        // Stopped containers are offered even when they hold next to nothing on disk.
+        i.size > 0 || i.id == DOCKER_CONTAINERS_ID
     });
     items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| b.size.cmp(&a.size)));
     let mut warnings = Vec::new();
@@ -700,6 +752,8 @@ pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) 
         items,
         home_in: plan.home_in,
         warnings,
+        docker_notes: docker.notes,
+        docker_down: docker.down,
         roots: plan.roots,
         scan_key: plan.scan_key,
     })
@@ -884,7 +938,18 @@ pub fn execute_cleanup(items: &[CleanItem], tree: &mut ScanTree) -> (u64, usize,
     }
     let selection = CleanupSelection {
         roots: scan_roots(tree),
-        items: items.iter().filter(|i| i.selected && !i.targets.is_empty()).cloned().collect(),
+        items: items
+            .iter()
+            .filter(|i| i.selected)
+            .filter_map(|i| {
+                let mut c = i.clone();
+                c.targets.retain(|t| !t.skip);
+                (!c.targets.is_empty()).then(|| {
+                    c.finish();
+                    c
+                })
+            })
+            .collect(),
     };
     if selection.items.is_empty() {
         return (0, 0, vec!["Choose something to clear first.".into()]);
@@ -963,15 +1028,15 @@ pub(crate) fn clear_target(roots: &[String], t: &CleanTarget, env: &CleanupEnv, 
                 Ok(e) => e,
                 Err(e) => return (0, Err(format!("{}: {}", t.path, os_error_text(&e)))),
             };
-            let mut in_use = 0;
-            for e in entries.flatten() {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
+            // Many at once: a cache often holds thousands of files side by side.
+            let paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let in_use = AtomicUsize::new(0);
+            paths.par_iter().for_each(|p| {
+                if !cancel.load(Ordering::Relaxed) && remove_all_or_stop(p, cancel).is_err() && !cancel.load(Ordering::Relaxed) {
+                    in_use.fetch_add(1, Ordering::Relaxed);
                 }
-                if remove_all(&e.path()).is_err() {
-                    in_use += 1;
-                }
-            }
+            });
+            let in_use = in_use.into_inner();
             let freed = size_gone(&t.path, t.size);
             if cancel.load(Ordering::Relaxed) {
                 return (freed, Err(format!("{}: Stopped.", t.path)));
@@ -997,8 +1062,9 @@ pub(crate) fn remove_tree(path: &str, size: u64, cancel: &AtomicBool) -> (u64, R
     if cancel.load(Ordering::Relaxed) {
         return (0, Err("Stopped.".into()));
     }
-    match remove_all(Path::new(path)) {
+    match remove_all_or_stop(Path::new(path), cancel) {
         Ok(()) => (size, Ok(())),
+        Err(_) if cancel.load(Ordering::Relaxed) => (size_gone(path, size), Err(format!("{path}: Stopped."))),
         Err((failed, e)) => (
             size_gone(path, size),
             Err(format!(
@@ -1014,11 +1080,26 @@ pub(crate) fn remove_tree(path: &str, size: u64, cancel: &AtomicBool) -> (u64, R
 /// removed, never what it points at. Read-only files and folders are made writable first.
 /// On failure, returns a path that is left and the error.
 pub(crate) fn remove_all(p: &Path) -> Result<(), (PathBuf, io::Error)> {
+    remove_all_or_stop(p, &AtomicBool::new(false))
+}
+
+/// [`remove_all`] that stops when `cancel` is set, leaving the rest.
+pub(crate) fn remove_all_or_stop(p: &Path, cancel: &AtomicBool) -> Result<(), (PathBuf, io::Error)> {
     let meta = match fs::symlink_metadata(p) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err((p.to_path_buf(), e)),
     };
+    // On Windows a folder is first deleted many files at a time, which is several times
+    // faster; anything that way leaves is removed below the slower way.
+    #[cfg(windows)]
+    if meta.is_dir() && !platform::is_link(p, &meta) {
+        match crate::backend::fastdelete::remove_dir(p, cancel) {
+            Ok(()) => return Ok(()),
+            Err(e) if cancel.load(Ordering::Relaxed) => return Err((p.to_path_buf(), e)),
+            Err(_) => {}
+        }
+    }
     let first = if meta.is_dir() && !platform::is_link(p, &meta) {
         // std's remove_dir_all opens each folder relative to its parent and never follows
         // links or junctions, so nothing outside the folder can be reached.
@@ -1246,6 +1327,8 @@ mod tests {
     use super::test_util::*;
     use super::*;
     use crate::backend::cleanup_rules::system_skips;
+    #[cfg(windows)]
+    use crate::backend::cleanup_rules::docker_disk_path;
     use std::collections::HashMap;
     use std::time::SystemTime;
 
@@ -1298,6 +1381,8 @@ mod tests {
             recycle_bin: Arc::new(FakeBin::default()),
             worktree_busy: Some(Arc::new(|_, _| String::new())),
             trash: Arc::new(|p| remove_all(Path::new(p)).map_err(|(_, e)| e.to_string())),
+            open_docker_app: Arc::new(|| false),
+            docker_poll: Duration::from_millis(1),
         };
         (dir, root, home, env)
     }
@@ -1696,6 +1781,223 @@ mod tests {
         assert!(docker.0.lock().unwrap().contains(&"image prune -af".to_string()));
     }
 
+    /// A docker that has two stopped containers and an unused image.
+    struct Containers(Mutex<Vec<String>>);
+    impl CommandRunner for Containers {
+        fn look_path(&self, p: &str) -> Option<String> {
+            (p == "docker").then(|| "docker".into())
+        }
+        fn run(&self, _: &str, args: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+            self.0.lock().unwrap().push(args.join(" "));
+            let stdout = match args[0].as_str() {
+                "system" => "Images\t1.5GB (40%)\nContainers\t12kB\n".into(),
+                "ps" => "abc123\tweb\tnginx:latest\t12kB (virtual 190MB)\ndef456\tjob\talpine\t0B (virtual 8MB)\nnot a line\n".into(),
+                _ => String::new(),
+            };
+            Ok(CommandOutput { success: true, stdout, ..Default::default() })
+        }
+    }
+
+    #[test]
+    fn stopped_containers_are_offered_one_by_one_and_cleared_first() {
+        let (_dir, root, _home, mut env) = world();
+        let docker = Arc::new(Containers(Mutex::new(Vec::new())));
+        env.runner = docker.clone();
+        let mut st = find(&scan(&root), &env);
+        let c = named(&st, "Stopped Docker containers").unwrap().clone();
+        assert_eq!(c.id, DOCKER_CONTAINERS_ID);
+        assert!(!c.is_recommended(), "removing a container loses what it saved, so it is not Recommended");
+        assert_eq!(c.count, 2);
+        assert_eq!(c.size, 12_000);
+        assert_eq!(c.paths[0].path, "web (nginx:latest)");
+        assert_eq!(c.paths[1].path, "job (alpine)");
+        assert!(docker.0.lock().unwrap().iter().any(|a| a.starts_with("ps -a --size --filter status=exited")));
+
+        st.select_recommended();
+        assert!(!named(&st, "Stopped Docker containers").unwrap().selected);
+
+        // Untick "web": only "job" is removed, and before the images are pruned.
+        let images = named(&st, "Unused Docker images").unwrap().id.clone();
+        let i = st.items.iter_mut().find(|i| i.id == DOCKER_CONTAINERS_ID).unwrap();
+        i.toggle();
+        i.toggle_target(0);
+        assert!(i.partly_chosen());
+        assert_eq!(i.chosen(), (1, 0));
+        docker.0.lock().unwrap().clear();
+        let sel = st.selection(&[images, DOCKER_CONTAINERS_ID.to_string()]).unwrap();
+        assert_eq!(sel.items[0].id, DOCKER_CONTAINERS_ID);
+        let out = run_cleanup_with(sel, &CleanupProgress::default(), &env);
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(*docker.0.lock().unwrap(), vec!["rm def456".to_string(), "image prune -af".to_string()]);
+
+        st.apply_outcome(&out);
+        let left = named(&st, "Stopped Docker containers").unwrap();
+        assert_eq!(left.paths.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), vec!["web (nginx:latest)"]);
+        assert!(!left.selected && !left.partly_chosen());
+        assert!(named(&st, "Unused Docker images").is_none());
+    }
+
+    #[test]
+    fn docker_that_does_not_answer_is_noted() {
+        struct Down;
+        impl CommandRunner for Down {
+            fn look_path(&self, p: &str) -> Option<String> {
+                (p == "docker").then(|| "docker".into())
+            }
+            fn run(&self, _: &str, _: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+                Ok(CommandOutput { success: false, stderr: "error during connect".into(), status: "exit status 1".into(), ..Default::default() })
+            }
+        }
+        let (_dir, root, _home, mut env) = world();
+        env.runner = Arc::new(Down);
+        let st = find(&scan(&root), &env);
+        assert!(st.items.iter().all(|i| !i.title.contains("Docker")));
+        assert_eq!(st.docker_notes, vec![DOCKER_DOWN_NOTE.to_string()]);
+        assert!(st.docker_down);
+    }
+
+    /// A docker that answers only after `docker desktop start`, or never when it has no
+    /// `desktop` command (Docker Engine, or Docker Desktop before 4.37).
+    struct Sleepy {
+        up: AtomicBool,
+        has_desktop: bool,
+        calls: Mutex<Vec<String>>,
+    }
+    impl CommandRunner for Sleepy {
+        fn look_path(&self, p: &str) -> Option<String> {
+            (p == "docker").then(|| "docker".into())
+        }
+        fn run(&self, _: &str, args: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+            self.calls.lock().unwrap().push(args.join(" "));
+            let fail = |m: &str| Ok(CommandOutput { success: false, stderr: m.into(), status: "exit status 1".into(), ..Default::default() });
+            match args[0].as_str() {
+                "desktop" if self.has_desktop => {
+                    self.up.store(true, Ordering::Relaxed);
+                    Ok(CommandOutput { success: true, ..Default::default() })
+                }
+                "desktop" => fail("docker: 'desktop' is not a docker command."),
+                _ if !self.up.load(Ordering::Relaxed) => fail("error during connect"),
+                "system" => Ok(CommandOutput { success: true, stdout: "Build Cache\t2GB\n".into(), ..Default::default() }),
+                "ps" => Ok(CommandOutput { success: true, stdout: "abc123\tweb\tnginx\t1kB\n".into(), ..Default::default() }),
+                _ => Ok(CommandOutput { success: true, ..Default::default() }),
+            }
+        }
+    }
+
+    #[test]
+    fn docker_can_be_started_and_its_items_join_the_list() {
+        let (_dir, root, home, mut env) = world();
+        write_sized(&j(&home, &["a", "node_modules", "x"]), 10);
+        let docker = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: true, calls: Mutex::new(Vec::new()) });
+        env.runner = docker.clone();
+        let mut st = find(&scan(&root), &env);
+        assert!(st.docker_down);
+        st.select_recommended();
+        let found = start_docker(&env, &AtomicBool::new(false)).unwrap();
+        assert!(!found.down);
+        assert!(docker.calls.lock().unwrap().iter().any(|c| c.starts_with("desktop start --timeout")));
+        st.take_docker(found);
+        assert!(!st.docker_down);
+        assert!(st.docker_notes.iter().all(|n| n != DOCKER_DOWN_NOTE));
+        assert_eq!(named(&st, "Docker build cache").unwrap().size, 2_000_000_000);
+        assert!(named(&st, "Stopped Docker containers").is_some());
+        assert!(named(&st, "node_modules folders").unwrap().selected, "what was chosen stays chosen");
+        assert_eq!(st.groups.iter().map(|g| g.items).sum::<usize>(), st.items.len());
+    }
+
+    #[test]
+    fn docker_without_a_desktop_command_is_opened_as_an_app_or_refused() {
+        let (_dir, _root, _home, mut env) = world();
+        env.runner = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: false, calls: Mutex::new(Vec::new()) });
+        let err = start_docker(&env, &AtomicBool::new(false)).unwrap_err();
+        assert!(err.starts_with("Docker could not be started: docker: 'desktop' is not a docker command."), "{err}");
+
+        // An older Docker Desktop opened as an app answers a moment later.
+        let docker = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: false, calls: Mutex::new(Vec::new()) });
+        let d = docker.clone();
+        env.runner = docker.clone();
+        env.open_docker_app = Arc::new(move || {
+            d.up.store(true, Ordering::Relaxed);
+            true
+        });
+        let found = start_docker(&env, &AtomicBool::new(false)).unwrap();
+        assert_eq!(found.items.len(), 2);
+
+        // Stop ends the wait.
+        env.runner = Arc::new(Sleepy { up: AtomicBool::new(false), has_desktop: false, calls: Mutex::new(Vec::new()) });
+        env.open_docker_app = Arc::new(|| true);
+        assert_eq!(start_docker(&env, &AtomicBool::new(true)).unwrap_err(), "Stopped.");
+    }
+
+    #[test]
+    fn single_folders_can_be_left_out() {
+        let (_dir, root, home, env) = world();
+        write_sized(&j(&home, &["a", "node_modules", "x"]), 300);
+        write_sized(&j(&home, &["b", "node_modules", "x"]), 200);
+        write_sized(&j(&home, &["c", "node_modules", "x"]), 100);
+        let tree = scan(&root);
+        let mut st = find(&tree, &env);
+        let id = "projects:node_modules folders".to_string();
+        let item = st.items.iter_mut().find(|i| i.id == id).unwrap();
+        // The targets are in the order of the listed paths, largest first.
+        assert!(item.paths.iter().zip(&item.targets).all(|(p, t)| p.path == t.path));
+        let b = item.paths.iter().position(|p| p.path.contains(&format!("b{SEP}node_modules"))).unwrap();
+
+        // Ticking one path of an unchosen item chooses that path alone.
+        item.toggle_target(b);
+        assert!(item.selected && item.partly_chosen());
+        assert_eq!(item.chosen().0, 1);
+        // Unticking it again leaves nothing chosen.
+        item.toggle_target(b);
+        assert!(!item.selected && !item.partly_chosen());
+        // The item's box: all, then untick b, then the box makes it whole again.
+        item.toggle();
+        item.toggle_target(b);
+        assert_eq!(item.chosen().0, 2);
+        item.toggle();
+        assert!(item.selected && !item.partly_chosen());
+        item.toggle_target(b);
+        let (n, size) = st.selected_size();
+        assert_eq!(n, 1);
+        assert_eq!(size, st.items.iter().find(|i| i.id == id).unwrap().chosen().1);
+
+        let sel = st.selection(std::slice::from_ref(&id)).unwrap();
+        assert_eq!(sel.items[0].count, 2);
+        assert_eq!(sel.total(), size);
+        let out = run_cleanup_with(sel, &CleanupProgress::default(), &env);
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert!(!exists_no_follow(&j(&home, &["a", "node_modules"])));
+        assert!(exists_no_follow(&j(&home, &["b", "node_modules"])));
+        assert!(!exists_no_follow(&j(&home, &["c", "node_modules"])));
+
+        st.apply_outcome(&out);
+        let left = st.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(left.count, 1);
+        assert!(left.paths[0].path.contains(&format!("b{SEP}node_modules")));
+        assert!(!left.selected);
+        assert_eq!(left.freed, out.freed);
+
+        // Recommended and None reset what was unticked.
+        st.items.iter_mut().find(|i| i.id == id).unwrap().toggle_target(0);
+        st.select_none();
+        assert!(st.items.iter().all(|i| !i.selected && i.targets.iter().all(|t| !t.skip)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn docker_disk_is_found_from_its_settings() {
+        let dir = TempDir::new();
+        let appdata = dir.path().join("Roaming").to_string_lossy().to_string();
+        let local = dir.path().join("Local").to_string_lossy().to_string();
+        assert_eq!(
+            docker_disk_path(Some(appdata.clone()), Some(local.clone())).unwrap(),
+            format!("{local}\\Docker\\wsl\\disk\\docker_data.vhdx")
+        );
+        fs::create_dir_all(format!("{appdata}\\Docker")).unwrap();
+        fs::write(format!("{appdata}\\Docker\\settings-store.json"), r#"{"AutoStart":false,"CustomWslDistroDir":"D:\\DockerData"}"#).unwrap();
+        assert_eq!(docker_disk_path(Some(appdata), Some(local)).unwrap(), "D:\\DockerData\\disk\\docker_data.vhdx");
+    }
+
     #[test]
     fn cancel_stops_before_the_next_target() {
         let (_dir, root, home, env) = world();
@@ -1712,6 +2014,22 @@ mod tests {
         assert_eq!(out.freed, 0);
         assert!(exists_no_follow(&j(&home, &["a", "node_modules"])));
         assert_eq!(out.items[0].targets.len(), 2);
+    }
+
+    #[test]
+    fn docker_disk_note_says_how_little_docker_holds() {
+        use crate::backend::cleanup_rules::{disk_note_text, docker_used};
+        let out = "Images\t0B\t0B\nContainers\t0B\t0B\nLocal Volumes\t0B\t0B\nBuild Cache\t512MB\t1.5GB\n";
+        assert_eq!(docker_used(out), Some(1_500_000_000));
+        assert_eq!(docker_used("Images\t1.5GB (40%)\n"), None, "an old docker without the size column");
+        let file = 35 * (1u64 << 30);
+        assert_eq!(
+            disk_note_text("D:\\Docker\\disk\\docker_data.vhdx", file, Some(0)),
+            "Docker keeps its data in D:\\Docker\\disk\\docker_data.vhdx, which takes 35.0 GiB, though Docker holds only 0 B in it. \
+The file does not get smaller when Docker frees space inside it, so clearing Docker items gives the drive nothing back."
+        );
+        assert!(!disk_note_text("x", file, Some(file - 1000)).contains("holds only"));
+        assert!(!disk_note_text("x", file, None).contains("holds only"));
     }
 
     #[test]
