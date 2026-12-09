@@ -368,6 +368,8 @@ impl AppState {
         let tree = demo_tree();
         let dir = std::env::temp_dir().join("kamkmdirstat-demo-scans");
         storage_state::set_tree(self, MachineTab::Local, tree, Some(dir));
+        // Made-up drives too, so screenshots don't show the drives of the machine taking them.
+        self.drives = drives::demo_drives();
 
         // Demo monitor sample + sparkline
         for i in 0..40 {

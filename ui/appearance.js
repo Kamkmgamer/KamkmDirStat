@@ -112,6 +112,7 @@ async function startLocalMonitoring(){
     beginMonitor(localName(),true,true);
   }catch(e){
     monitorSessions.local.sub='Could not start monitoring.';monitorNotice('local',String(e),'error');
+    if(target==='local')switchMonitorTarget('local');
     if(target==='local'){$('actSub').textContent=monitorSessions.local.sub;conn('error','Monitor failed to start')}
   }finally{if(target==='local')$('submit').disabled=false}
 }
