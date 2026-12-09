@@ -60,7 +60,7 @@ svg.i{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .hero::before{content:"";position:absolute;z-index:-1;left:50%;top:240px;width:min(1400px,140vw);height:900px;transform:translateX(-50%);background:radial-gradient(closest-side,var(--glow),transparent);pointer-events:none}
 .hero-copy{max-width:760px;margin:0 auto;text-align:center}
 h1{font-size:clamp(42px,6.6vw,76px);line-height:1.02;font-weight:700;letter-spacing:-.035em}
-.lede{margin:20px auto 0;max-width:560px;font-size:clamp(18px,2vw,21px);line-height:1.5;color:var(--text-muted)}
+.lede{margin:20px auto 0;max-width:640px;font-size:clamp(18px,2vw,21px);line-height:1.5;color:var(--text-muted);text-wrap:balance}
 .actions{display:flex;flex-wrap:wrap;justify-content:center;gap:12px;margin-top:32px}
 .meta{margin-top:16px;font-size:14px;color:var(--text-faint)}
 .shot{margin:0;border-radius:14px;overflow:hidden;border:1px solid var(--border-strong);background:var(--surface);box-shadow:var(--hero-shadow)}
