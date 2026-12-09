@@ -1,0 +1,43 @@
+name: Website
+
+# Publishes the site folder to GitHub Pages when it, or the app's interface its live demo is
+# built from, changes on main. The repository's Pages source must be set to GitHub Actions
+# (Settings > Pages).
+on:
+  push:
+    branches: [main]
+    paths: ['site/**', 'ui/**', '.github/workflows/pages.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The live demo is the app's own page, put together from ui/ with made-up data.
+      - name: Build the demo
+        run: node site/tools/demo.mjs
+      # The screenshot tools stay in the repository but are not published.
+      - name: Collect the pages
+        run: rsync -a --exclude tools site/ _site/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

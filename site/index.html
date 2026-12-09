@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KamkmDirStat · See what is filling your disk</title>
+<meta name="description" content="Folder sizes and a treemap for any drive, on your PC or an SSH server, with a live activity monitor. For Windows, Linux and macOS.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1012" media="(prefers-color-scheme: dark)">
+<meta property="og:title" content="KamkmDirStat">
+<meta property="og:description" content="See what is filling your disk, on your PC or an SSH server.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://kamkmgamer.github.io/KamkmDirStat/img/storage-dark.webp">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-server" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="4.5" rx="1.2"/><rect x="2" y="9" width="12" height="4.5" rx="1.2"/><path d="M4.5 4.75h.01M4.5 11.25h.01"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4z"/><path d="m5.75 8 1.6 1.6 2.9-3.1"/></symbol>
+  <symbol id="i-key" viewBox="0 0 16 16"><circle cx="5.25" cy="10.75" r="2.75"/><path d="m7.25 8.75 6-6M11.25 4.75l1.5 1.5"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 16 16"><path d="M1.5 8.5h3l2-5 3 9 2-4h3"/></symbol>
+  <symbol id="i-download" viewBox="0 0 16 16"><path d="M8 2.5v8M4.75 7.5 8 10.75l3.25-3.25M2.75 13.25h10.5"/></symbol>
+  <symbol id="i-github" viewBox="0 0 16 16"><path fill="currentColor" stroke="none" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></symbol>
+</svg>
+
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="#top"><img src="icon.png" alt="" width="28" height="28">KamkmDirStat</a>
+    <nav aria-label="Main">
+      <a href="demo/" id="navDemo">Demo</a>
+      <a href="#tour">Tour</a>
+      <a href="#download">Download</a>
+      <a class="gh" href="https://github.com/Kamkmgamer/KamkmDirStat" aria-label="Source on GitHub"><svg class="i"><use href="#i-github"/></svg><span>GitHub</span></a>
+    </nav>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <div class="wrap">
+      <div class="hero-copy">
+        <h1>See what is filling your disk</h1>
+        <p class="lede">Folder sizes and a treemap for any drive, on your PC or an SSH server.</p>
+        <div class="actions">
+          <a class="btn primary" id="heroDownload" href="#download"><svg class="i"><use href="#i-download"/></svg><span>Download</span></a>
+          <a class="btn" href="#download" id="heroOther">Other systems</a>
+        </div>
+        <p class="meta" id="heroMeta">Windows, Linux and macOS</p>
+      </div>
+      <figure class="shot hero-shot" id="demo">
+        <picture>
+          <source srcset="img/storage-dark.webp" media="(prefers-color-scheme: dark)">
+          <img src="img/storage-light.webp" width="2640" height="1700" alt="KamkmDirStat showing drive C: folders and files listed by size above a treemap in which a 30 GiB game file and two videos are the largest blocks.">
+        </picture>
+      </figure>
+      <p class="demo-line" id="demoLine"><a href="demo/">Try the live demo</a></p>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap">
+      <dl class="stats">
+        <div><dt>10 s</dt><dd>to read 3.5 million files from the NTFS file table</dd></div>
+        <div><dt>3 s</dt><dd>to scan 2 million files on a Linux server</dd></div>
+        <div><dt>38 KB</dt><dd>sent back for a 560,000-file server scan</dd></div>
+        <div><dt>34 MiB</dt><dd>of memory when idle on Windows, in Task Manager</dd></div>
+      </dl>
+      <p class="note">Measured on test systems.</p>
+    </div>
+  </section>
+
+  <section class="band" id="tour">
+    <div class="wrap">
+      <h2 class="center">Find it, clear it, watch it</h2>
+      <div class="tabs" role="tablist" aria-label="Tour">
+        <button role="tab" aria-selected="true" aria-controls="p-search" id="t-search">Search</button>
+        <button role="tab" aria-selected="false" aria-controls="p-cleanup" id="t-cleanup" tabindex="-1">Clean up</button>
+        <button role="tab" aria-selected="false" aria-controls="p-activity" id="t-activity" tabindex="-1">Activity</button>
+      </div>
+      <div class="panel" role="tabpanel" id="p-search" aria-labelledby="t-search">
+        <p class="caption">Fuzzy search through every file in the scan, in a fraction of a second.</p>
+        <figure class="shot"><picture><source srcset="img/search-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/search-light.webp" width="2640" height="1700" loading="lazy" alt="Searching for bundle finds bundle.js in a node_modules folder, 3.9 GiB."></picture></figure>
+      </div>
+      <div class="panel" role="tabpanel" id="p-cleanup" aria-labelledby="t-cleanup" hidden>
+        <p class="caption">node_modules, build output, caches and AI models, found and cleared in one go.</p>
+        <figure class="shot"><picture><source srcset="img/cleanup-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/cleanup-light.webp" width="2640" height="1700" loading="lazy" alt="Clean up lists a Rust build folder, node_modules and the Recycle Bin, 13.5 GiB in all, ready to clear."></picture></figure>
+      </div>
+      <div class="panel" role="tabpanel" id="p-activity" aria-labelledby="t-activity" hidden>
+        <p class="caption">CPU, memory, GPU, network and processes, live.</p>
+        <figure class="shot"><picture><source srcset="img/activity-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/activity-light.webp" width="2640" height="1700" loading="lazy" alt="The Activity tab with CPU, memory, GPU and network charts, eight per-core charts, the graphics card and the network interfaces."></picture></figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="band">
+    <div class="wrap servers">
+      <h2>Your servers too</h2>
+      <ul class="ticks">
+        <li><svg class="i"><use href="#i-server"/></svg>Scanned and added up on the server</li>
+        <li><svg class="i"><use href="#i-shield"/></svg>Host keys checked before you sign in</li>
+        <li><svg class="i"><use href="#i-key"/></svg>Your SSH config, keys and agent</li>
+        <li><svg class="i"><use href="#i-pulse"/></svg>Monitored beside your PC, at the same time</li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="band" id="themes">
+    <div class="wrap">
+      <h2 class="center">Six themes, or your own</h2>
+      <p class="center sub" id="themeHint" hidden>Pick one to try it in the demo.</p>
+      <div class="themes">
+        <figure data-theme="graphite"><div class="shot"><picture><source srcset="img/theme-graphite-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-graphite-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Graphite theme."></picture></div><figcaption>Graphite</figcaption></figure>
+        <figure data-theme="mono"><div class="shot"><picture><source srcset="img/theme-mono-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-mono-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Mono theme."></picture></div><figcaption>Mono</figcaption></figure>
+        <figure data-theme="grove"><div class="shot"><picture><source srcset="img/theme-grove-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-grove-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Grove theme."></picture></div><figcaption>Grove</figcaption></figure>
+        <figure data-theme="ocean"><div class="shot"><picture><source srcset="img/theme-ocean-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-ocean-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Ocean theme."></picture></div><figcaption>Ocean</figcaption></figure>
+        <figure data-theme="ember"><div class="shot"><picture><source srcset="img/theme-ember-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-ember-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Ember theme."></picture></div><figcaption>Ember</figcaption></figure>
+        <figure data-theme="iris"><div class="shot"><picture><source srcset="img/theme-iris-dark.webp" media="(prefers-color-scheme: dark)"><img src="img/theme-iris-light.webp" width="1320" height="850" loading="lazy" alt="The Activity tab in the Iris theme."></picture></div><figcaption>Iris</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section class="band" id="download">
+    <div class="wrap">
+      <h2 class="center">Download</h2>
+      <p class="center sub" id="releaseLine">An installer for each system, or a version that runs without installing.</p>
+      <div class="downloads">
+        <article class="dl" data-os="windows">
+          <h3>Windows</h3>
+          <p class="sys">10 or 11, x64</p>
+          <a class="btn primary" href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-windows-x64-setup.exe"><svg class="i"><use href="#i-download"/></svg>Installer</a>
+          <p class="alt">Or the <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-windows-x64-portable.exe">portable .exe</a>, which runs without installing.</p>
+        </article>
+        <article class="dl" data-os="linux">
+          <h3>Linux</h3>
+          <p class="sys">x64 or ARM64</p>
+          <div class="dl-pair">
+            <a class="btn primary" href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-linux-x64.deb"><svg class="i"><use href="#i-download"/></svg>.deb</a>
+            <a class="btn" href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-linux-x64.rpm"><svg class="i"><use href="#i-download"/></svg>.rpm</a>
+          </div>
+          <p class="alt">For ARM64: <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-linux-arm64.deb">.deb</a> or <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-linux-arm64.rpm">.rpm</a>. Other distributions: the .tar.gz for <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-linux-x64.tar.gz">x64</a> or <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-linux-arm64.tar.gz">ARM64</a>.</p>
+        </article>
+        <article class="dl" data-os="mac">
+          <h3>macOS</h3>
+          <p class="sys">11 or newer, Apple Silicon and Intel</p>
+          <div class="dl-pair">
+            <a class="btn primary" href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-macos-universal.dmg"><svg class="i"><use href="#i-download"/></svg>.dmg</a>
+            <a class="btn" href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-macos-universal.pkg"><svg class="i"><use href="#i-download"/></svg>.pkg</a>
+          </div>
+          <p class="alt">Or the app on its own, in a <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/KamkmDirStat-macos-universal.zip">.zip</a>.</p>
+        </article>
+      </div>
+      <details class="reqs">
+        <summary>Requirements and first launch</summary>
+        <ul>
+          <li><b>Windows</b>: the app is not code-signed, so SmartScreen may warn before it runs. Choose <b>More info</b>, then <b>Run anyway</b>. SSH servers need Windows OpenSSH.</li>
+          <li><b>Linux</b>: the .deb (Debian, Ubuntu 22.04 or newer) and the .rpm (Fedora, openSUSE) install the libraries the app needs, and Python 3 to monitor this computer. The .tar.gz lists them in <code>INSTALL.txt</code>.</li>
+          <li><b>macOS</b>: the app is not notarized, so the first time choose <b>Open Anyway</b> in System Settings › Privacy &amp; Security.</li>
+        </ul>
+      </details>
+      <p class="after">
+        <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases/latest/download/SHA256SUMS.txt">Checksums</a>
+        <a href="https://github.com/Kamkmgamer/KamkmDirStat/releases">All releases</a>
+        <a href="https://github.com/Kamkmgamer/KamkmDirStat#readme">Documentation</a>
+      </p>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-inner">
+    <span class="brand small"><img src="icon.png" alt="" width="20" height="20">KamkmDirStat</span>
+    <span class="foot-links">
+      <a href="https://github.com/Kamkmgamer/KamkmDirStat">Source</a>
+      <a href="https://github.com/Kamkmgamer/KamkmDirStat/issues">Report a problem</a>
+    </span>
+  </div>
+</footer>
+<script src="site.js"></script>
+</body>
+</html>

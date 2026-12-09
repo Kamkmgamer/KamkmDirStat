@@ -44,6 +44,22 @@ impl DriveInfo {
         }
     }
 
+}
+
+/// The drives the demo scenes show instead of this machine's own.
+pub fn demo_drives() -> Vec<DriveInfo> {
+    const GIB: u64 = 1 << 30;
+    if cfg!(windows) {
+        vec![
+            DriveInfo::new("C:\\".into(), "Windows".into(), "NTFS".into(), DriveKind::Fixed, 476 * GIB, 212 * GIB),
+            DriveInfo::new("D:\\".into(), "Games".into(), "NTFS".into(), DriveKind::Fixed, 931 * GIB, 388 * GIB),
+        ]
+    } else {
+        vec![DriveInfo::new("/".into(), String::new(), "ext4".into(), DriveKind::Fixed, 476 * GIB, 212 * GIB)]
+    }
+}
+
+impl DriveInfo {
     #[allow(dead_code)] // public API the UI wires up later
     pub fn is_ntfs(&self) -> bool {
         self.fs.eq_ignore_ascii_case("ntfs")

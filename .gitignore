@@ -17,3 +17,6 @@
 # Native server scanner builds made by go run ./tools/buildhelper
 /helperbin/*.gz
 .intersects-out/
+
+# The website's live demo, built from ui/ by node site/tools/demo.mjs
+/site/demo/
