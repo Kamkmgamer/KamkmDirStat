@@ -39,7 +39,9 @@ pub use crate::backend::cleanup_rules::{
     CLEAN_PATH_LIMIT, CleanGroup, CleanItem, CleanPath, CleanTarget, CleanupPlan, TargetKind,
     WorktreeCandidate, docker_bytes, plan_cleanup, worktree_git_dir,
 };
-use crate::backend::cleanup_rules::{docker_items, recycle_bin_item, worktree_busy_default, worktree_entries};
+use crate::backend::cleanup_rules::{
+    DOCKER_CONTAINERS_ID, docker_items, recycle_bin_item, worktree_busy_default, worktree_entries,
+};
 
 #[cfg(windows)]
 #[path = "cleanup_windows.rs"]
@@ -580,20 +582,21 @@ impl CleanupReport {
     /// Chooses everything that has no warning (the Recommended button).
     pub fn select_recommended(&mut self) {
         for i in &mut self.items {
-            i.selected = i.is_recommended();
+            let on = i.is_recommended();
+            i.set_selected(on);
         }
     }
 
     /// Chooses nothing (the None button).
     pub fn select_none(&mut self) {
         for i in &mut self.items {
-            i.selected = false;
+            i.set_selected(false);
         }
     }
 
-    /// The chosen items and their total size.
+    /// How many items are chosen and the size of their ticked paths.
     pub fn selected_size(&self) -> (usize, u64) {
-        self.items.iter().filter(|i| i.selected).fold((0, 0), |(n, s), i| (n + 1, s + i.size))
+        self.items.iter().filter(|i| i.selected).fold((0, 0), |(n, s), i| (n + 1, s + i.chosen().1))
     }
 
     /// Refuses a tree other than the one the report was made from.
@@ -604,13 +607,27 @@ impl CleanupReport {
         Ok(())
     }
 
-    /// The items with these ids, to clear with [`run_cleanup`].
+    /// The items with these ids, with only their ticked paths, to clear with [`run_cleanup`].
+    /// Stopped containers go first, so the images they held are unused when images are pruned.
     pub fn selection(&self, ids: &[String]) -> Result<CleanupSelection, String> {
-        let items: Vec<CleanItem> =
-            self.items.iter().filter(|i| ids.contains(&i.id) && !i.targets.is_empty()).cloned().collect();
+        let mut items: Vec<CleanItem> = self
+            .items
+            .iter()
+            .filter(|i| ids.contains(&i.id))
+            .filter_map(|i| {
+                let mut c = i.clone();
+                c.targets.retain(|t| !t.skip);
+                if c.targets.is_empty() {
+                    return None;
+                }
+                c.finish();
+                Some(c)
+            })
+            .collect();
         if items.is_empty() {
             return Err("Choose something to clear first.".into());
         }
+        items.sort_by_key(|i| i.id != DOCKER_CONTAINERS_ID);
         Ok(CleanupSelection { roots: self.roots.clone(), items })
     }
 
@@ -640,10 +657,16 @@ impl CleanupReport {
 
     /// Takes the outcome of [`run_cleanup`] into the list: cleared items drop out, the rest
     /// show what was freed and what failed.
+    /// Paths that were unticked stay in their item.
     pub fn apply_outcome(&mut self, outcome: &CleanupOutcome) {
         for done in &outcome.items {
             if let Some(i) = self.items.iter_mut().find(|i| i.id == done.id) {
+                let mut left: Vec<CleanTarget> = std::mem::take(&mut i.targets).into_iter().filter(|t| t.skip).collect();
+                left.extend(done.targets.iter().cloned());
                 *i = done.clone();
+                i.targets = left;
+                i.set_selected(false);
+                i.finish();
             }
         }
         self.items.retain(|i| !i.targets.is_empty() || !i.failed.is_empty());
@@ -676,7 +699,8 @@ pub fn analyze_cleanup(tree: &ScanTree) -> Result<CleanupReport, String> {
 pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) -> Result<CleanupReport, String> {
     let mut items = plan.entries;
     items.extend(worktree_entries(env, &plan.worktrees, cancel));
-    items.extend(docker_items(env, cancel));
+    let docker = docker_items(env, cancel);
+    items.extend(docker.items);
     if let Some(bin) = recycle_bin_item(env) {
         items.push(bin);
     }
@@ -688,13 +712,15 @@ pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) 
             return false;
         }
         i.finish();
-        i.size > 0
+        // Stopped containers are offered even when they hold next to nothing on disk.
+        i.size > 0 || i.id == DOCKER_CONTAINERS_ID
     });
     items.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| b.size.cmp(&a.size)));
     let mut warnings = Vec::new();
     if !plan.home_in {
         warnings.push("Your user folder was not scanned, so its caches are not listed.".to_string());
     }
+    warnings.extend(docker.notes);
     Ok(CleanupReport {
         groups: group_totals(&items),
         items,
@@ -884,7 +910,18 @@ pub fn execute_cleanup(items: &[CleanItem], tree: &mut ScanTree) -> (u64, usize,
     }
     let selection = CleanupSelection {
         roots: scan_roots(tree),
-        items: items.iter().filter(|i| i.selected && !i.targets.is_empty()).cloned().collect(),
+        items: items
+            .iter()
+            .filter(|i| i.selected)
+            .filter_map(|i| {
+                let mut c = i.clone();
+                c.targets.retain(|t| !t.skip);
+                (!c.targets.is_empty()).then(|| {
+                    c.finish();
+                    c
+                })
+            })
+            .collect(),
     };
     if selection.items.is_empty() {
         return (0, 0, vec!["Choose something to clear first.".into()]);
@@ -1246,6 +1283,8 @@ mod tests {
     use super::test_util::*;
     use super::*;
     use crate::backend::cleanup_rules::system_skips;
+    #[cfg(windows)]
+    use crate::backend::cleanup_rules::docker_disk_path;
     use std::collections::HashMap;
     use std::time::SystemTime;
 
@@ -1694,6 +1733,149 @@ mod tests {
         assert_eq!(out.freed, 1_500_004_096);
         assert_eq!(*bin.emptied.lock().unwrap(), 1);
         assert!(docker.0.lock().unwrap().contains(&"image prune -af".to_string()));
+    }
+
+    /// A docker that has two stopped containers and an unused image.
+    struct Containers(Mutex<Vec<String>>);
+    impl CommandRunner for Containers {
+        fn look_path(&self, p: &str) -> Option<String> {
+            (p == "docker").then(|| "docker".into())
+        }
+        fn run(&self, _: &str, args: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+            self.0.lock().unwrap().push(args.join(" "));
+            let stdout = match args[0].as_str() {
+                "system" => "Images\t1.5GB (40%)\nContainers\t12kB\n".into(),
+                "ps" => "abc123\tweb\tnginx:latest\t12kB (virtual 190MB)\ndef456\tjob\talpine\t0B (virtual 8MB)\nnot a line\n".into(),
+                _ => String::new(),
+            };
+            Ok(CommandOutput { success: true, stdout, ..Default::default() })
+        }
+    }
+
+    #[test]
+    fn stopped_containers_are_offered_one_by_one_and_cleared_first() {
+        let (_dir, root, _home, mut env) = world();
+        let docker = Arc::new(Containers(Mutex::new(Vec::new())));
+        env.runner = docker.clone();
+        let mut st = find(&scan(&root), &env);
+        let c = named(&st, "Stopped Docker containers").unwrap().clone();
+        assert_eq!(c.id, DOCKER_CONTAINERS_ID);
+        assert!(!c.is_recommended(), "removing a container loses what it saved, so it is not Recommended");
+        assert_eq!(c.count, 2);
+        assert_eq!(c.size, 12_000);
+        assert_eq!(c.paths[0].path, "web (nginx:latest)");
+        assert_eq!(c.paths[1].path, "job (alpine)");
+        assert!(docker.0.lock().unwrap().iter().any(|a| a.starts_with("ps -a --size --filter status=exited")));
+
+        st.select_recommended();
+        assert!(!named(&st, "Stopped Docker containers").unwrap().selected);
+
+        // Untick "web": only "job" is removed, and before the images are pruned.
+        let images = named(&st, "Unused Docker images").unwrap().id.clone();
+        let i = st.items.iter_mut().find(|i| i.id == DOCKER_CONTAINERS_ID).unwrap();
+        i.toggle();
+        i.toggle_target(0);
+        assert!(i.partly_chosen());
+        assert_eq!(i.chosen(), (1, 0));
+        docker.0.lock().unwrap().clear();
+        let sel = st.selection(&[images, DOCKER_CONTAINERS_ID.to_string()]).unwrap();
+        assert_eq!(sel.items[0].id, DOCKER_CONTAINERS_ID);
+        let out = run_cleanup_with(sel, &CleanupProgress::default(), &env);
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert_eq!(*docker.0.lock().unwrap(), vec!["rm def456".to_string(), "image prune -af".to_string()]);
+
+        st.apply_outcome(&out);
+        let left = named(&st, "Stopped Docker containers").unwrap();
+        assert_eq!(left.paths.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), vec!["web (nginx:latest)"]);
+        assert!(!left.selected && !left.partly_chosen());
+        assert!(named(&st, "Unused Docker images").is_none());
+    }
+
+    #[test]
+    fn docker_that_does_not_answer_is_noted() {
+        struct Down;
+        impl CommandRunner for Down {
+            fn look_path(&self, p: &str) -> Option<String> {
+                (p == "docker").then(|| "docker".into())
+            }
+            fn run(&self, _: &str, _: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+                Ok(CommandOutput { success: false, stderr: "error during connect".into(), status: "exit status 1".into(), ..Default::default() })
+            }
+        }
+        let (_dir, root, _home, mut env) = world();
+        env.runner = Arc::new(Down);
+        let st = find(&scan(&root), &env);
+        assert!(st.items.iter().all(|i| !i.title.contains("Docker")));
+        assert!(st.warnings.iter().any(|w| w.starts_with("Docker did not answer")), "{:?}", st.warnings);
+    }
+
+    #[test]
+    fn single_folders_can_be_left_out() {
+        let (_dir, root, home, env) = world();
+        write_sized(&j(&home, &["a", "node_modules", "x"]), 300);
+        write_sized(&j(&home, &["b", "node_modules", "x"]), 200);
+        write_sized(&j(&home, &["c", "node_modules", "x"]), 100);
+        let tree = scan(&root);
+        let mut st = find(&tree, &env);
+        let id = "projects:node_modules folders".to_string();
+        let item = st.items.iter_mut().find(|i| i.id == id).unwrap();
+        // The targets are in the order of the listed paths, largest first.
+        assert!(item.paths.iter().zip(&item.targets).all(|(p, t)| p.path == t.path));
+        let b = item.paths.iter().position(|p| p.path.contains(&format!("b{SEP}node_modules"))).unwrap();
+
+        // Ticking one path of an unchosen item chooses that path alone.
+        item.toggle_target(b);
+        assert!(item.selected && item.partly_chosen());
+        assert_eq!(item.chosen().0, 1);
+        // Unticking it again leaves nothing chosen.
+        item.toggle_target(b);
+        assert!(!item.selected && !item.partly_chosen());
+        // The item's box: all, then untick b, then the box makes it whole again.
+        item.toggle();
+        item.toggle_target(b);
+        assert_eq!(item.chosen().0, 2);
+        item.toggle();
+        assert!(item.selected && !item.partly_chosen());
+        item.toggle_target(b);
+        let (n, size) = st.selected_size();
+        assert_eq!(n, 1);
+        assert_eq!(size, st.items.iter().find(|i| i.id == id).unwrap().chosen().1);
+
+        let sel = st.selection(std::slice::from_ref(&id)).unwrap();
+        assert_eq!(sel.items[0].count, 2);
+        assert_eq!(sel.total(), size);
+        let out = run_cleanup_with(sel, &CleanupProgress::default(), &env);
+        assert!(out.errors.is_empty(), "{out:?}");
+        assert!(!exists_no_follow(&j(&home, &["a", "node_modules"])));
+        assert!(exists_no_follow(&j(&home, &["b", "node_modules"])));
+        assert!(!exists_no_follow(&j(&home, &["c", "node_modules"])));
+
+        st.apply_outcome(&out);
+        let left = st.items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(left.count, 1);
+        assert!(left.paths[0].path.contains(&format!("b{SEP}node_modules")));
+        assert!(!left.selected);
+        assert_eq!(left.freed, out.freed);
+
+        // Recommended and None reset what was unticked.
+        st.items.iter_mut().find(|i| i.id == id).unwrap().toggle_target(0);
+        st.select_none();
+        assert!(st.items.iter().all(|i| !i.selected && i.targets.iter().all(|t| !t.skip)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn docker_disk_is_found_from_its_settings() {
+        let dir = TempDir::new();
+        let appdata = dir.path().join("Roaming").to_string_lossy().to_string();
+        let local = dir.path().join("Local").to_string_lossy().to_string();
+        assert_eq!(
+            docker_disk_path(Some(appdata.clone()), Some(local.clone())).unwrap(),
+            format!("{local}\\Docker\\wsl\\disk\\docker_data.vhdx")
+        );
+        fs::create_dir_all(format!("{appdata}\\Docker")).unwrap();
+        fs::write(format!("{appdata}\\Docker\\settings-store.json"), r#"{"AutoStart":false,"CustomWslDistroDir":"D:\\DockerData"}"#).unwrap();
+        assert_eq!(docker_disk_path(Some(appdata), Some(local)).unwrap(), "D:\\DockerData\\disk\\docker_data.vhdx");
     }
 
     #[test]

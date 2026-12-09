@@ -1612,7 +1612,16 @@ pub fn clean_toggle(s: &mut AppState, id: &str) {
     if let Some(r) = clean_report_mut(s)
         && let Some(i) = r.items.iter_mut().find(|i| i.id == id)
     {
-        i.selected = !i.selected;
+        i.toggle();
+    }
+}
+
+/// Ticks or unticks one listed path of an item.
+pub fn clean_toggle_path(s: &mut AppState, id: &str, index: usize) {
+    if let Some(r) = clean_report_mut(s)
+        && let Some(i) = r.items.iter_mut().find(|i| i.id == id)
+    {
+        i.toggle_target(index);
     }
 }
 
@@ -1657,7 +1666,7 @@ pub fn clean_ask_clear(s: &mut AppState) {
     if items.is_empty() {
         return;
     }
-    let total: u64 = items.iter().map(|i| i.size).sum();
+    let total: u64 = items.iter().map(|i| i.chosen().1).sum();
     let notes: Vec<String> = items.iter().filter_map(|i| i.warning.as_ref().map(|w| format!("{}: {w}", i.title))).collect();
     s.storage_ui.confirm = Some(StorageConfirm {
         title: format!("Clear {}?", format_bytes(total)),
@@ -1666,7 +1675,18 @@ pub fn clean_ask_clear(s: &mut AppState) {
             bin_name(),
             if notes.is_empty() { String::new() } else { format!(" {}", notes.join(" ")) }
         ),
-        detail: items.iter().map(|i| format!("{} · {}", i.title, format_bytes(i.size))).collect::<Vec<_>>().join("\n"),
+        detail: items
+            .iter()
+            .map(|i| {
+                let (n, size) = i.chosen();
+                if i.partly_chosen() {
+                    format!("{} ({} of {}) · {}", i.title, format_count(n), format_count(i.count), format_bytes(size))
+                } else {
+                    format!("{} · {}", i.title, format_bytes(size))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
         detail_label: if items.len() == 1 { "Item".into() } else { format!("{} items", items.len()) },
         ok: "Clear".into(),
         action: PendingAction::Clear { ids: items.iter().map(|i| i.id.clone()).collect() },

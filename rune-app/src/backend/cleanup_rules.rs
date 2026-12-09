@@ -124,11 +124,23 @@ pub struct CleanTarget {
     pub children: Vec<(usize, String)>,
     pub program: String,
     pub args: Vec<String>,
+    /// Left out of its chosen item: the user unticked this one path.
+    pub skip: bool,
 }
 
 impl CleanTarget {
     pub fn new(kind: TargetKind, path: String, size: u64) -> Self {
-        Self { kind, path, size, files: 0, node_id: None, children: Vec::new(), program: String::new(), args: Vec::new() }
+        Self {
+            kind,
+            path,
+            size,
+            files: 0,
+            node_id: None,
+            children: Vec::new(),
+            program: String::new(),
+            args: Vec::new(),
+            skip: false,
+        }
     }
 }
 
@@ -200,8 +212,60 @@ impl CleanItem {
         ts
     }
 
-    /// Fills in the totals and the list of paths from the targets.
+    /// The targets that clearing it removes: none unless it is chosen, and not the unticked ones.
+    pub fn chosen_targets(&self) -> impl Iterator<Item = &CleanTarget> {
+        self.targets.iter().filter(move |t| self.selected && !t.skip)
+    }
+
+    /// How many targets clearing it removes, and their size.
+    pub fn chosen(&self) -> (usize, u64) {
+        self.chosen_targets().fold((0, 0), |(n, s), t| (n + 1, s + t.size))
+    }
+
+    /// It is chosen, but some of its paths are unticked.
+    pub fn partly_chosen(&self) -> bool {
+        self.selected && self.targets.iter().any(|t| t.skip)
+    }
+
+    /// Chooses it with every path, or none of it.
+    pub fn set_selected(&mut self, on: bool) {
+        self.selected = on;
+        for t in &mut self.targets {
+            t.skip = false;
+        }
+    }
+
+    /// The item's checkbox: a partly chosen item becomes fully chosen, a fully chosen one is
+    /// cleared, an unchosen one is chosen with every path.
+    pub fn toggle(&mut self) {
+        let on = !self.selected || self.partly_chosen();
+        self.set_selected(on);
+    }
+
+    /// Ticks or unticks one path (an index into `targets`, which is also the index into
+    /// `paths`). Ticking a path of an unchosen item chooses that path alone; unticking the
+    /// last ticked path leaves the item unchosen.
+    pub fn toggle_target(&mut self, index: usize) {
+        if index >= self.targets.len() {
+            return;
+        }
+        if !self.selected {
+            self.selected = true;
+            for (i, t) in self.targets.iter_mut().enumerate() {
+                t.skip = i != index;
+            }
+            return;
+        }
+        self.targets[index].skip = !self.targets[index].skip;
+        if self.targets.iter().all(|t| t.skip) {
+            self.set_selected(false);
+        }
+    }
+
+    /// Fills in the totals and the list of paths from the targets. The targets are put largest
+    /// first, so `paths[i]` is `targets[i]`.
     pub(crate) fn finish(&mut self) {
+        self.targets.sort_by_key(|t| std::cmp::Reverse(t.size));
         self.count = self.targets.len();
         self.size = self.targets.iter().map(|t| t.size).sum();
         let mut all = self.all_paths();
@@ -966,22 +1030,101 @@ pub(crate) fn worktree_entries(env: &CleanupEnv, candidates: &[WorktreeCandidate
 // Docker and the Recycle Bin
 // ---------------------------------------------------------------------------------------------
 
-/// Asks Docker how much its build cache and unused images take.
-pub(crate) fn docker_items(env: &CleanupEnv, cancel: &AtomicBool) -> Vec<CleanItem> {
+/// The id of the stopped containers item. It is cleared before the other Docker items, so the
+/// images those containers held become unused first.
+pub const DOCKER_CONTAINERS_ID: &str = "system:Stopped Docker containers";
+
+/// What Docker can clear, and lines for the top of the list.
+#[derive(Debug, Default)]
+pub(crate) struct DockerFindings {
+    pub items: Vec<CleanItem>,
+    pub notes: Vec<String>,
+}
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+/// Asks Docker about its stopped containers, unused images and build cache.
+pub(crate) fn docker_items(env: &CleanupEnv, cancel: &AtomicBool) -> DockerFindings {
     let docker = env.runner.look_path("docker").or_else(|| {
         ["/usr/local/bin/docker", "/opt/homebrew/bin/docker", "/Applications/Docker.app/Contents/Resources/bin/docker"]
             .iter()
             .find(|p| !cfg!(windows) && Path::new(p).exists())
             .map(|p| p.to_string())
     });
+    let mut found = DockerFindings::default();
     let Some(docker) = docker else {
-        return Vec::new();
+        return found;
     };
-    let args: Vec<String> = ["system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"].iter().map(|s| s.to_string()).collect();
+    let args = strings(&["system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"]);
     let out = match env.runner.run(&docker, &args, Duration::from_secs(15), cancel) {
         Ok(o) if o.success => o.stdout,
-        _ => return Vec::new(),
+        _ => {
+            if !cancel.load(Ordering::Relaxed) {
+                found.notes.push(
+                    "Docker did not answer, so its containers, images and build cache are not listed. Start Docker and choose Clean up again."
+                        .into(),
+                );
+            }
+            return found;
+        }
     };
+    found.items.extend(docker_containers(env, &docker, cancel));
+    found.items.extend(docker_df_items(&docker, &out));
+    if !found.items.is_empty()
+        && let Some(note) = docker_disk_note()
+    {
+        found.notes.push(note);
+    }
+    found
+}
+
+/// One target per container that has stopped or never started. `docker rm` refuses a
+/// container that was started since, and leaves its volumes alone.
+fn docker_containers(env: &CleanupEnv, docker: &str, cancel: &AtomicBool) -> Option<CleanItem> {
+    let args = strings(&[
+        "ps",
+        "-a",
+        "--size",
+        "--filter",
+        "status=exited",
+        "--filter",
+        "status=created",
+        "--filter",
+        "status=dead",
+        "--format",
+        "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.Size}}",
+    ]);
+    let out = match env.runner.run(docker, &args, Duration::from_secs(60), cancel) {
+        Ok(o) if o.success => o.stdout,
+        _ => return None,
+    };
+    let mut e = CleanItem::new(
+        CleanGroup::System,
+        "Stopped Docker containers",
+        "Containers that have stopped or were never started",
+        "Anything a container saved outside its volumes is lost. Volumes are not touched.",
+    );
+    e.id = DOCKER_CONTAINERS_ID.into();
+    for line in out.lines() {
+        let f: Vec<&str> = line.trim().split('\t').collect();
+        let [id, name, image, size] = f[..] else {
+            continue;
+        };
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let mut t = CleanTarget::new(TargetKind::RunDocker, format!("{name} ({image})"), docker_bytes(size).unwrap_or(0));
+        t.program = docker.to_string();
+        t.args = strings(&["rm", id]);
+        e.targets.push(t);
+    }
+    (!e.targets.is_empty()).then_some(e)
+}
+
+/// The build cache and unused images, from `docker system df`.
+fn docker_df_items(docker: &str, out: &str) -> Vec<CleanItem> {
     let mut items = Vec::new();
     for line in out.lines() {
         let Some((kind, value)) = line.trim().split_once('\t') else {
@@ -997,12 +1140,49 @@ pub(crate) fn docker_items(env: &CleanupEnv, cancel: &AtomicBool) -> Vec<CleanIt
         };
         let mut e = CleanItem::new(CleanGroup::System, name, detail, note);
         let mut t = CleanTarget::new(TargetKind::RunDocker, format!("docker {}", command.join(" ")), size);
-        t.program = docker.clone();
-        t.args = command.iter().map(|s| s.to_string()).collect();
+        t.program = docker.to_string();
+        t.args = strings(command);
         e.targets.push(t);
         items.push(e);
     }
     items
+}
+
+/// Docker Desktop on Windows keeps its data in a disk image. Unless the file is sparse, it
+/// keeps its size when Docker frees space inside it, so clearing gives the drive nothing back.
+fn docker_disk_note() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        let path = docker_disk_path(std::env::var("APPDATA").ok(), std::env::var("LOCALAPPDATA").ok())?;
+        let meta = fs::metadata(&path).ok()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
+            return None;
+        }
+        Some(format!(
+            "Docker keeps its data in {path}, which takes {}. Clearing Docker items frees space inside that file, but the file does not get smaller by itself, so the drive does not get the space back.",
+            crate::format::format_bytes(meta.len())
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Where Docker Desktop keeps its data disk: the folder set in its settings, or its default.
+pub(crate) fn docker_disk_path(appdata: Option<String>, localappdata: Option<String>) -> Option<String> {
+    let custom = appdata
+        .and_then(|a| fs::read_to_string(join_path(&a, "Docker\\settings-store.json")).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("CustomWslDistroDir").and_then(|d| d.as_str()).map(str::to_string))
+        .filter(|d| !d.trim().is_empty());
+    let dir = match custom {
+        Some(d) => d,
+        None => join_path(&localappdata?, "Docker\\wsl"),
+    };
+    Some(join_path(&dir, "disk\\docker_data.vhdx"))
 }
 
 /// Reads a size such as "1.25GB" or "512.3MB (40%)". Docker uses decimal units.

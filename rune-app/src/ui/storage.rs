@@ -595,6 +595,17 @@ fn check_box(on: bool, p: Palette) -> El {
     c
 }
 
+/// A checkbox that is partly on: a short bar in place of the tick.
+fn check_box_mixed(p: Palette) -> El {
+    el()
+        .size(16.0, 16.0)
+        .radius(4.0)
+        .center()
+        .fill(p.accent)
+        .border(1.0, p.accent)
+        .child(el().size(8.0, 2.0).radius(1.0).fill(p.accent_fg))
+}
+
 fn search_panel(s: &AppState, p: Palette) -> El {
     let stw = sw(s);
     let text_now = s.search_edit.text.trim().to_string();
@@ -791,7 +802,7 @@ fn clean_panel(s: &AppState, p: Palette) -> El {
     let Some(c) = &sw(s).clean else { return el() };
     let busy = c.busy();
     let items: &[CleanItem] = c.report.as_ref().map_or(&[], |r| r.items.as_slice());
-    let (n_chosen, chosen): (usize, u64) = items.iter().filter(|i| i.selected).fold((0, 0), |(n, s), i| (n + 1, s + i.size));
+    let (n_chosen, chosen): (usize, u64) = items.iter().filter(|i| i.selected).fold((0, 0), |(n, s), i| (n + 1, s + i.chosen().1));
     let all: u64 = items.iter().map(|i| i.size).sum();
 
     let chosen_text: El = if n_chosen > 0 {
@@ -934,13 +945,39 @@ fn clean_row(it: &CleanItem, open: bool, busy: bool, p: Palette) -> El {
     for f in &it.failed {
         body = body.child(text(f.clone()).font(fs(12.0)).color(p.error_fg).w_full().wrap());
     }
+    let partly = it.partly_chosen();
+    if partly {
+        let (n, size) = it.chosen();
+        body = body.child(
+            text(format!("{} of {} chosen, {}", format_count(n), format_count(it.count), format_bytes(size)))
+                .font(fs(12.0))
+                .color(p.text_muted),
+        );
+    }
     if open {
+        // One box per path when there is more than one to choose between.
+        let pick = it.targets.len() > 1;
         let mut paths = col().w_full().gap(2.0).pt(4.0);
         for (i, cp) in it.paths.iter().enumerate() {
-            let mut line = row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
+            let mut line = row().w_full().gap(10.0).center_y();
+            if pick {
+                let on = it.selected && it.targets.get(i).is_some_and(|t| !t.skip);
+                let id = it.id.clone();
+                let mut tick = row()
+                    .key(format!("clean-path-{}-{i}", it.id))
+                    .role("checkbox")
+                    .label(cp.path.clone())
+                    .checked(on)
+                    .px(2.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .child(check_box(on, p));
+                if !busy {
+                    tick = tick.hover(p.hover).on_press(move |s: &mut AppState| st::clean_toggle_path(s, &id, i));
+                }
+                line = line.child(tick);
+            }
+            line = line
                 .child(text(cp.path.clone()).font(fs(12.0)).color(p.text_muted).grow(1.0).min_w(0.0).truncate_head())
                 .child(text(format_bytes(cp.size)).font(fs(12.0)).color(p.text_muted));
             if is_abs(&cp.path) {
@@ -954,7 +991,8 @@ fn clean_row(it: &CleanItem, open: bool, busy: bool, p: Palette) -> El {
             paths = paths.child(line);
         }
         if it.more > 0 {
-            paths = paths.child(text(format!("and {} smaller", format_count(it.more))).font(fs(12.0)).color(p.text_muted));
+            let follow = if pick { ", chosen with the item" } else { "" };
+            paths = paths.child(text(format!("and {} smaller{follow}", format_count(it.more))).font(fs(12.0)).color(p.text_muted));
         }
         body = body.child(paths);
     }
@@ -967,18 +1005,16 @@ fn clean_row(it: &CleanItem, open: bool, busy: bool, p: Palette) -> El {
         p,
     )
     .on_press(move |s: &mut AppState| st::clean_toggle_open(s, &id_open));
-    let mut r = row()
-        .key(format!("clean-item-{}", it.id))
-        .role("checkbox")
-        .label(it.title.clone())
-        .checked(it.selected)
+    let r = row().key(format!("clean-item-{}", it.id)).role("checkbox").label(it.title.clone());
+    let r = if partly { r.checked_mixed() } else { r.checked(it.selected) };
+    let mut r = r
         .w_full()
         .pl(14.0)
         .pr(10.0)
         .py(8.0)
         .gap(10.0)
         .fill(if it.selected { p.accent.mix(p.surface, 0.91) } else { Color::TRANSPARENT })
-        .child(el().pt(2.0).child(check_box(it.selected, p)))
+        .child(el().pt(2.0).child(if partly { check_box_mixed(p) } else { check_box(it.selected, p) }))
         .child(body)
         .child(more);
     if !busy {
