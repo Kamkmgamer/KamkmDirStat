@@ -10,7 +10,7 @@ mod ui;
 
 use crate::theme::AppearanceMode;
 use crate::ui::state::{AppState, ViewTab};
-use rune::{App, AppSpec, ColorScheme, Titlebar};
+use rune::{App, AppSpec, ColorScheme, CpuFirst, Titlebar};
 
 /// Screenshot runs pick the theme and appearance with KAMKM_THEME (a theme id) and
 /// KAMKM_MODE (light, dark or system), so every scene can be captured in every look.
@@ -353,6 +353,11 @@ fn build_app() -> App<AppState> {
     };
 
     App::new(spec)
+        // Windows: the window stays on Rune's CPU renderer. A Direct3D 12 device alone keeps
+        // 40 to 60 MB in the graphics driver on many cards, more than the rest of the app;
+        // this window draws nothing the CPU renderer can't, and draws it the same. A frame
+        // that ever needs the GPU still gets it. RUNE_CPU_FIRST=auto brings the GPU back.
+        .cpu_first(if cfg!(windows) { CpuFirst::Only } else { CpuFirst::Auto })
         .color_scheme(ColorScheme::System)
         .titlebar(Titlebar::new(44.0))
         // Platforms without native pop-up menus (Linux) draw them in the window.

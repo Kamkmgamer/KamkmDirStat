@@ -695,7 +695,6 @@ impl WindowsSampler {
         s.total_process_count = s.processes.len();
         s.uptime_secs = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 1000;
         let (gpus, note) = self.gpu.sample();
-        self.gpu.open_counters_later();
         s.gpus = gpus;
         s.gpu_note = note;
         s.interfaces = self.read_network(elapsed);
@@ -878,49 +877,52 @@ fn purge_standby_as(elevated: bool) -> Result<String, String> {
 
 // ---- GPUs ----
 
-#[derive(Clone, Copy, Default)]
-struct GpuCounters {
-    query: isize,
-    engine: isize,
-    memory: isize,
-    shared: isize,
-}
-
 struct GpuAdapter {
     name: String,
     vendor: String,
-    luid: String,
+    luid: LUID,
     dedicated: u64,
     shared: u64,
+    /// Its engines and memory segments, as the graphics kernel numbers them (0 when unknown).
+    engines: u32,
+    segments: u32,
 }
 
 #[derive(Default)]
 struct GpuState {
-    counters: Option<GpuCounters>,
-    pending: bool, // the counters are still being set up
-    closed: bool,
     nvidia: HashMap<String, (Option<f64>, Option<f64>)>,
 }
 
-/// Lists adapters with DXGI and reads their use from the GPU performance counters, which
-/// cover every vendor. nvidia-smi adds temperature and power when present.
+/// Lists adapters with DXGI and reads their use from the graphics kernel's statistics, as Task
+/// Manager does: an adapter's use is its busiest engine's share of the time since the last
+/// sample. nvidia-smi adds temperature and power when present.
+///
+/// The Windows GPU performance counters report the same figures, but opening them keeps
+/// about 7 MB in the app for as long as it runs; these queries keep nothing.
 struct GpuSampler {
     adapters: Vec<GpuAdapter>,
     state: Arc<Mutex<GpuState>>,
     stop: super::monitor::CancelToken,
-    /// Samples taken; the counters are opened after the first published one.
-    samples: u32,
+    /// When the last sample was taken, and each adapter's engine running times then.
+    last: Option<(Instant, Vec<Vec<i64>>)>,
 }
 
 impl GpuSampler {
     fn new() -> Self {
+        use windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS_ADAPTER;
+        let mut adapters = list_gpu_adapters();
+        for a in &mut adapters {
+            if let Some(r) = kernel_statistics(a.luid, D3DKMT_QUERYSTATISTICS_ADAPTER, |_| {}) {
+                let info = unsafe { r.AdapterInformation };
+                (a.engines, a.segments) = (info.NodeCount, info.NbSegments);
+            }
+        }
         let g = GpuSampler {
-            adapters: list_gpu_adapters(),
+            adapters,
             state: Arc::new(Mutex::new(GpuState::default())),
             stop: super::monitor::CancelToken::new(),
-            samples: 0,
+            last: None,
         };
-        g.state.lock().unwrap().pending = !g.adapters.is_empty();
         if g.adapters.iter().any(|a| a.vendor == "NVIDIA") {
             let (state, stop) = (g.state.clone(), g.stop.clone());
             let _ = std::thread::Builder::new().name("nvidia-smi".into()).spawn(move || watch_nvidia(state, stop));
@@ -928,71 +930,34 @@ impl GpuSampler {
         g
     }
 
-    /// The first time the app does this, Windows takes about a second to load the GPU
-    /// counters, and loading them slows down the rest of a sample, so they are opened on
-    /// their own thread once the first sample is out; GPU use appears when they are ready.
-    fn open_counters_later(&mut self) {
-        self.samples += 1;
-        if self.samples != 2 || self.adapters.is_empty() {
-            return;
-        }
-        let state = self.state.clone();
-        if std::thread::Builder::new().name("gpu-counters".into()).spawn(move || open_counters(state)).is_err() {
-            self.state.lock().unwrap().pending = false;
-        }
-    }
-
+    /// Each adapter's use, memory, temperature and power. Use needs two samples, so the first
+    /// sample reports memory alone.
     fn sample(&mut self) -> (Vec<GpuSample>, String) {
         if self.adapters.is_empty() {
             return (Vec::new(), "No GPU found.".into());
         }
-        // Samples and close run on the same thread, so the counters stay open while in use.
-        let (counters, pending, readings) = {
-            let st = self.state.lock().unwrap();
-            (st.counters, st.pending, st.nvidia.clone())
-        };
-        let mut use_: HashMap<String, f64> = HashMap::new();
-        let mut dedicated: HashMap<String, f64> = HashMap::new();
-        let mut shared: HashMap<String, f64> = HashMap::new();
-        if let Some(c) = counters {
-            use windows::Win32::System::Performance::{PDH_HQUERY, PdhCollectQueryData};
-            unsafe { PdhCollectQueryData(PDH_HQUERY(c.query as *mut c_void)) };
-            // Each engine's use is the sum over processes; an adapter shows its busiest engine.
-            let mut engines: HashMap<(String, String), f64> = HashMap::new();
-            for (instance, v) in counter_values(c.engine) {
-                let luid = instance_field(&instance, "luid_", "_phys").to_string();
-                let engine = instance_field(&instance, "_eng_", "_").to_string();
-                *engines.entry((luid, engine)).or_default() += v;
-            }
-            for ((luid, _), v) in engines {
-                let e = use_.entry(luid).or_default();
-                *e = e.max(v.min(100.0));
-            }
-            for (instance, v) in counter_values(c.memory) {
-                *dedicated.entry(instance_field(&instance, "luid_", "_phys").to_string()).or_default() += v;
-            }
-            for (instance, v) in counter_values(c.shared) {
-                *shared.entry(instance_field(&instance, "luid_", "_phys").to_string()).or_default() += v;
-            }
-        }
+        let now = Instant::now();
+        let times: Vec<Vec<i64>> = self.adapters.iter().map(engine_times).collect();
+        let readings = self.state.lock().unwrap().nvidia.clone();
+        let last = self.last.replace((now, times.clone()));
         let mut gpus = Vec::new();
-        for a in &self.adapters {
-            let (mut util, mut used, mut total) = (None, None, None);
-            if counters.is_some() {
-                util = Some(round1(use_.get(&a.luid).copied().unwrap_or(0.0)));
+        for (i, a) in self.adapters.iter().enumerate() {
+            let util = last.as_ref().and_then(|(at, before)| busiest_share(&times[i], before.get(i)?, now.duration_since(*at)));
+            let (mut used, mut total) = (None, None);
+            if let Some((dedicated, shared)) = memory_use(a) {
                 if a.dedicated >= 256 << 20 {
-                    used = Some(dedicated.get(&a.luid).copied().unwrap_or(0.0));
+                    used = Some(dedicated as f64);
                     total = Some(a.dedicated as f64);
                 } else if a.shared > 0 {
-                    used = Some(shared.get(&a.luid).copied().unwrap_or(0.0));
+                    used = Some(shared as f64);
                     total = Some(a.shared as f64);
                 }
             }
             let (temp, power) = readings.get(&a.name).copied().unwrap_or((None, None));
             gpus.push(GpuSample::new(&a.vendor, &a.name, util, used, total, temp, power));
         }
-        if counters.is_none() && !pending {
-            return (gpus, "GPU use is unavailable because the Windows GPU performance counters could not be read.".into());
+        if times.iter().all(|t| t.is_empty()) {
+            return (gpus, "GPU use is unavailable because Windows did not report it for this graphics card.".into());
         }
         (gpus, String::new())
     }
@@ -1001,103 +966,67 @@ impl GpuSampler {
 impl Drop for GpuSampler {
     fn drop(&mut self) {
         self.stop.cancel();
-        let mut st = self.state.lock().unwrap();
-        st.closed = true;
-        if let Some(c) = st.counters.take() {
-            use windows::Win32::System::Performance::{PDH_HQUERY, PdhCloseQuery};
-            unsafe { PdhCloseQuery(PDH_HQUERY(c.query as *mut c_void)) };
-        }
     }
 }
 
-fn open_counters(state: Arc<Mutex<GpuState>>) {
-    use windows::Win32::System::Performance::{PDH_HCOUNTER, PDH_HQUERY, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhOpenQueryW};
-    let mut c = GpuCounters::default();
-    let mut query = PDH_HQUERY::default();
-    let opened = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) } == 0;
-    if opened {
-        let add = |path: &str| -> isize {
-            let p = wide(path);
-            let mut counter = PDH_HCOUNTER::default();
-            if unsafe { PdhAddEnglishCounterW(query, PCWSTR(p.as_ptr()), 0, &mut counter) } != 0 {
-                return 0;
-            }
-            counter.0 as isize
+/// The busiest engine's share of `span`, in percent, from engine running times (100 ns units)
+/// taken `span` apart. None when the engines can't be compared.
+fn busiest_share(now: &[i64], before: &[i64], span: Duration) -> Option<f64> {
+    let span = span.as_secs_f64() * 1e7;
+    if now.is_empty() || now.len() != before.len() || span <= 0.0 {
+        return None;
+    }
+    let busiest = now.iter().zip(before).map(|(n, b)| (n - b).max(0) as f64).fold(0.0, f64::max);
+    Some(round1((100.0 * busiest / span).min(100.0)))
+}
+
+/// One graphics-kernel statistics query for an adapter; `pick` names the engine or segment.
+fn kernel_statistics(
+    luid: LUID,
+    kind: windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS_TYPE,
+    pick: impl FnOnce(&mut windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS),
+) -> Option<windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS_RESULT> {
+    use windows::Wdk::Graphics::Direct3D::{D3DKMT_QUERYSTATISTICS, D3DKMTQueryStatistics};
+    let mut q = D3DKMT_QUERYSTATISTICS { Type: kind, AdapterLuid: luid, ..Default::default() };
+    pick(&mut q);
+    (unsafe { D3DKMTQueryStatistics(&q) }.0 >= 0).then_some(q.QueryResult)
+}
+
+/// How long each of the adapter's engines has run since the system started, in 100 ns units;
+/// empty when the kernel doesn't say.
+fn engine_times(a: &GpuAdapter) -> Vec<i64> {
+    use windows::Wdk::Graphics::Direct3D::{D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_QUERY_NODE};
+    let mut times = Vec::with_capacity(a.engines as usize);
+    for id in 0..a.engines {
+        let pick = |q: &mut windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS| {
+            q.Anonymous.QueryNode = D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: id };
         };
-        c.query = query.0 as isize;
-        c.engine = add(r"\GPU Engine(*)\Utilization Percentage");
-        c.memory = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
-        c.shared = add(r"\GPU Adapter Memory(*)\Shared Usage");
-        unsafe { PdhCollectQueryData(query) };
+        let Some(r) = kernel_statistics(a.luid, D3DKMT_QUERYSTATISTICS_NODE, pick) else { return Vec::new() };
+        times.push(unsafe { r.NodeInformation.GlobalInformation.RunningTime });
     }
-    let mut st = state.lock().unwrap();
-    st.pending = false;
-    if st.closed {
-        if opened {
-            unsafe { PdhCloseQuery(query) };
-        }
-        return;
-    }
-    if opened {
-        st.counters = Some(c);
-    }
+    times
 }
 
-/// Each instance's current value, summed by lowercase instance name.
-fn counter_values(counter: isize) -> HashMap<String, f64> {
-    use windows::Win32::System::Performance::{
-        PDH_FMT, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_MORE_DATA, PdhGetFormattedCounterArrayW,
-    };
-    const FMT_NOCAP100: u32 = 0x8000;
-    let mut out = HashMap::new();
-    if counter == 0 {
-        return out;
+/// Bytes resident in the adapter's own memory and in the system memory it shares, from its
+/// memory segments (the shared ones are its apertures).
+fn memory_use(a: &GpuAdapter) -> Option<(u64, u64)> {
+    use windows::Wdk::Graphics::Direct3D::{D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT, D3DKMT_QUERYSTATISTICS_SEGMENT};
+    if a.segments == 0 {
+        return None;
     }
-    let handle = PDH_HCOUNTER(counter as *mut c_void);
-    let format = PDH_FMT(PDH_FMT_DOUBLE.0 | FMT_NOCAP100);
-    for _ in 0..3 {
-        let (mut size, mut count) = (0u32, 0u32);
-        let r = unsafe { PdhGetFormattedCounterArrayW(handle, format, &mut size, &mut count, None) };
-        if r != PDH_MORE_DATA || size == 0 {
-            return out;
-        }
-        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
-        let r = unsafe {
-            PdhGetFormattedCounterArrayW(
-                handle,
-                format,
-                &mut size,
-                &mut count,
-                Some(buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W),
-            )
+    let (mut dedicated, mut shared) = (0u64, 0u64);
+    for id in 0..a.segments {
+        let pick = |q: &mut windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS| {
+            q.Anonymous.QuerySegment = D3DKMT_QUERYSTATISTICS_QUERY_SEGMENT { SegmentId: id };
         };
-        if r == PDH_MORE_DATA {
-            continue;
+        let segment = unsafe { kernel_statistics(a.luid, D3DKMT_QUERYSTATISTICS_SEGMENT, pick)?.SegmentInformation };
+        if segment.Aperture != 0 {
+            shared += segment.BytesResident;
+        } else {
+            dedicated += segment.BytesResident;
         }
-        if r != 0 || count == 0 {
-            return out;
-        }
-        let items = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const PDH_FMT_COUNTERVALUE_ITEM_W, count as usize) };
-        for it in items {
-            if it.FmtValue.CStatus <= 1 {
-                // valid or new data
-                let name = unsafe { it.szName.to_string().unwrap_or_default() }.to_lowercase();
-                *out.entry(name).or_insert(0.0) += unsafe { it.FmtValue.Anonymous.doubleValue };
-            }
-        }
-        return out;
     }
-    out
-}
-
-/// The text after `key` in a counter instance name, up to `end`.
-fn instance_field<'a>(instance: &'a str, key: &str, end: &str) -> &'a str {
-    let Some(i) = instance.find(key) else { return "" };
-    let rest = &instance[i + key.len()..];
-    match rest.find(end) {
-        Some(j) => &rest[..j],
-        None => rest,
-    }
+    Some((dedicated, shared))
 }
 
 fn parse_nvidia_readings(text: &str) -> HashMap<String, (Option<f64>, Option<f64>)> {
@@ -1179,9 +1108,11 @@ fn list_gpu_adapters() -> Vec<GpuAdapter> {
         adapters.push(GpuAdapter {
             name: from_wide(&desc.Description).trim().to_string(),
             vendor: vendor.into(),
-            luid: format!("0x{:08x}_0x{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
+            luid: desc.AdapterLuid,
             dedicated: desc.DedicatedVideoMemory as u64,
             shared: desc.SharedSystemMemory as u64,
+            engines: 0,
+            segments: 0,
         });
     }
     adapters
@@ -1301,8 +1232,7 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// The first sample must not wait a whole interval or for the GPU counters, which take
-    /// about a second to load the first time.
+    /// The first sample must not wait a whole interval, and GPU use appears from the second.
     #[test]
     fn first_sample_is_quick_and_gpu_use_appears() {
         let began = Instant::now();
@@ -1319,24 +1249,35 @@ mod tests {
         session.stop();
 
         let mut g = GpuSampler::new();
-        g.open_counters_later();
-        g.open_counters_later();
         if g.adapters.is_empty() {
             return;
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let (gpus, note) = g.sample();
-            if gpus[0].util.is_some() {
-                return;
-            }
-            if !note.is_empty() {
-                eprintln!("GPU counters unavailable: {note}");
-                return;
-            }
-            assert!(Instant::now() < deadline, "GPU use never appeared");
-            std::thread::sleep(Duration::from_millis(50));
+        let (gpus, _) = g.sample();
+        assert!(gpus[0].util.is_none(), "use needs two samples");
+        std::thread::sleep(Duration::from_millis(200));
+        let (gpus, note) = g.sample();
+        if !note.is_empty() {
+            eprintln!("GPU use unavailable: {note}");
+            return;
         }
+        let util = gpus[0].util.expect("GPU use from the second sample");
+        assert!((0.0..=100.0).contains(&util), "{util}");
+        if g.adapters[0].dedicated >= 256 << 20 {
+            let used = gpus[0].mem_used_bytes.expect("dedicated memory in use");
+            assert!(used > 0 && used <= g.adapters[0].dedicated, "{used}");
+        }
+    }
+
+    #[test]
+    fn busiest_engine_sets_gpu_use() {
+        let second = Duration::from_secs(1);
+        // Engine 1 ran for a quarter of the second; engine 0 for a tenth.
+        assert_eq!(busiest_share(&[1_000_000, 7_500_000], &[0, 5_000_000], second), Some(25.0));
+        assert_eq!(busiest_share(&[30_000_000], &[0], second), Some(100.0), "capped at 100");
+        assert_eq!(busiest_share(&[5], &[9], second), Some(0.0), "a counter that went back counts as idle");
+        assert_eq!(busiest_share(&[1, 2], &[1], second), None, "engines changed");
+        assert_eq!(busiest_share(&[], &[], second), None);
+        assert_eq!(busiest_share(&[1], &[0], Duration::ZERO), None);
     }
 
     #[test]
@@ -1351,11 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn instance_fields_and_nvidia_readings() {
-        let instance = "pid_1234_luid_0x00000000_0x0000d1a2_phys_0_eng_3_engtype_3d";
-        assert_eq!(instance_field(instance, "luid_", "_phys"), "0x00000000_0x0000d1a2");
-        assert_eq!(instance_field(instance, "_eng_", "_"), "3");
-        assert_eq!(instance_field(instance, "nope", "_"), "");
+    fn nvidia_readings() {
         let r = parse_nvidia_readings("NVIDIA GeForce RTX 4090, 45, 31.20\nQuadro K2200, [N/A], 0\nbad\n");
         assert_eq!(r["NVIDIA GeForce RTX 4090"], (Some(45.0), Some(31.2)));
         assert_eq!(r["Quadro K2200"], (None, None));

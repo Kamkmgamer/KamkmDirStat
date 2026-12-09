@@ -44,6 +44,7 @@ libc = "0.2.170"
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Wdk_Foundation",
+    "Wdk_Graphics_Direct3D",
     "Wdk_Storage_FileSystem",
     "Wdk_System_SystemInformation",
     "Win32_Foundation",
@@ -63,7 +64,6 @@ windows = { version = "0.61", features = [
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
-    "Win32_System_Performance",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

@@ -45,7 +45,7 @@ pub struct GpuSample {
     pub temp_c: Option<f32>,
     pub power_w: Option<f32>,
     /// Utilisation in percent, or None when the system does not report it (for example
-    /// while the Windows GPU counters are still loading).
+    /// in the first sample on Windows, which has no earlier one to measure from).
     pub util: Option<f32>,
     /// Memory in use in bytes, when known.
     pub mem_used_bytes: Option<u64>,
