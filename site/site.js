@@ -128,6 +128,9 @@
       }
     },{once:true});
     demo.append(frame);
+    // The app keeps the window size it is laid out for (1180 wide) and is scaled to the box.
+    const fit=()=>{const s=demo.clientWidth/1180;demo.style.setProperty('--demo-scale',String(s));frame.style.height=Math.ceil(demo.clientHeight/s)+'px'};
+    fit();if(window.ResizeObserver)new ResizeObserver(fit).observe(demo);else addEventListener('resize',fit);
   }
 
   // The version comes from GitHub; without it the page reads the same, just less specific.

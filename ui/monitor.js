@@ -80,6 +80,8 @@ function switchMonitorTarget(t){
   $('actHost').textContent=s.who||(t==='local'?localName():serverWho)||'';
   $('actSub').textContent=s.sub;
   $('stopMonitorButton').classList.toggle('hidden',!s.active);$('liveDot').classList.toggle('hidden',!s.active);
+  // Stopped monitoring starts again from here: this computer at any time, a server while it is connected.
+  $('startMonitorButton').classList.toggle('hidden',s.active||(t==='remote'&&!serverConn));
   $('actEmpty').classList.toggle('hidden',s.active||!!s.sample);$('actBody').classList.toggle('hidden',!s.sample);Dash.available(!!s.sample);
   paintNotice(s.noticeText,s.noticeKind);paintMonitorHello();
   if(s.machine&&s.machine!==monitorMachine){monitorMachine=s.machine;selectHistoryMachine(s.machine);loadHistoryMachineList()}
@@ -103,6 +105,15 @@ async function endMonitor(text,error=false,t=target){
   if(s.ownsConn&&t===target)conn(error?'error':'idle',error?'Monitor disconnected':'Not connected');
 }
 $('stopMonitorButton').onclick=()=>endMonitor('Monitoring stopped. The last values are shown.');
+$('startMonitorButton').onclick=async()=>{
+  const t=target,s=monitorSessions[t];if(s.active)return;
+  if(t==='local'){startLocalMonitoring();return}
+  if(!serverConn)return;
+  $('startMonitorButton').disabled=true;
+  try{await startMonitor(serverConn);beginMonitor(serverWho,false,false)}
+  catch(e){monitorNotice('remote',String(e),'error')}
+  finally{$('startMonitorButton').disabled=false}
+};
 $('elevateButton').onclick=async()=>{try{notice('Waiting for Windows to grant administrator access…','busy');await restartElevated()}catch(e){notice(String(e),'error')}};
 async function pollMonitor(t=target){
   const state=monitorSessions[t];if(state.polling||!state.poll)return;state.polling=true;

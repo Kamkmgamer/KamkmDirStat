@@ -64,6 +64,7 @@ html:not(.custom-frame) .brand h1{position:absolute;width:1px;height:1px;overflo
 .icon-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:none;border:0;border-radius:var(--r);background:none;color:var(--text-muted);cursor:pointer}
 .icon-btn:hover{background:var(--hover);color:var(--text)}
 .icon-btn.sm{width:24px;height:24px}
+.icon-btn.go{color:var(--accent-text)}
 
 /* Layout */
 .layout{display:grid;grid-template-columns:var(--side) minmax(0,1fr);min-height:0}
