@@ -331,12 +331,17 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
     for l in labels {
         layer = layer.child(l);
     }
-    // The tip above the chart while hovering.
+    // The tip above the chart while hovering, or at the pinned time.
     let dragging = s.hist.drag.is_some_and(|d| d.moved);
-    if let Some(t) = s.hist.hover.filter(|_| !dragging) {
-        let tip = readout(data, t);
+    let pinned = s.hist.cursor.filter(|c| s.hist.pinned && *c >= data.from_ms && *c <= data.to_ms);
+    let tip_at = match pinned {
+        Some(c) => Some((c, x(c as f64 / 1000.0))),
+        None => s.hist.hover.map(|t| (t, s.hist.hover_x)),
+    };
+    if let Some((t, at)) = tip_at.filter(|_| !dragging) {
+        let tip = if pinned.is_some() { format!("{} · Pinned, Esc to let go", readout(data, t)) } else { readout(data, t) };
         let est = (tip.chars().count() as f32 * 5.5 + 22.0).min(w - 8.0);
-        let tx = s.hist.hover_x.clamp(90.0, (w - 90.0).max(90.0));
+        let tx = at.clamp(90.0, (w - 90.0).max(90.0));
         let lx = (tx - est / 2.0).clamp(4.0, (w - est - 4.0).max(4.0));
         layer = layer.child(
             row()
@@ -354,7 +359,10 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
     layer
 }
 
-fn on_chart_drag(s: &mut AppState, d: &mut Drag) {
+/// The process list starts at its top for each new time.
+const PROCESS_SCROLL: &str = "history-process-scroll";
+
+fn on_chart_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
     let Some(data) = s.hist.data.as_ref().filter(|d| !d.points.is_empty()) else { return };
     let t = time_at(data, d.x, d.w, d.h);
     match d.phase {
@@ -366,11 +374,12 @@ fn on_chart_drag(s: &mut AppState, d: &mut Drag) {
         Phase::Move => {
             s.hist.hover = Some(t);
             s.hist.hover_x = d.x;
+            let pinned = s.hist.pinned;
             let Some(drag) = s.hist.drag.as_mut() else { return };
             drag.current_ms = t;
             drag.moved = drag.moved || (d.x - drag.start_x).abs() > 5.0;
-            if !drag.moved {
-                s.inspect_history_time(t);
+            if !drag.moved && !pinned && s.inspect_history_time(t) {
+                tx.scroll_to_y(PROCESS_SCROLL, 0.0);
             }
         }
         Phase::Up => {
@@ -381,8 +390,8 @@ fn on_chart_drag(s: &mut AppState, d: &mut Drag) {
             }
             if drag.moved && (drag.start_ms - t).abs() >= 1000 {
                 s.zoom_history(drag.start_ms, t);
-            } else {
-                s.inspect_history_time(t);
+            } else if s.click_history_time(t) {
+                tx.scroll_to_y(PROCESS_SCROLL, 0.0);
             }
         }
     }
@@ -420,8 +429,8 @@ fn chart_area(s: &AppState, p: Palette) -> El {
     };
     base.cursor(Cursor::Crosshair)
         .child(chart(s, data, w, h, p))
-        .on_drag(|s: &mut AppState, d: &mut Drag, _: &mut Tx| on_chart_drag(s, d))
-        .on_pointer_move_local(|s: &mut AppState, e, _| {
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| on_chart_drag(s, d, tx))
+        .on_pointer_move_local(|s: &mut AppState, e, tx: &mut Tx| {
             if s.hist.drag.is_some() || e.pressing {
                 return;
             }
@@ -429,15 +438,24 @@ fn chart_area(s: &AppState, p: Palette) -> El {
             let t = time_at(data, e.x, e.w, e.h);
             s.hist.hover = Some(t);
             s.hist.hover_x = e.x;
-            s.inspect_history_time(t);
+            // A pinned time stays put while the pointer moves.
+            if !s.hist.pinned && s.inspect_history_time(t) {
+                tx.scroll_to_y(PROCESS_SCROLL, 0.0);
+            }
         })
         .on_hover_change(|s: &mut AppState, inside, _| {
             if !inside && s.hist.drag.is_none() {
                 s.hist.hover = None;
             }
         })
-        .on_key(|s: &mut AppState, ev: &rune::KeyEvent, _| match ev.key {
-            Key::Left | Key::Right | Key::Home | Key::End => s.step_history(&ev.key),
+        .on_key(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
+            Key::Left | Key::Right | Key::Home | Key::End => {
+                let stepped = s.step_history(&ev.key);
+                if stepped {
+                    tx.scroll_to_y(PROCESS_SCROLL, 0.0);
+                }
+                stepped
+            }
             _ => false,
         })
 }
@@ -515,7 +533,7 @@ fn processes_panel(s: &AppState, p: Palette) -> El {
                 .child(text("Processes").font(fs_bold(12.5)).color(p.text)),
         )
         .child(h_div(p.border))
-        .child(body.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(body.key(PROCESS_SCROLL).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 pub fn view_history(s: &AppState, p: Palette) -> El {

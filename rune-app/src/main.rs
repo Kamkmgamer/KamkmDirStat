@@ -185,7 +185,7 @@ fn build_app() -> App<AppState> {
                 // A time 60% of the way across the recorded samples.
                 let Some(d) = s.hist.data.as_ref() else { return };
                 let t = d.from_ms + (d.to_ms - d.from_ms) * 3 / 5;
-                read_now(s, |s| s.inspect_history_time(t));
+                read_now(s, |s| { s.inspect_history_time(t); });
                 s.hist.hover = Some(t);
                 s.hist.hover_x = 560.0;
             }),

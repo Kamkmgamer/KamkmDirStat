@@ -73,6 +73,8 @@ pub struct HistoryUi {
     pub storage_warning: String,
     /// The inspected time (Unix ms), kept after the pointer leaves.
     pub cursor: Option<i64>,
+    /// The cursor was clicked, so it stays where it is while the pointer moves.
+    pub pinned: bool,
     /// The time under the pointer.
     pub hover: Option<i64>,
     /// Where the pointer is across the chart, for the tip.
@@ -109,6 +111,7 @@ impl Default for HistoryUi {
             error: None,
             storage_warning: String::new(),
             cursor: None,
+            pinned: false,
             hover: None,
             hover_x: 0.0,
             selected_event: None,
@@ -613,6 +616,7 @@ impl AppState {
         h.events_request += 1;
         h.data = None;
         h.cursor = None;
+        h.pinned = false;
         h.hover = None;
         h.selected_event = None;
         h.custom = None;
@@ -677,6 +681,7 @@ impl AppState {
                         );
                         if h.cursor.is_some_and(|c| c < data.from_ms || c > data.to_ms) {
                             h.cursor = None;
+                            h.pinned = false;
                         }
                         if h.selected_event.as_ref().is_some_and(|e| {
                             let t = secs_to_ms(e.time);
@@ -744,23 +749,49 @@ impl AppState {
         );
     }
 
-    /// Inspects a time on the chart: the readout, the cursor and the processes then.
-    pub fn inspect_history_time(&mut self, ms: i64) {
-        let Some(d) = &self.hist.data else { return };
+    /// Inspects a time on the chart: the readout, the cursor and the processes then. True when
+    /// that shows another sample, so the process list should start again at its top.
+    pub fn inspect_history_time(&mut self, ms: i64) -> bool {
+        let Some(d) = &self.hist.data else { return false };
         let ms = ms.clamp(d.from_ms, d.to_ms);
         let before = self.hist.cursor.and_then(|c| nearest_point(&d.points, c));
         let now = nearest_point(&d.points, ms);
         self.hist.cursor = Some(ms);
         self.hist.selected_event = None;
-        if before != now || !matches!(self.hist.processes, ProcessPanel::Snapshot { .. }) {
+        let other = before != now;
+        if other || !matches!(self.hist.processes, ProcessPanel::Snapshot { .. }) {
             self.load_history_processes(ms, true);
         }
+        other
+    }
+
+    /// A click on the chart: pins the cursor to that time, so moving the pointer no longer
+    /// changes it. A click on the pinned sample again lets it follow the pointer once more.
+    pub fn click_history_time(&mut self, ms: i64) -> bool {
+        if self.hist.pinned {
+            let same = self.hist.data.as_ref().is_some_and(|d| {
+                let pinned = self.hist.cursor.and_then(|c| nearest_point(&d.points, c));
+                pinned.is_some() && pinned == nearest_point(&d.points, ms)
+            });
+            if same {
+                self.hist.pinned = false;
+                return false;
+            }
+        }
+        self.hist.pinned = true;
+        self.inspect_history_time(ms)
+    }
+
+    /// Lets the cursor follow the pointer again.
+    pub fn unpin_history(&mut self) {
+        self.hist.pinned = false;
     }
 
     /// Zooms to a range (Unix ms), as a drag across the chart does.
     pub fn zoom_history(&mut self, from: i64, to: i64) {
         self.hist.custom = Some((from.min(to), from.max(to)));
         self.hist.cursor = None;
+        self.hist.pinned = false;
         self.hist.selected_event = None;
         self.hist.processes = ProcessPanel::Hint;
         self.load_history();
@@ -771,6 +802,7 @@ impl AppState {
         self.history_range_secs = secs;
         self.hist.custom = None;
         self.hist.cursor = None;
+        self.hist.pinned = false;
         self.hist.selected_event = None;
         self.hist.hover = None;
         self.hist.processes = ProcessPanel::Hint;
@@ -826,6 +858,7 @@ impl AppState {
                     h.events_request += 1;
                     h.data = None;
                     h.cursor = None;
+                    h.pinned = false;
                     h.hover = None;
                     h.selected_event = None;
                     h.custom = None;
@@ -1188,5 +1221,32 @@ mod tests {
         assert_eq!(s.hist.custom, Some((now - 60_000, now - 30_000)));
         s.set_history_range(900);
         assert!(s.hist.custom.is_none());
+    }
+
+    #[test]
+    fn a_click_pins_the_time_until_clicked_again_or_the_range_changes() {
+        let mut s = AppState::default();
+        let now = chrono::Utc::now().timestamp_millis();
+        demo_store_events(&s.history, "local", now);
+        s.load_history();
+        let d = s.hist.data.clone().unwrap();
+        let (a, b) = (secs_to_ms(d.points[3].time), secs_to_ms(d.points[d.points.len() - 4].time));
+        assert!(s.click_history_time(a), "a new sample starts the process list at its top");
+        assert!(s.hist.pinned);
+        assert_eq!(s.hist.cursor, Some(a));
+        // Another click moves the pin; one on the pinned sample lets go.
+        assert!(s.click_history_time(b));
+        assert!(s.hist.pinned);
+        assert_eq!(s.hist.cursor, Some(b));
+        assert!(!s.click_history_time(b));
+        assert!(!s.hist.pinned);
+        assert_eq!(s.hist.cursor, Some(b), "letting go keeps the time until the pointer moves");
+        s.click_history_time(a);
+        let esc = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
+        assert!(crate::ui::shortcuts::history(&mut s, &esc));
+        assert!(!s.hist.pinned);
+        s.click_history_time(a);
+        s.set_history_range(900);
+        assert!(!s.hist.pinned);
     }
 }
