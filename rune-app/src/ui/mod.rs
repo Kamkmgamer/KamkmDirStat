@@ -56,6 +56,10 @@ pub fn poll(s: &mut AppState, _t: f64, _tx: &mut rune::Tx) -> bool {
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.last_system_dark.set(cx.system_dark());
     let p = s.palette(cx.system_dark());
+    // The minimize, maximize and close buttons Rune draws over the titlebar take the app theme's
+    // ink: left to Rune they follow Windows' own light or dark setting, which a light theme on a
+    // dark Windows (or the reverse) turns into pale symbols on a pale bar.
+    cx.caption_color(p.text);
     let insets = cx.chrome_insets();
     let mut main_row = row().w_full().grow(1.0).min_h(0.0);
     if s.settings.sidebar_open {

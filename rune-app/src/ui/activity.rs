@@ -397,6 +397,8 @@ fn cores_view(ring: &[std::collections::VecDeque<f32>], w: f32, h: f32, p: Palet
 
 const COL_PID: f32 = 64.0;
 const COL_USER: f32 = 110.0;
+/// The process table's scroll viewport (a sort change scrolls it back to the top).
+const PROC_SCROLL: &str = "proc-scroll";
 const COL_CPU: f32 = 62.0;
 const COL_MEM: f32 = 84.0;
 const COL_ACT: f32 = 150.0;
@@ -411,7 +413,12 @@ fn sort_header(s: &AppState, label: &str, col_id: ProcSortCol, w: Option<f32>, p
         .focusable(true)
         .h_full()
         .center_y()
-        .on_press(move |s: &mut AppState| press_sort(s, col_id))
+        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            press_sort(s, col_id);
+            // A new order starts at its top: the busiest (or first) processes, not wherever the
+            // row the view was on moved to.
+            tx.scroll_to_y(PROC_SCROLL, 0.0);
+        })
         .child(text(format!("{label}{arrow}")).font(fs_medium(11.5)).color(if active { p.text } else { p.text_muted }));
     t = match w {
         Some(w) => t.w(w),
@@ -502,11 +509,14 @@ fn processes(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette) -> E
         let keys = rows.clone();
         let privs = priv_.to_string();
         let version: u64 = rows.iter().fold(rows.len() as u64, |h, r| h.wrapping_mul(31).wrapping_add(r.pid as u64 ^ r.start_time));
-        col().scroll(ScrollSpec::default()).w_full().grow(1.0).min_h(0.0).child(
+        col().key(PROC_SCROLL).scroll(ScrollSpec::default()).w_full().grow(1.0).min_h(0.0).child(
             col()
                 .key("proc-rows")
                 .w_full()
                 .growth(GrowthSpec::default())
+                // The rows reorder on every sample and on every sort: anchoring would follow the row
+                // that was on top down the list, away from the busiest processes.
+                .no_scroll_anchor()
                 .virtual_rows_version(version)
                 .virtual_rows(
                     rows.len(),

@@ -1045,4 +1045,49 @@ mod tests {
             assert_eq!(rt.state.history_machine.as_deref(), Some("root@buildbox"));
         }
     }
+
+    /// A new sort shows the top of its order (the busiest processes), not the middle of the
+    /// list where the last order was scrolled to.
+    #[test]
+    fn sorting_processes_starts_at_the_top() {
+        let mut state = AppState::default();
+        state.load_demo_data(true);
+        state.active_tab = ViewTab::Activity;
+        // 80 processes: CPU falls and memory rises with the PID, so CPU puts PID 1 first and
+        // memory PID 80.
+        let mut sample = (**state.local.monitor_sample.as_ref().unwrap()).clone();
+        sample.processes = (1..=80u32)
+            .map(|pid| backend::monitor::ProcessSample {
+                pid,
+                name: format!("app{pid:02}.exe"),
+                user: "you".into(),
+                cpu_pct: (81 - pid) as f32 * 0.5,
+                mem_bytes: pid as u64 * 10_000_000,
+                start_time: 100,
+                own: true,
+                ..Default::default()
+            })
+            .collect();
+        state.local.monitor_sample = Some(std::sync::Arc::new(sample));
+        let mut rt = Runtime::new(state, ui::view, (1320.0, 2400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        settle(&mut rt);
+
+        let (_, top) = rt.find("proc-1").expect("the busiest process is shown");
+        let (x, y) = rt.find("proc-scroll").expect("the process list");
+        for _ in 0..20 {
+            rt.wheel(x, y, -400.0); // down
+            rt.frame(1.0 / 60.0);
+        }
+        settle(&mut rt);
+        assert!(rt.find("proc-1").is_none_or(|(_, y)| y < top - 1.0), "the list scrolled down");
+
+        let at_top = |rt: &Runtime<AppState>, key: &str| rt.find(key).is_some_and(|(_, y)| (y - top).abs() < 1.0);
+        tap_settled(&mut rt, "sort-Memory");
+        settle(&mut rt);
+        assert!(at_top(&rt, "proc-80"), "sorting by memory shows the largest process first: {:?}", rt.find("proc-80"));
+        tap_settled(&mut rt, "sort-CPU");
+        settle(&mut rt);
+        assert!(at_top(&rt, "proc-1"), "sorting by CPU shows the busiest process first: {:?}", rt.find("proc-1"));
+    }
 }
