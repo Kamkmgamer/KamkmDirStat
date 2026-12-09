@@ -299,7 +299,13 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
         let sx = x(sel.time) + 0.5;
         shape = shape.line([sx, top], [sx, bottom], 1.5, LineCap::Butt, p.warning_fg);
     }
-    if let Some(c) = shown_time(s).filter(|c| *c >= data.from_ms && *c <= data.to_ms) {
+    // The pinned time, whose processes are shown, and the time under the pointer.
+    let pinned = s.hist.cursor.filter(|c| s.hist.pinned && *c >= data.from_ms && *c <= data.to_ms);
+    if let Some(c) = pinned {
+        let cx = x(c as f64 / 1000.0) + 0.5;
+        shape = shape.line([cx, top], [cx, bottom], 2.0, LineCap::Butt, p.accent);
+    }
+    if let Some(c) = shown_time(s).filter(|c| *c >= data.from_ms && *c <= data.to_ms && Some(*c) != pinned) {
         let cx = x(c as f64 / 1000.0) + 0.5;
         shape = shape.line([cx, top], [cx, bottom], 1.0, LineCap::Butt, p.text_faint);
     }
@@ -331,15 +337,15 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
     for l in labels {
         layer = layer.child(l);
     }
-    // The tip above the chart while hovering, or at the pinned time.
+    // The tip above the chart while hovering; at the pinned time once the pointer leaves.
     let dragging = s.hist.drag.is_some_and(|d| d.moved);
-    let pinned = s.hist.cursor.filter(|c| s.hist.pinned && *c >= data.from_ms && *c <= data.to_ms);
-    let tip_at = match pinned {
-        Some(c) => Some((c, x(c as f64 / 1000.0))),
-        None => s.hist.hover.map(|t| (t, s.hist.hover_x)),
+    let tip_at = match (s.hist.hover, pinned) {
+        (Some(t), _) => Some((t, s.hist.hover_x, false)),
+        (None, Some(c)) => Some((c, x(c as f64 / 1000.0), true)),
+        (None, None) => None,
     };
-    if let Some((t, at)) = tip_at.filter(|_| !dragging) {
-        let tip = if pinned.is_some() { format!("{} · Pinned, Esc to let go", readout(data, t)) } else { readout(data, t) };
+    if let Some((t, at, at_pin)) = tip_at.filter(|_| !dragging) {
+        let tip = if at_pin { format!("{} · Pinned, click it again to let go", readout(data, t)) } else { readout(data, t) };
         let est = (tip.chars().count() as f32 * 5.5 + 22.0).min(w - 8.0);
         let tx = at.clamp(90.0, (w - 90.0).max(90.0));
         let lx = (tx - est / 2.0).clamp(4.0, (w - est - 4.0).max(4.0));
@@ -359,12 +365,11 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
     layer
 }
 
-/// The process list starts at its top for each new time.
-const PROCESS_SCROLL: &str = "history-process-scroll";
-
-fn on_chart_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
+fn on_chart_drag(s: &mut AppState, d: &mut Drag) {
     let Some(data) = s.hist.data.as_ref().filter(|d| !d.points.is_empty()) else { return };
     let t = time_at(data, d.x, d.w, d.h);
+    // How far a few points are in time: a click that close to the pinned time lets go of it.
+    let near = (time_at(data, d.x + 6.0, d.w, d.h) - t).abs().max((time_at(data, d.x - 6.0, d.w, d.h) - t).abs());
     match d.phase {
         Phase::Down => {
             s.hist.drag = Some(crate::ui::history_state::ChartDrag { start_ms: t, current_ms: t, start_x: d.x, moved: false });
@@ -378,8 +383,8 @@ fn on_chart_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
             let Some(drag) = s.hist.drag.as_mut() else { return };
             drag.current_ms = t;
             drag.moved = drag.moved || (d.x - drag.start_x).abs() > 5.0;
-            if !drag.moved && !pinned && s.inspect_history_time(t) {
-                tx.scroll_to_y(PROCESS_SCROLL, 0.0);
+            if !drag.moved && !pinned {
+                s.inspect_history_time(t);
             }
         }
         Phase::Up => {
@@ -390,8 +395,8 @@ fn on_chart_drag(s: &mut AppState, d: &mut Drag, tx: &mut Tx) {
             }
             if drag.moved && (drag.start_ms - t).abs() >= 1000 {
                 s.zoom_history(drag.start_ms, t);
-            } else if s.click_history_time(t) {
-                tx.scroll_to_y(PROCESS_SCROLL, 0.0);
+            } else {
+                s.click_history_time(t, near);
             }
         }
     }
@@ -429,8 +434,8 @@ fn chart_area(s: &AppState, p: Palette) -> El {
     };
     base.cursor(Cursor::Crosshair)
         .child(chart(s, data, w, h, p))
-        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| on_chart_drag(s, d, tx))
-        .on_pointer_move_local(|s: &mut AppState, e, tx: &mut Tx| {
+        .on_drag(|s: &mut AppState, d: &mut Drag, _: &mut Tx| on_chart_drag(s, d))
+        .on_pointer_move_local(|s: &mut AppState, e, _| {
             if s.hist.drag.is_some() || e.pressing {
                 return;
             }
@@ -439,8 +444,8 @@ fn chart_area(s: &AppState, p: Palette) -> El {
             s.hist.hover = Some(t);
             s.hist.hover_x = e.x;
             // A pinned time stays put while the pointer moves.
-            if !s.hist.pinned && s.inspect_history_time(t) {
-                tx.scroll_to_y(PROCESS_SCROLL, 0.0);
+            if !s.hist.pinned {
+                s.inspect_history_time(t);
             }
         })
         .on_hover_change(|s: &mut AppState, inside, _| {
@@ -448,19 +453,13 @@ fn chart_area(s: &AppState, p: Palette) -> El {
                 s.hist.hover = None;
             }
         })
-        .on_key(|s: &mut AppState, ev: &rune::KeyEvent, tx: &mut Tx| match ev.key {
-            Key::Left | Key::Right | Key::Home | Key::End => {
-                let stepped = s.step_history(&ev.key);
-                if stepped {
-                    tx.scroll_to_y(PROCESS_SCROLL, 0.0);
-                }
-                stepped
-            }
+        .on_key(|s: &mut AppState, ev: &rune::KeyEvent, _| match ev.key {
+            Key::Left | Key::Right | Key::Home | Key::End => s.step_history(&ev.key),
             _ => false,
         })
 }
 
-fn process_rows(processes: &[HistProcess], p: Palette) -> El {
+fn process_rows(stamp: i64, processes: &[HistProcess], p: Palette) -> El {
     let rows = Rc::new(processes.to_vec());
     let keys = rows.clone();
     let version: u64 = rows.iter().fold(rows.len() as u64, |h, r| h.wrapping_mul(31).wrapping_add(r.pid as u64 ^ r.start as u64));
@@ -468,7 +467,7 @@ fn process_rows(processes: &[HistProcess], p: Palette) -> El {
     col().key("history-processes").w_full().growth(GrowthSpec::default()).virtual_rows_version(version).virtual_rows(
         rows.len(),
         58.0,
-        move |_: &AppState, i| Cow::Owned(format!("hp{}:{}", keys[i].pid, keys[i].start)),
+        move |_: &AppState, i| Cow::Owned(format!("hp{}:{}:{}", stamp, keys[i].pid, keys[i].start)),
         move |s: &AppState, i| {
             let p = s.current_palette();
             let pr = &rows[i];
@@ -497,6 +496,12 @@ fn process_rows(processes: &[HistProcess], p: Palette) -> El {
 fn processes_panel(s: &AppState, p: Palette) -> El {
     let hint = |t: &str| text(t.to_string()).font(fs(11.5)).color(p.text_faint).w_full().wrap();
     let mut body = col().w_full().px(14.0).py(12.0).gap(8.0);
+    // Each snapshot gets its own scroll viewport, so another time starts at the top of its list
+    // instead of where the last list was scrolled to.
+    let scroll_key = match &s.hist.processes {
+        ProcessPanel::Snapshot { time_ms, .. } => format!("history-process-scroll-{time_ms}"),
+        _ => "history-process-scroll".to_string(),
+    };
     match &s.hist.processes {
         ProcessPanel::Hint => body = body.child(hint(PROCESS_HINT).key("history-process-time")),
         ProcessPanel::Loading => body = body.child(hint("Finding the nearest process snapshot…").key("history-process-time")),
@@ -506,11 +511,12 @@ fn processes_panel(s: &AppState, p: Palette) -> El {
                 .child(hint("Hover over a recorded sample to find its nearest snapshot."))
         }
         ProcessPanel::Snapshot { time_ms, processes } => {
-            body = body.child(hint(&format!("Nearest snapshot: {}", date_time_label(*time_ms))).key("history-process-time"));
+            let pin = if s.hist.pinned { " · pinned" } else { "" };
+            body = body.child(hint(&format!("Nearest snapshot: {}{pin}", date_time_label(*time_ms))).key("history-process-time"));
             if processes.is_empty() {
                 body = body.child(hint("The snapshot contains no process details."));
             } else {
-                body = body.child(process_rows(processes, p));
+                body = body.child(process_rows(*time_ms, processes, p));
             }
         }
     }
@@ -533,7 +539,7 @@ fn processes_panel(s: &AppState, p: Palette) -> El {
                 .child(text("Processes").font(fs_bold(12.5)).color(p.text)),
         )
         .child(h_div(p.border))
-        .child(body.key(PROCESS_SCROLL).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
+        .child(body.key(scroll_key).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
 pub fn view_history(s: &AppState, p: Palette) -> El {

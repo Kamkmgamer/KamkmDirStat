@@ -766,19 +766,10 @@ impl AppState {
     }
 
     /// A click on the chart: pins the cursor to that time, so moving the pointer no longer
-    /// changes it. A click on the pinned sample again lets it follow the pointer once more.
-    pub fn click_history_time(&mut self, ms: i64) -> bool {
-        if self.hist.pinned {
-            let same = self.hist.data.as_ref().is_some_and(|d| {
-                let pinned = self.hist.cursor.and_then(|c| nearest_point(&d.points, c));
-                pinned.is_some() && pinned == nearest_point(&d.points, ms)
-            });
-            if same {
-                self.hist.pinned = false;
-                return false;
-            }
-        }
-        self.hist.pinned = true;
+    /// changes it. A click within `near` ms of the pinned time lets it follow the pointer again.
+    pub fn click_history_time(&mut self, ms: i64, near: i64) -> bool {
+        let same = self.hist.pinned && self.hist.cursor.is_some_and(|c| (c - ms).abs() <= near);
+        self.hist.pinned = !same;
         self.inspect_history_time(ms)
     }
 
@@ -1231,21 +1222,21 @@ mod tests {
         s.load_history();
         let d = s.hist.data.clone().unwrap();
         let (a, b) = (secs_to_ms(d.points[3].time), secs_to_ms(d.points[d.points.len() - 4].time));
-        assert!(s.click_history_time(a), "a new sample starts the process list at its top");
+        assert!(!s.hist.pinned, "hovering alone pins nothing");
+        s.click_history_time(a, 1000);
         assert!(s.hist.pinned);
         assert_eq!(s.hist.cursor, Some(a));
-        // Another click moves the pin; one on the pinned sample lets go.
-        assert!(s.click_history_time(b));
+        // A click elsewhere moves the pin; one on the pinned time lets go.
+        s.click_history_time(b, 1000);
         assert!(s.hist.pinned);
         assert_eq!(s.hist.cursor, Some(b));
-        assert!(!s.click_history_time(b));
+        s.click_history_time(b + 500, 1000);
         assert!(!s.hist.pinned);
-        assert_eq!(s.hist.cursor, Some(b), "letting go keeps the time until the pointer moves");
-        s.click_history_time(a);
+        s.click_history_time(a, 1000);
         let esc = rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() };
         assert!(crate::ui::shortcuts::history(&mut s, &esc));
         assert!(!s.hist.pinned);
-        s.click_history_time(a);
+        s.click_history_time(a, 1000);
         s.set_history_range(900);
         assert!(!s.hist.pinned);
     }
