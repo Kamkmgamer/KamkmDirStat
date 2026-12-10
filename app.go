@@ -92,6 +92,7 @@ func runWindow(w window, settings json.RawMessage, extra map[string]interface{})
 	defer cancelOpen()
 	defer cancelCleanup()
 	w.SetTitle(windowTitle)
+	go resumeDetached()
 	if err := bindAll(w, extra); err != nil {
 		return err
 	}

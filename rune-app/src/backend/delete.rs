@@ -142,7 +142,7 @@ pub fn delete_with(job: &DeleteJob, permanent: bool, progress: &DeleteProgress, 
         let mut res = check_removable_path(&job.roots, &it.path).map(|_| 0u64);
         if res.is_ok() {
             res = if permanent {
-                let (freed, r) = remove_tree(&it.path, it.size, &never);
+                let (freed, r) = remove_tree(&it.path, it.size, &never, env.detach);
                 r.map(|_| freed)
             } else {
                 match (env.trash)(&it.path) {
