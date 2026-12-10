@@ -8,7 +8,7 @@ function themeCard(theme){
   w.innerHTML='<i class="w-top"></i><i class="w-side"></i><i class="w-row" style="top:17px"></i><i class="w-row" style="top:24px;width:12%"></i><i class="w-row" style="top:31px"></i><i class="w-btn"></i><i class="w-panel"><i class="w-text"></i><svg viewBox="0 0 100 24" preserveAspectRatio="none"><path d="M0 19 14 14 26 17 40 8 54 12 68 4 82 9 100 6" fill="none" stroke="var(--w-chart)" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg></i>';
   const name=el('span','theme-name');name.append(el('span','',theme.label));if(TH.isCustom(theme.id))name.append(el('small','','Custom'));
   b.append(w,name);
-  b.onclick=()=>{closePanes();TH.setTheme(theme.id);renderThemes()};
+  b.onclick=()=>revealChange(()=>{closePanes();TH.setTheme(theme.id);renderThemes()});
   return b;
 }
 function renderThemes(){
@@ -31,7 +31,7 @@ function closePanes(){
 }
 $('openAppearance').onclick=openAppearance;$('appearanceClose').onclick=closeAppearance;
 $('appearance').onclick=e=>{if(e.target===$('appearance'))closeAppearance()};
-if(TH)for(const r of document.querySelectorAll('input[name=mode]'))r.onchange=()=>{TH.setMode(r.value);if(editing)TH.preview(draftTheme());renderThemes()};
+if(TH)for(const r of document.querySelectorAll('input[name=mode]'))r.onchange=()=>revealChange(()=>{TH.setMode(r.value);if(editing)TH.preview(draftTheme());renderThemes()});
 // One accent serves both appearances; it is lightened for dark and darkened for light only as far
 // as buttons and links need.
 function accentFor(value,ap){
@@ -65,7 +65,7 @@ $('themeEditor').onsubmit=e=>{
   e.preventDefault();
   const bad=['Accent','Light','Dark'].find(n=>!TH.parseColor($('ed'+n+'Hex').value));
   if(bad){$('editorMsg').textContent='Enter colours as hex, such as #3b82f6, or another CSS colour.';$('editorMsg').className='msg error';$('ed'+bad+'Hex').focus();return}
-  try{const saved=TH.save(draftTheme(),editing&&editing.id||undefined);editing=null;TH.setTheme(saved.id);closePanes();renderThemes()}
+  try{const saved=TH.save(draftTheme(),editing&&editing.id||undefined);editing=null;revealChange(()=>{TH.setTheme(saved.id);closePanes();renderThemes()})}
   catch(err){$('editorMsg').textContent=err.message;$('editorMsg').className='msg error'}
 };
 $('themeDelete').onclick=async()=>{
@@ -89,7 +89,7 @@ $('themeImport').onclick=()=>filePane(false);$('themeExport').onclick=()=>filePa
 $('fileBrowse').onclick=()=>$('fileOpen').click();
 $('fileOpen').onchange=()=>{const f=$('fileOpen').files[0];if(!f)return;if(f.size>262144){fileMessage('That file is too large to be a theme.',true);return}f.text().then(t=>{$('fileText').value=t;fileMessage(f.name)}).catch(e=>fileMessage(String(e),true));$('fileOpen').value=''};
 $('fileImport').onclick=()=>{
-  try{const theme=TH.parseFile($('fileText').value),saved=TH.save(theme);TH.setTheme(saved.id);closePanes();renderThemes()}
+  try{const theme=TH.parseFile($('fileText').value),saved=TH.save(theme);revealChange(()=>{TH.setTheme(saved.id);closePanes();renderThemes()})}
   catch(err){fileMessage(err.message,true)}
 };
 $('fileCopy').onclick=async()=>{
