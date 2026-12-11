@@ -9,6 +9,7 @@ pub mod history_view;
 pub mod icons;
 pub mod menus;
 pub mod results;
+pub mod reveal;
 pub mod server_state;
 pub mod server_view;
 #[cfg(test)]
@@ -48,13 +49,16 @@ pub fn v_div(c: Color) -> El {
     el().w(1.0).h_full().fill(c)
 }
 
-/// The app's `AppSpec::poll` hook: starts a search when the search box's text changed.
-pub fn poll(s: &mut AppState, _t: f64, _tx: &mut rune::Tx) -> bool {
-    storage_state::poll(s)
+/// The app's `AppSpec::poll` hook: starts a search when the search box's text changed, and
+/// steps a look change's circle.
+pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
+    let revealed = reveal::poll(s, t, tx);
+    storage_state::poll(s) | revealed
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     s.last_system_dark.set(cx.system_dark());
+    reveal::observe(s, cx);
     let p = s.palette(cx.system_dark());
     // The minimize, maximize and close buttons Rune draws over the titlebar take the app theme's
     // ink: left to Rune they follow Windows' own light or dark setting, which a light theme on a
@@ -120,6 +124,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     for layer in popup_fallback(s, p) {
         root = root.child(layer);
+    }
+    // Over everything: the old look while the new one opens as a circle.
+    if let Some(reveal) = reveal::overlay(s) {
+        root = root.child(reveal);
     }
 
     root

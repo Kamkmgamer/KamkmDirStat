@@ -388,7 +388,13 @@ fn main() {
         backend::detach::resume();
     }
     let ready_handle = handle.clone();
-    app.init(move || AppState::new(Some(handle)))
+    app.init(move || {
+        let mut s = AppState::new(Some(handle));
+        // A look change opens as a circle where the window can picture its old look; headless
+        // runs keep changes instant unless KAMKM_REVEAL=1 asks for it.
+        s.reveal.enabled = windowed || std::env::var("KAMKM_REVEAL").is_ok_and(|v| v == "1");
+        s
+    })
         .on_ready(move |_| {
             let h = ready_handle.clone();
             h.update(|s, _| {

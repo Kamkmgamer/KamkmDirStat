@@ -3,7 +3,8 @@
 
 use crate::theme::{self, ThemeDef};
 use crate::ui::state::{AppState, ConfirmAction};
-use rune::TextEdit;
+use crate::ui::reveal;
+use rune::{TextEdit, Tx};
 use std::collections::BTreeMap;
 
 /// The pane open under the theme grid.
@@ -183,7 +184,11 @@ impl AppState {
         self.after_theme_change();
     }
 
-    pub fn save_draft_theme(&mut self) {
+    /// Saves the editor's theme and switches to it, the new look opening from the press.
+    pub fn save_draft_theme(&mut self, tx: &mut Tx) {
+        if self.reveal.waiting() {
+            return; // Saved already; the switch waits for its picture of the old look.
+        }
         let bad = ColorField::ALL.into_iter().find(|f| self.theme_draft.hex(*f).is_none());
         if let Some(f) = bad {
             self.theme_draft.msg = Some(format!(
@@ -202,14 +207,17 @@ impl AppState {
         };
         let draft = self.draft_theme();
         match self.save_custom_theme(draft, replace) {
-            Ok(id) => {
-                self.settings.theme = id;
-                self.save_prefs();
-                self.close_theme_panes();
-                self.after_theme_change();
-            }
+            Ok(id) => reveal::change(self, tx, move |s| s.switch_to_saved_theme(id)),
             Err(e) => self.theme_draft.msg = Some(e),
         }
+    }
+
+    /// Switches to a theme just saved or imported, closing the pane it came from.
+    fn switch_to_saved_theme(&mut self, id: String) {
+        self.settings.theme = id;
+        self.save_prefs();
+        self.close_theme_panes();
+        self.after_theme_change();
     }
 
     fn unique_theme_id(&self, id: &str) -> String {
@@ -282,16 +290,15 @@ impl AppState {
         self.theme_file_msg = Some(PaneMsg { text: text.into(), error });
     }
 
-    /// Imports the pasted or opened theme file and switches to it.
-    pub fn import_theme_text(&mut self) {
+    /// Imports the pasted or opened theme file and switches to it, the new look opening from
+    /// the press.
+    pub fn import_theme_text(&mut self, tx: &mut Tx) {
+        if self.reveal.waiting() {
+            return; // Imported already; the switch waits for its picture of the old look.
+        }
         match theme::parse_theme_file(&self.theme_file_edit.text) {
             Ok(t) => match self.save_custom_theme(t, None) {
-                Ok(id) => {
-                    self.settings.theme = id;
-                    self.save_prefs();
-                    self.close_theme_panes();
-                    self.after_theme_change();
-                }
+                Ok(id) => reveal::change(self, tx, move |s| s.switch_to_saved_theme(id)),
                 Err(e) => self.theme_file_message(e, true),
             },
             Err(e) => self.theme_file_message(e, true),

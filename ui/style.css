@@ -621,3 +621,10 @@ body.resizing-card,body.resizing-card *{cursor:var(--resize-cursor,nwse-resize)!
 
 @media (max-width:900px){:root{--side:264px}.side-inner{padding:14px}.listing col.c-share{width:120px}.share .bar{width:44px}.keys,.brand h1{display:none}.setting{flex-direction:column;align-items:stretch}.setting .seg{width:auto}.color-grid{grid-template-columns:1fr}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition:none!important}}
+/* Look changes (transition.js): the new look opens as a circle from the press, a ring on its edge. */
+:root[data-view-transition=reveal]::view-transition-old(root),:root[data-view-transition=reveal]::view-transition-new(root){animation:none;mix-blend-mode:normal}
+:root[data-view-transition=reveal]::view-transition-new(root){z-index:1}
+.view-transition-ring{position:fixed;left:var(--ring-x);top:var(--ring-y);width:calc(2*var(--ring-r));height:calc(2*var(--ring-r));margin:calc(-1*var(--ring-r)) 0 0 calc(-1*var(--ring-r));border-radius:50%;box-shadow:0 0 0 2px rgb(255 255 255/70%);pointer-events:none;z-index:2147483647;view-transition-name:kd-reveal-ring;animation:view-transition-ring 460ms cubic-bezier(.22,1,.36,1) both}
+@keyframes view-transition-ring{from{transform:scale(0);opacity:1}to{transform:scale(1);opacity:0}}
+::view-transition-group(kd-reveal-ring){z-index:2;animation:none}
+::view-transition-new(kd-reveal-ring){animation:none}

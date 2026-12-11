@@ -114,6 +114,8 @@ pub struct AppState {
     /// The system appearance the last frame was drawn with, so event handlers can redraw
     /// the treemap in the palette that is on screen.
     pub last_system_dark: std::cell::Cell<bool>,
+    /// A look change opening as a circle from the press (see `reveal`).
+    pub reveal: crate::ui::reveal::Reveal,
     pub settings: Settings,
     pub themes: Vec<ThemeDef>,
     pub active_tab: ViewTab,
@@ -208,6 +210,7 @@ impl AppState {
             history_refreshed_ms: chrono::Utc::now().timestamp_millis(),
             popup_request: None,
             last_system_dark: std::cell::Cell::new(true),
+            reveal: Default::default(),
             handle,
             settings,
             themes,

@@ -5,7 +5,7 @@
 use crate::theme::{self, AppearanceMode, Palette};
 use crate::ui::state::{AppState, ConfirmAction};
 use crate::ui::theme_edit::{ColorField, ThemePane};
-use crate::ui::{fs, fs_bold, fs_medium, h_div, icons};
+use crate::ui::{fs, fs_bold, fs_medium, h_div, icons, reveal};
 use rune::{Color, El, FileDialogOptions, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, text, text_input};
 use rune_kit::{ColorPicker, Hsv, Kit, PaletteFocus, PaletteSeed};
 
@@ -186,7 +186,7 @@ fn theme_editor(s: &AppState, editing: bool, p: Palette) -> El {
         .placeholder("My theme", p.text_faint)
         .color(p.text)
         .on_edit(|s: &mut AppState| &mut s.theme_draft.name)
-        .on_submit(|s: &mut AppState, _| s.save_draft_theme());
+        .on_submit(|s: &mut AppState, tx: &mut Tx| s.save_draft_theme(tx));
 
     let mut colors = row().w_full().gap(10.0);
     for f in ColorField::ALL {
@@ -218,7 +218,7 @@ fn theme_editor(s: &AppState, editing: bool, p: Palette) -> El {
             .w_full()
             .color(if valid.is_some() { p.text } else { p.error_fg })
             .on_edit(move |s: &mut AppState| s.theme_draft.field_mut(f))
-            .on_submit(|s: &mut AppState, _| s.save_draft_theme());
+            .on_submit(|s: &mut AppState, tx: &mut Tx| s.save_draft_theme(tx));
         let mut hex_box = field_box(hex_input, p).grow(1.0).min_w(0.0);
         if valid.is_none() {
             hex_box = hex_box.border(1.0, p.error);
@@ -307,7 +307,7 @@ fn theme_editor(s: &AppState, editing: bool, p: Palette) -> El {
                 )
                 .child(
                     button("theme-save", if editing { "Save changes" } else { "Save theme" }, None, Btn::Primary, false, true, p)
-                        .on_press(|s: &mut AppState| s.save_draft_theme()),
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.save_draft_theme(tx)),
                 ),
         )
 }
@@ -385,9 +385,9 @@ fn theme_file_pane(s: &AppState, export: Option<&str>, p: Palette) -> El {
     foot = foot.child(button("theme-file-close", "Close", None, Btn::Normal, false, true, p).on_press(|s: &mut AppState| s.close_theme_panes()));
     if export.is_none() {
         let can = !s.theme_file_edit.text.trim().is_empty();
-        foot = foot.child(button("theme-import-go", "Import", None, Btn::Primary, false, can, p).on_press(move |s: &mut AppState| {
+        foot = foot.child(button("theme-import-go", "Import", None, Btn::Primary, false, can, p).on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
             if !s.theme_file_edit.text.trim().is_empty() {
-                s.import_theme_text();
+                s.import_theme_text(tx);
             }
         }));
     }
@@ -427,10 +427,17 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
             .gap(7.0)
             .center()
             .radius(6.0)
-            .on_press(move |s: &mut AppState| {
-                s.settings.mode = m;
-                s.save_prefs();
-                s.after_theme_change();
+            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                let set = move |s: &mut AppState| {
+                    s.settings.mode = m;
+                    s.save_prefs();
+                    s.after_theme_change();
+                };
+                if s.settings.mode == m {
+                    set(s);
+                } else {
+                    reveal::change(s, tx, set);
+                }
             })
             .child(icon)
             .child(
@@ -509,11 +516,22 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
             .fill(p.surface)
             .border(if active { 2.0 } else { 1.0 }, if active { p.accent_text } else { p.border })
             .hover_border(if active { p.accent_text } else { p.border_strong })
-            .on_press(move |s: &mut AppState| {
-                s.close_theme_panes();
-                s.settings.theme = tid.clone();
-                s.save_prefs();
-                s.after_theme_change();
+            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                let tid = tid.clone();
+                // The active card changes the look only by closing a pane (the editor previews
+                // its draft in the window).
+                let same = s.settings.theme == tid && s.theme_pane == ThemePane::None;
+                let set = move |s: &mut AppState| {
+                    s.close_theme_panes();
+                    s.settings.theme = tid;
+                    s.save_prefs();
+                    s.after_theme_change();
+                };
+                if same {
+                    set(s);
+                } else {
+                    reveal::change(s, tx, set);
+                }
             })
             .child(wireframe(&pal, wire_w, 66.0))
             .child(name_row);
