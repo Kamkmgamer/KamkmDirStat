@@ -412,7 +412,7 @@ func TestCleanupRemovesFolderLinksNotTheirTargets(t *testing.T) {
 	if err := makeDirLink(other, filepath.Join(nm, "linked")); err != nil {
 		t.Skipf("cannot make a link here: %v", err)
 	}
-	if _, err := clearTarget(context.Background(), []string{root}, cleanTarget{kind: removePath, path: nm, size: 5}); err != nil {
+	if _, err := clearTarget(context.Background(), []string{root}, cleanTarget{kind: removePath, path: nm, size: 5}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(other, "keep.txt")); err != nil {
@@ -447,14 +447,32 @@ func TestWorktreeRemovedWithGit(t *testing.T) {
 	old := worktreeBusy
 	defer func() { worktreeBusy = old }()
 	worktreeBusy = func(context.Context, string) string { return "" }
-	if _, err := clearTarget(context.Background(), []string{root}, cleanTarget{kind: removeWorktree, path: wt, size: 3}); err != nil {
+	if _, err := clearTarget(context.Background(), []string{root}, cleanTarget{kind: removeWorktree, path: wt, size: 3}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(wt); err == nil {
 		t.Fatal("worktree folder is still there")
 	}
-	// The branch stays.
+	// The branch stays, and git no longer lists the worktree.
 	git(repo, "rev-parse", "--verify", "feature")
+	out, err := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain").Output()
+	if err != nil || strings.Count(string(out), "worktree ") != 1 {
+		t.Fatalf("worktree list: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".git", "worktrees", "wt")); err == nil {
+		t.Fatal("the repository's record of the worktree is still there")
+	}
+
+	// A locked worktree is left to git, which refuses it.
+	wt2 := filepath.Join(root, ".t3", "worktrees", "repo", "wt2")
+	git(repo, "worktree", "add", "-q", "-b", "other", wt2)
+	git(repo, "worktree", "lock", wt2)
+	if _, err := clearTarget(context.Background(), []string{root}, cleanTarget{kind: removeWorktree, path: wt2, size: 3}, nil); err == nil {
+		t.Fatal("a locked worktree was removed")
+	}
+	if _, err := os.Stat(filepath.Join(wt2, "a.txt")); err != nil {
+		t.Fatal("the locked worktree lost its files")
+	}
 }
 
 func TestOrphanedWorktree(t *testing.T) {

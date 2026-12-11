@@ -57,7 +57,7 @@ In a finished scan of this PC, right-click a file or folder for **Move to Recycl
 - Package caches (npm, pnpm, Yarn, bun, Go, Cargo, uv, pip, Gradle, Maven, NuGet, Deno, Composer, pub, Homebrew, CocoaPods, Electron), build and editor caches (Go, Bazel, ccache, sccache, JetBrains, VS Code, TypeScript), Xcode data and Android emulators that are not running, browser caches and browsers downloaded for tests, and downloaded AI models (Hugging Face, Ollama, LM Studio, PyTorch)
 - Temporary files, crash dumps, installers in Downloads unchanged for 30 days, Docker's build cache and unused images (never volumes or containers), and the Recycle Bin
 
-Caches are looked for in your user folder, so scan the drive or folder that holds it to see them. Choose items, or **Recommended** for everything without a warning, then **Clear**. Cleared items are deleted permanently rather than moved to the Recycle Bin, since that would free nothing. Expand an item to see each folder and show it in Explorer.
+Caches are looked for in your user folder, so scan the drive or folder that holds it to see them. Choose items, or **Recommended** for everything without a warning, then **Clear**. Cleared items are deleted permanently rather than moved to the Recycle Bin, since that would free nothing. A folder nothing has open is renamed to `.kamkm-deleting-…` beside where it was and deleted in the background, so clearing, or deleting a folder permanently, finishes at once even with hundreds of thousands of files; the space comes free as the files go, and deleting carries on the next time the app starts if it was closed first. Expand an item to see each folder and show it in Explorer.
 
 ### Searching every drive (Windows)
 

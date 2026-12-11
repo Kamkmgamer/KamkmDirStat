@@ -68,7 +68,7 @@ func startDelete(req DeleteRequest) (int, error) {
 		s := DeleteStatus{Seq: seq, Name: it.name, Path: it.path, Permanent: req.Permanent, Size: it.size}
 		var err error
 		if req.Permanent {
-			s.Freed, err = removeTree(context.Background(), cleanTarget{kind: removePath, path: it.path, size: it.size})
+			s.Freed, err = removeTree(context.Background(), cleanTarget{kind: removePath, path: it.path, size: it.size}, nil)
 		} else if err = trash(it.path); err == nil {
 			s.Freed = it.size
 		}

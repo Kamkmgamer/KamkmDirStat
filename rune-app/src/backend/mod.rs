@@ -1,6 +1,7 @@
 pub mod cleanup;
 pub mod cleanup_rules;
 pub mod delete;
+pub mod detach;
 pub mod drives;
 pub mod driveindex;
 pub mod fslist;

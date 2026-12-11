@@ -505,6 +505,9 @@ pub struct CleanupEnv {
     pub open_docker_app: Arc<dyn Fn() -> bool + Send + Sync>,
     /// How often to ask Docker whether it answers yet while it starts.
     pub docker_poll: Duration,
+    /// Whether folders deleted for good are moved aside and deleted in the background (see
+    /// [`crate::backend::detach`]). Off in tests unless they test it.
+    pub detach: bool,
 }
 
 impl CleanupEnv {
@@ -518,6 +521,7 @@ impl CleanupEnv {
             trash: Arc::new(platform::move_to_trash),
             open_docker_app: Arc::new(crate::backend::cleanup_rules::open_docker_app),
             docker_poll: Duration::from_secs(3),
+            detach: !cfg!(test),
         }
     }
 
@@ -982,38 +986,24 @@ pub(crate) fn clear_target(roots: &[String], t: &CleanTarget, env: &CleanupEnv, 
         return (0, Err(e));
     }
     match t.kind {
-        TargetKind::RemoveWorktree => {
-            let why = env.worktree_busy(&t.path, cancel);
-            if !why.is_empty() {
-                return (0, Err(format!("{} was left alone: it is now {why}.", t.path)));
-            }
-            let git_dir = match worktree_git_dir(&t.path) {
-                Ok(g) => g,
-                Err(e) => return (0, Err(format!("{}: {e}", t.path))),
-            };
-            // Run git from the main repository, not from inside the folder it removes.
-            let common = dir_of(&dir_of(&git_dir));
-            let args: Vec<String> =
-                ["--git-dir", &common, "worktree", "remove", &t.path].iter().map(|s| s.to_string()).collect();
-            let git = env.runner.look_path("git").unwrap_or_else(|| "git".into());
-            match env.runner.run(&git, &args, Duration::from_secs(10 * 60), cancel) {
-                Ok(o) if o.success => (t.size, Ok(())),
-                Ok(o) => (size_gone(&t.path, t.size), Err(format!("{}: {}", t.path, o.first_line()))),
-                Err(e) => (size_gone(&t.path, t.size), Err(format!("{}: {e}", t.path))),
-            }
-        }
+        TargetKind::RemoveWorktree => remove_worktree(t, env, cancel),
         TargetKind::RunCommand => {
-            // The tool's own command knows its cache best; whatever it leaves is removed after.
+            // Removing it directly is much faster than the tool's own command. When something
+            // is left, the command may know better, and whatever it leaves is removed after.
+            let (freed, res) = remove_tree(&t.path, t.size, cancel, env.detach);
+            if res.is_ok() || cancel.load(Ordering::Relaxed) {
+                return (freed, res);
+            }
             if let Some(p) = env.runner.look_path(&t.program) {
                 let _ = env.runner.run(&p, &t.args, Duration::from_secs(30 * 60), cancel);
             }
             if !exists_no_follow(&t.path) {
                 return (t.size, Ok(()));
             }
-            remove_tree(&t.path, t.size, cancel)
+            remove_tree(&t.path, t.size, cancel, false)
         }
         TargetKind::RemoveAvd => {
-            let (freed, res) = remove_tree(&t.path, t.size, cancel);
+            let (freed, res) = remove_tree(&t.path, t.size, cancel, env.detach);
             if res.is_ok() {
                 let ini = match Path::new(&t.path).extension() {
                     Some(ext) => format!("{}.ini", &t.path[..t.path.len() - ext.len() - 1]),
@@ -1053,14 +1043,81 @@ pub(crate) fn clear_target(roots: &[String], t: &CleanTarget, env: &CleanupEnv, 
             }
             (freed, Ok(()))
         }
-        TargetKind::RemovePath | TargetKind::RunDocker => remove_tree(&t.path, t.size, cancel),
+        TargetKind::RemovePath | TargetKind::RunDocker => remove_tree(&t.path, t.size, cancel, env.detach),
     }
 }
 
-/// Removes a file or folder for good and returns the bytes it freed.
-pub(crate) fn remove_tree(path: &str, size: u64, cancel: &AtomicBool) -> (u64, Result<(), String>) {
+/// Removes a git worktree that git status found clean. `git worktree remove` deletes the
+/// folder file by file, which takes minutes with dependencies and build output inside, so the
+/// folder is removed here and then the repository's record of it, as git does. git itself
+/// still removes worktrees that are locked or hold submodules, as it checks those.
+fn remove_worktree(t: &CleanTarget, env: &CleanupEnv, cancel: &AtomicBool) -> (u64, Result<(), String>) {
+    let why = env.worktree_busy(&t.path, cancel);
+    if !why.is_empty() {
+        return (0, Err(format!("{} was left alone: it is now {why}.", t.path)));
+    }
+    let git_dir = match worktree_git_dir(&t.path) {
+        Ok(g) => g,
+        Err(e) => return (0, Err(format!("{}: {e}", t.path))),
+    };
+    if !exists_no_follow(&git_dir) {
+        // Orphaned: the repository no longer knows it.
+        return remove_tree(&t.path, t.size, cancel, env.detach);
+    }
+    let locked = exists_no_follow(&join_path(&git_dir, "locked"));
+    let submodules = exists_no_follow(&join_path(&t.path, ".gitmodules"));
+    if locked || submodules || !own_worktree_record(&git_dir, &t.path) {
+        // Run git from the main repository, not from inside the folder it removes.
+        let common = dir_of(&dir_of(&git_dir));
+        let args: Vec<String> = ["--git-dir", &common, "worktree", "remove", &t.path].iter().map(|s| s.to_string()).collect();
+        let git = env.runner.look_path("git").unwrap_or_else(|| "git".into());
+        return match env.runner.run(&git, &args, Duration::from_secs(10 * 60), cancel) {
+            Ok(o) if o.success => (t.size, Ok(())),
+            Ok(o) => (size_gone(&t.path, t.size), Err(format!("{}: {}", t.path, o.first_line()))),
+            Err(e) => (size_gone(&t.path, t.size), Err(format!("{}: {e}", t.path))),
+        };
+    }
+    let (freed, res) = remove_tree(&t.path, t.size, cancel, env.detach);
+    if res.is_err() {
+        return (freed, res);
+    }
+    // The record is a few small files in the repository's worktrees folder.
+    match remove_all(Path::new(&git_dir)) {
+        Ok(()) => (freed, Ok(())),
+        Err((p, e)) => (
+            freed,
+            Err(format!("{} was removed, but git still lists it: {} could not be removed ({}).", t.path, p.display(), os_error_text(&e))),
+        ),
+    }
+}
+
+/// Whether `git_dir` is a repository's record of the worktree at `dir`: a folder in its
+/// worktrees folder that points back at `dir`. Only such a folder is removed.
+fn own_worktree_record(git_dir: &str, dir: &str) -> bool {
+    let worktrees = dir_of(git_dir);
+    if !Path::new(&worktrees).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("worktrees")) {
+        return false;
+    }
+    if !exists_no_follow(&join_path(&dir_of(&worktrees), "HEAD")) {
+        return false;
+    }
+    let Ok(back) = fs::read_to_string(join_path(git_dir, "gitdir")) else {
+        return false;
+    };
+    let back = back.trim();
+    let back = if is_abs(back) { clean_path(back) } else { join_path(git_dir, back) };
+    same_path(&back, &join_path(dir, ".git"))
+}
+
+/// Removes a file or folder for good and returns the bytes it freed. With `detach`, a folder
+/// is moved aside and deleted in the background when it can be (see
+/// [`crate::backend::detach`]).
+pub(crate) fn remove_tree(path: &str, size: u64, cancel: &AtomicBool, detach: bool) -> (u64, Result<(), String>) {
     if cancel.load(Ordering::Relaxed) {
         return (0, Err("Stopped.".into()));
+    }
+    if detach && crate::backend::detach::remove_detached(Path::new(path)) {
+        return (size, Ok(()));
     }
     match remove_all_or_stop(Path::new(path), cancel) {
         Ok(()) => (size, Ok(())),
@@ -1383,6 +1440,7 @@ mod tests {
             trash: Arc::new(|p| remove_all(Path::new(p)).map_err(|(_, e)| e.to_string())),
             open_docker_app: Arc::new(|| false),
             docker_poll: Duration::from_millis(1),
+            detach: false,
         };
         (dir, root, home, env)
     }
@@ -1725,8 +1783,37 @@ mod tests {
         let (_, res) = clear_target(&[root.clone()], &t, &env, &AtomicBool::new(false));
         res.unwrap();
         assert!(!exists_no_follow(&wt), "worktree folder is still there");
-        // The branch stays.
+        // The branch stays, and git no longer lists the worktree.
         git(&repo, &["rev-parse", "--verify", "feature"]);
+        let out = Command::new("git").args(["-C", &repo, "worktree", "list", "--porcelain"]).output().unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+        assert!(!exists_no_follow(&j(&repo, &[".git", "worktrees", "wt"])), "the repository's record is still there");
+
+        // A locked worktree is left to git, which refuses it.
+        let wt2 = j(&root, &[".t3", "worktrees", "repo", "wt2"]);
+        git(&repo, &["worktree", "add", "-q", "-b", "other", &wt2]);
+        git(&repo, &["worktree", "lock", &wt2]);
+        let t = CleanTarget::new(TargetKind::RemoveWorktree, wt2.clone(), 3);
+        let (_, res) = clear_target(&[root.clone()], &t, &env, &AtomicBool::new(false));
+        assert!(res.is_err(), "a locked worktree was removed");
+        assert!(exists_no_follow(&j(&wt2, &["a.txt"])), "the locked worktree lost its files");
+    }
+
+    #[test]
+    fn clearing_moves_folders_aside() {
+        let root = TempDir::new();
+        let nm = root.join(&["p", "node_modules"]);
+        write_sized(&j(&nm, &["pkg", "a.js"]), 5);
+        let mut env = CleanupEnv::system();
+        env.detach = true;
+        let t = CleanTarget::new(TargetKind::RemovePath, nm.clone(), 5);
+        let (freed, res) = clear_target(&[root.str()], &t, &env, &AtomicBool::new(false));
+        res.unwrap();
+        assert_eq!(freed, 5);
+        assert!(!exists_no_follow(&nm));
+        crate::backend::detach::wait();
+        assert_eq!(fs::read_dir(root.join(&["p"])).unwrap().count(), 0, "the folder moved aside is still there");
     }
 
     #[test]

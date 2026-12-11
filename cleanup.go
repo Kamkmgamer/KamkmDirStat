@@ -9,10 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -72,6 +72,9 @@ type cleanSession struct {
 	entries []*cleanEntry
 	tree    *Tree
 	cancel  context.CancelFunc
+	// What the target being cleared has freed so far, as far as its size.
+	progress    atomic.Int64
+	progressCap int64
 }
 
 var cleanState cleanSession
@@ -187,6 +190,9 @@ func cleanupStatus() CleanStatus {
 	defer s.Unlock()
 	st := s.status
 	st.Items = slices.Clone(st.Items)
+	if st.Cleaning {
+		st.Done += min(s.progress.Load(), s.progressCap)
+	}
 	return st
 }
 
@@ -271,15 +277,20 @@ func startCleanup(ids []string) error {
 				}
 				s.Lock()
 				s.status.Current = t.path
+				s.progress.Store(0)
+				s.progressCap = t.size
 				s.Unlock()
-				freed, err := clearTarget(ctx, roots, t)
+				freed, err := clearTarget(ctx, roots, t, &s.progress)
 				tree.forgetCleared(t, freed, err == nil)
 				s.Lock()
 				e.item.Freed += freed
 				s.status.Freed += freed
 				s.status.Done += t.size
+				s.progress.Store(0)
+				s.progressCap = 0
 				if err != nil {
-					if len(e.item.Failed) < 20 {
+					// Stopping is not a failure of the item.
+					if len(e.item.Failed) < 20 && ctx.Err() == nil {
 						e.item.Failed = append(e.item.Failed, err.Error())
 					}
 					t.size = max(0, t.size-freed)
@@ -324,8 +335,9 @@ func (t *Tree) forgetCleared(c cleanTarget, freed int64, whole bool) {
 
 // --- Clearing ---
 
-// clearTarget removes one target and returns the bytes it freed.
-func clearTarget(ctx context.Context, roots []string, t cleanTarget) (int64, error) {
+// clearTarget removes one target and returns the bytes it freed. progress, when not nil,
+// grows as files are removed.
+func clearTarget(ctx context.Context, roots []string, t cleanTarget, progress *atomic.Int64) (int64, error) {
 	switch t.kind {
 	case runDocker:
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
@@ -349,13 +361,66 @@ func clearTarget(ctx context.Context, roots []string, t cleanTarget) (int64, err
 	}
 	switch t.kind {
 	case removeWorktree:
-		if why := worktreeBusy(ctx, t.path); why != "" {
-			return 0, fmt.Errorf("%s was left alone: it is now %s.", t.path, why)
+		return removeWorktreeFolder(ctx, t, progress)
+	case runCommand:
+		// Removing it directly is much faster than the tool's own command. When something
+		// is left, the command may know better, and whatever it leaves is removed after.
+		if freed, err := removeTree(ctx, t, progress); err == nil || ctx.Err() != nil {
+			return freed, err
 		}
-		gitDir, err := worktreeGitDir(t.path)
+		if p, err := exec.LookPath(t.program); err == nil {
+			cmd := exec.CommandContext(ctx, p, t.args...)
+			hideWindow(cmd)
+			cmd.Run()
+		}
+		if _, err := os.Lstat(t.path); err != nil {
+			return t.size, nil
+		}
+		return removeTree(ctx, t, nil)
+	case removeAVD:
+		freed, err := removeTree(ctx, t, progress)
+		if err == nil {
+			os.Remove(strings.TrimSuffix(t.path, filepath.Ext(t.path)) + ".ini")
+		}
+		return freed, err
+	case removeContents, emptyBin:
+		inUse, err := removeAllFast(ctx, t.path, true, progress)
+		freed := sizeGone(t)
+		if ctx.Err() != nil {
+			return freed, ctx.Err()
+		}
+		if inUse > 0 {
+			return freed, fmt.Errorf("%s: %s could not be removed, most likely because programs have them open.", t.path, countText(inUse, "item"))
+		}
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", t.path, err)
+			return freed, fmt.Errorf("%s: %w", t.path, err)
 		}
+		return freed, nil
+	default:
+		return removeTree(ctx, t, progress)
+	}
+}
+
+// removeWorktreeFolder removes a git worktree that git status found clean. git worktree
+// remove deletes the folder file by file, which takes minutes with dependencies and build
+// output inside, so the folder is removed here and then the repository's record of it,
+// as git does. git itself still removes worktrees that are locked or hold submodules, as it
+// checks those.
+func removeWorktreeFolder(ctx context.Context, t cleanTarget, progress *atomic.Int64) (int64, error) {
+	if why := worktreeBusy(ctx, t.path); why != "" {
+		return 0, fmt.Errorf("%s was left alone: it is now %s.", t.path, why)
+	}
+	gitDir, err := worktreeGitDir(t.path)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", t.path, err)
+	}
+	if _, err := os.Stat(gitDir); errors.Is(err, fs.ErrNotExist) {
+		// Orphaned: the repository no longer knows it.
+		return removeTree(ctx, t, progress)
+	}
+	_, lockErr := os.Lstat(filepath.Join(gitDir, "locked"))
+	_, modErr := os.Lstat(filepath.Join(t.path, ".gitmodules"))
+	if lockErr == nil || modErr == nil || !ownWorktreeRecord(gitDir, t.path) {
 		// Run git from the main repository, not from inside the folder it removes.
 		common := filepath.Dir(filepath.Dir(gitDir))
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
@@ -366,75 +431,52 @@ func clearTarget(ctx context.Context, roots []string, t cleanTarget) (int64, err
 			return sizeGone(t), fmt.Errorf("%s: %s", t.path, firstLine(string(out), err))
 		}
 		return t.size, nil
-	case runCommand:
-		// The tool's own command knows its cache best; whatever it leaves is removed after.
-		if p, err := exec.LookPath(t.program); err == nil {
-			cmd := exec.CommandContext(ctx, p, t.args...)
-			hideWindow(cmd)
-			cmd.Run()
-		}
-		if _, err := os.Lstat(t.path); err != nil {
-			return t.size, nil
-		}
-		return removeTree(ctx, t)
-	case removeAVD:
-		freed, err := removeTree(ctx, t)
-		if err == nil {
-			os.Remove(strings.TrimSuffix(t.path, filepath.Ext(t.path)) + ".ini")
-		}
-		return freed, err
-	case removeContents, emptyBin:
-		entries, err := os.ReadDir(t.path)
-		if err != nil {
-			return 0, fmt.Errorf("%s: %w", t.path, err)
-		}
-		inUse := 0
-		for _, e := range entries {
-			if ctx.Err() != nil {
-				break
-			}
-			if removeAll(filepath.Join(t.path, e.Name())) != nil {
-				inUse++
-			}
-		}
-		t.kind = removeContents
-		freed := sizeGone(t)
-		if ctx.Err() != nil {
-			return freed, ctx.Err()
-		}
-		if inUse > 0 {
-			return freed, fmt.Errorf("%s: %s could not be removed, most likely because programs have them open.", t.path, countText(inUse, "item"))
-		}
-		return freed, nil
-	default:
-		return removeTree(ctx, t)
 	}
+	freed, err := removeTree(ctx, t, progress)
+	if err != nil {
+		return freed, err
+	}
+	// The record is a few small files in the repository's worktrees folder.
+	if err := os.RemoveAll(gitDir); err != nil {
+		return freed, fmt.Errorf("%s was removed, but git still lists it: %s", t.path, describeRemoveError(err))
+	}
+	return freed, nil
 }
 
-func removeTree(ctx context.Context, t cleanTarget) (int64, error) {
+// ownWorktreeRecord tells whether gitDir is a repository's record of the worktree at dir:
+// a folder in its worktrees folder that points back at dir. Only such a folder is removed.
+func ownWorktreeRecord(gitDir, dir string) bool {
+	if !strings.EqualFold(filepath.Base(filepath.Dir(gitDir)), "worktrees") {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(gitDir)), "HEAD")); err != nil {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(gitDir, "gitdir"))
+	if err != nil {
+		return false
+	}
+	back := filepath.FromSlash(strings.TrimSpace(string(b)))
+	if !filepath.IsAbs(back) {
+		back = filepath.Join(gitDir, back)
+	}
+	return samePath(back, filepath.Join(dir, ".git"))
+}
+
+func removeTree(ctx context.Context, t cleanTarget, progress *atomic.Int64) (int64, error) {
 	if ctx.Err() != nil {
 		return 0, ctx.Err()
 	}
-	if err := removeAll(t.path); err != nil {
+	if removeDetached(t.path) {
+		return t.size, nil
+	}
+	if _, err := removeAllFast(ctx, t.path, false, progress); err != nil {
+		if ctx.Err() != nil {
+			return sizeGone(t), ctx.Err()
+		}
 		return sizeGone(t), fmt.Errorf("%s: %s", t.path, describeRemoveError(err))
 	}
 	return t.size, nil
-}
-
-// removeAll removes p and everything below it without following links. Folders that are
-// read-only, as in Go's module cache, are made writable first.
-func removeAll(p string) error {
-	err := os.RemoveAll(p)
-	if err == nil || runtime.GOOS == "windows" {
-		return err
-	}
-	filepath.WalkDir(p, func(path string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			os.Chmod(path, 0o700)
-		}
-		return nil
-	})
-	return os.RemoveAll(p)
 }
 
 func describeRemoveError(err error) string {

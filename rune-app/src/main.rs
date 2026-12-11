@@ -384,6 +384,8 @@ fn main() {
     let handle = app.handle();
     if windowed {
         shell::start(handle.clone());
+        // Folders moved aside to be deleted before the app last closed.
+        backend::detach::resume();
     }
     let ready_handle = handle.clone();
     app.init(move || AppState::new(Some(handle)))
