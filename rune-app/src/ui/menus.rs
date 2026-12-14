@@ -35,6 +35,9 @@ pub fn item_entries(s: &AppState, t: &ItemRef) -> Vec<(&'static str, String)> {
     }
     if local {
         items.push(("reveal", format!("Show in {fm}")));
+        if !st::sw(s).meta.demo {
+            items.push(("browse", "Browse in KamkmDirStat".into()));
+        }
     }
     items.push(("-", String::new()));
     items.push(("copy-path", "Copy path".into()));
@@ -66,6 +69,13 @@ pub fn run_entry(s: &mut AppState, t: &ItemRef, id: &str, tx: &mut Tx) {
         "show-folder" => st::show_in_folder(s, t),
         "open-with" => st::open_item(s, t, OpenAction::OpenWith, false),
         "reveal" => st::open_item(s, t, OpenAction::Reveal, false),
+        "browse" if st::sw(s).is_local() && !st::sw(s).meta.demo => {
+            let Some(results) = st::sw(s).results.as_ref() else { return };
+            match st::item_path(results, t, true) {
+                Ok(path) => super::explorer::browse_hit(s, &path, t.dir),
+                Err(error) => st::toast_error(s, error),
+            }
+        }
         "copy-path" => st::copy_path(s, t, tx),
         "trash" => st::ask_delete(s, t, false),
         "delete" => st::ask_delete(s, t, true),
