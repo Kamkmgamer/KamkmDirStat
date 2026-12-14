@@ -760,28 +760,30 @@ mod tests {
             }
         }
         // A fast machine can walk the whole fixture before this thread gets to cancel, so a
-        // run that finished first is tried again; the cancel must land in one of them.
-        for _ in 0..5 {
+        // run that walked every folder is tried again; the cancel must stop one of them early.
+        for _ in 0..10 {
             let progress = Arc::new(ScanProgress::default());
             let p = progress.clone();
             let path = dir.0.clone();
             let worker = std::thread::spawn(move || scan_local(&[path], &p));
+            // Spin rather than yield: a yielded thread can wait for a core until the scan's
+            // workers have walked everything.
             while progress.dirs.load(Ordering::Relaxed) == 0 && !progress.done.load(Ordering::Relaxed) {
-                std::thread::yield_now();
+                std::hint::spin_loop();
             }
             let start = Instant::now();
             progress.cancel();
             let res = worker.join().unwrap();
             assert!(start.elapsed() < Duration::from_secs(2), "took {:?} to stop", start.elapsed());
-            if res.is_ok() {
-                assert_eq!(progress.dirs.load(Ordering::Relaxed), 4401, "an unfinished walk was not cancelled");
+            if progress.dirs.load(Ordering::Relaxed) == 4401 {
+                // The cancel came after the last folder: the result may be either.
+                assert!(matches!(res, Ok(_) | Err(ScanError::Cancelled)));
                 continue;
             }
             assert_eq!(res.unwrap_err(), ScanError::Cancelled);
-            assert!(progress.dirs.load(Ordering::Relaxed) < 4401, "the walk went on to the end");
             return;
         }
-        panic!("every scan finished before it could be cancelled");
+        panic!("every scan walked every folder: the cancel never stopped one early");
     }
 
     #[test]
