@@ -2,6 +2,7 @@ pub mod activity;
 pub mod activity_layout;
 pub mod activity_state;
 pub mod dialogs;
+pub mod explorer;
 pub mod drives_bar;
 pub mod drives_state;
 pub mod history_state;
@@ -59,7 +60,7 @@ pub fn v_div(c: Color) -> El {
 /// steps a look change's circle.
 pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
     let revealed = reveal::poll(s, t, tx);
-    storage_state::poll(s) | revealed
+    storage_state::poll(s) | explorer::poll(s) | revealed
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -73,7 +74,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let insets = cx.chrome_insets();
     let mut main_row = row().w_full().grow(1.0).min_h(0.0);
     let compact_panel = s.settings.sidebar_open && s.machine_tab == state::MachineTab::Local
-        && !matches!(s.active_tab, ViewTab::Storage);
+        && !matches!(s.active_tab, ViewTab::Storage | ViewTab::Explorer);
     let sidebar = s.settings.sidebar_open && !compact_panel;
     let width = cx.window_size().0;
     let panel_width = if width < 1000.0 { 244.0 } else { 296.0 };
@@ -83,6 +84,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     let content = match s.active_tab {
+        ViewTab::Explorer => explorer::view(s, p, content_width).key("view-explorer"),
         ViewTab::Activity => activity::view(s, p, content_width).key("view-activity"),
         ViewTab::Storage => storage::view(s, p, content_width).key("view-storage"),
         ViewTab::History => history_view::view_history(s, p, content_width).key("view-history"),
@@ -96,7 +98,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(titlebar::view(s, p, insets, width, compact_panel))
             .child(h_div(p.border))
             .child(main_row);
-    if matches!(s.active_tab, ViewTab::Storage) {
+    if matches!(s.active_tab, ViewTab::Explorer | ViewTab::Storage) {
         layout = layout
             .child(h_div(p.border))
             .child(
@@ -108,7 +110,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .center_y()
                     .fill(p.chrome)
                     .child(
-                        text(s.footer_line())
+                        text(if s.active_tab == ViewTab::Explorer { explorer::footer(s) } else { s.footer_line() })
                             .font(fs(11.5))
                             .color(p.text_muted)
                             .truncate(),

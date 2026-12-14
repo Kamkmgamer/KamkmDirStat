@@ -9,7 +9,10 @@ use crate::ui::state::{AppState, ViewTab};
 use rune::{Key, KeyEvent, Tx};
 
 /// The hook for `App::on_key_capture`; true when the key was used.
-pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.active_tab == ViewTab::Explorer && !dialog_open(s) && s.storage_ui.confirm.is_none() && s.server.trust.is_none() && super::explorer::key(s, ev, tx) {
+        return true;
+    }
     handle_key(s, ev)
 }
 
@@ -19,6 +22,7 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent) -> bool {
         return true;
     }
     match s.active_tab {
+        ViewTab::Explorer => false,
         ViewTab::Storage => storage(s, ev),
         ViewTab::Activity => activity(s, ev),
         ViewTab::History => history(s, ev),
@@ -55,6 +59,7 @@ pub fn global(s: &mut AppState, ev: &KeyEvent) -> bool {
             Key::Command('2') => Some(ViewTab::Activity),
             Key::Command('3') => Some(ViewTab::History),
             Key::Command('4') => Some(ViewTab::Events),
+            Key::Command('5') => Some(ViewTab::Explorer),
             _ => None,
         };
         if let Some(t) = tab {
@@ -126,7 +131,8 @@ mod tests {
             assert!(handle_key(&mut s, &cmd(c)));
             assert_eq!(s.active_tab, tab);
         }
-        assert!(!handle_key(&mut s, &cmd('5')));
+        assert!(handle_key(&mut s, &cmd('5')));
+        assert_eq!(s.active_tab, ViewTab::Explorer);
     }
 
     #[test]

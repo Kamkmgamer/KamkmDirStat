@@ -374,6 +374,7 @@ pub fn natural_cmp(a: &str, b: &str) -> CmpOrdering {
 /// What the confirmation dialog does when confirmed.
 #[derive(Debug, Clone)]
 pub enum PendingAction {
+    RecycleLive(Vec<String>),
     Delete { tab: MachineTab, item: ItemRef, permanent: bool },
     Run { path: String },
     /// Copy a server file to this computer and open it.
@@ -1824,6 +1825,7 @@ pub fn clean_stop(s: &mut AppState) {
 pub fn confirm_ok(s: &mut AppState) {
     let Some(c) = s.storage_ui.confirm.take() else { return };
     match c.action {
+        PendingAction::RecycleLive(paths) => super::explorer::recycle(s, paths),
         PendingAction::Delete { tab, item, permanent } => run_delete(s, tab, item, permanent),
         PendingAction::Run { path } => run_confirmed(s, path),
         PendingAction::Download { path, name } => crate::ui::server_state::download(s, path, name),

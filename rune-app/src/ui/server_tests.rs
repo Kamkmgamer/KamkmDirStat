@@ -167,6 +167,10 @@ fn sftp_only_server_streams_partial_results_and_refuses_opening() {
     let mut s = AppState::default();
     form(&mut s, server.port, "/data");
     connect_and_trust(&mut s, &server.fingerprint);
+    s.set_tab(ViewTab::Explorer);
+    assert!(super::explorer::poll(&mut s));
+    assert_eq!(super::explorer::footer(&s), "1 item");
+    assert!(!s.remote.storage.ready());
     sv::scan(&mut s);
     let mut saw_partial = false;
     wait(&mut s, "the SFTP scan", |s| !s.server.scan_active);

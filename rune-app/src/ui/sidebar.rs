@@ -376,6 +376,10 @@ fn remote_panel(s: &AppState, p: Palette) -> El {
 }
 
 pub fn view(s: &AppState, p: Palette) -> El {
+    if s.active_tab == super::state::ViewTab::Explorer && s.machine_tab == MachineTab::Local {
+        return col().h_full().padding(16.0).gap(16.0).fill(p.chrome)
+            .child(machine_segment(s, p)).child(super::explorer::places(s, p));
+    }
     let ws = s.active_ws();
     // Status in plain text, without a coloured dot.
     let (status_msg, status_col) = if let Some(err) = &ws.scan_error {

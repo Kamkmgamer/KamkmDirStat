@@ -8,8 +8,8 @@ use crate::ui::{fs, fs_medium};
 use rune::{ChromeInsets, Color, El, Key, KeyEvent, Tx, el, row, text};
 
 /// The tabs in the order they are drawn, with their names.
-const TABS: [(ViewTab, &str); 4] =
-    [(ViewTab::Activity, "Activity"), (ViewTab::Storage, "Storage"), (ViewTab::History, "History"), (ViewTab::Events, "Events")];
+const TABS: [(ViewTab, &str); 5] =
+    [(ViewTab::Explorer, "Explorer"), (ViewTab::Activity, "Activity"), (ViewTab::Storage, "Storage"), (ViewTab::History, "History"), (ViewTab::Events, "Events")];
 
 /// Left and Right move to the previous or next tab, Home and End to the first or last, as the
 /// Go page's tab buttons do (`monitor.js`). Returns the tab to show.
@@ -80,6 +80,7 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_
         let active = s.active_tab == tab;
         let ink = if active { p.accent_text } else { p.text_muted };
         let (number, icon) = match tab {
+            ViewTab::Explorer => ('5', icons::folder(15.0, ink)),
             ViewTab::Activity => ('2', icons::pulse(15.0, ink)),
             ViewTab::Storage => ('1', icons::drive(15.0, ink)),
             ViewTab::History => ('3', icons::history(15.0, ink)),
@@ -182,9 +183,9 @@ mod tests {
     #[test]
     fn arrow_keys_home_and_end_move_between_tabs() {
         assert_eq!(tab_key(ViewTab::Activity, &Key::Right), Some(ViewTab::Storage));
-        assert_eq!(tab_key(ViewTab::Activity, &Key::Left), Some(ViewTab::Events));
-        assert_eq!(tab_key(ViewTab::Events, &Key::Right), Some(ViewTab::Activity));
-        assert_eq!(tab_key(ViewTab::History, &Key::Home), Some(ViewTab::Activity));
+        assert_eq!(tab_key(ViewTab::Activity, &Key::Left), Some(ViewTab::Explorer));
+        assert_eq!(tab_key(ViewTab::Events, &Key::Right), Some(ViewTab::Explorer));
+        assert_eq!(tab_key(ViewTab::History, &Key::Home), Some(ViewTab::Explorer));
         assert_eq!(tab_key(ViewTab::Storage, &Key::End), Some(ViewTab::Events));
         assert_eq!(tab_key(ViewTab::Storage, &Key::Enter), None);
     }
