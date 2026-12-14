@@ -154,10 +154,14 @@ func OpenRelative(root windows.Handle, name string) (windows.Handle, error) {
 // Read reads an open folder's entries in batches, using buf, which must come from
 // NewBuffer. Junctions, mounted volumes and symbolic links are left out, as in List.
 func Read(h windows.Handle, buf []byte) ([]Entry, error) {
+	return ReadInto(h, buf, nil)
+}
+
+func ReadInto(h windows.Handle, buf []byte, reuse []Entry) ([]Entry, error) {
 	if len(buf) < bufferSize || uintptr(unsafe.Pointer(&buf[0]))%8 != 0 {
 		return nil, errors.New("fslist.Read needs a buffer from NewBuffer")
 	}
-	var entries []Entry
+	entries := reuse[:0]
 	for {
 		if err := windows.GetFileInformationByHandleEx(h, windows.FileFullDirectoryInfo, &buf[0], uint32(len(buf))); err != nil {
 			if err == windows.ERROR_NO_MORE_FILES {

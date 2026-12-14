@@ -3,12 +3,42 @@ package main
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/Kamkmgamer/KamkmDirStat/internal/ntfs"
 )
+
+func BenchmarkLocalFolderScan(b *testing.B) {
+	root := os.Getenv("KAMKM_BENCH_FOLDER")
+	if root == "" {
+		b.Skip("set KAMKM_BENCH_FOLDER to a stable folder")
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		b.Fatal(err)
+	}
+	roots := []string{root}
+	var files, dirs int
+	var size int64
+	b.ReportAllocs()
+	for b.Loop() {
+		tree := newLocalTree(roots)
+		result, err := localScanInto(b.Context(), roots, tree, nil)
+		if err != nil || result.ErrorCount != 0 || result.Mode != "local" {
+			b.Fatalf("mode=%s err=%v errors=%v", result.Mode, err, result.Errors)
+		}
+		if dirs != 0 && (files != result.Files || dirs != len(tree.dirs) || size != tree.Root.Size) {
+			b.Fatal("scan totals changed between iterations")
+		}
+		files, dirs, size = result.Files, len(tree.dirs), tree.Root.Size
+	}
+	b.ReportMetric(float64(files), "files")
+	b.ReportMetric(float64(dirs), "dirs")
+	b.ReportMetric(float64(size), "logical-bytes")
+}
 
 // TestBenchmarkSystemDriveScan scans the whole system drive and reports the time. It only
 // runs when KAMKM_SCAN_BENCHMARK=1. Run it as administrator to use the direct NTFS scan.
