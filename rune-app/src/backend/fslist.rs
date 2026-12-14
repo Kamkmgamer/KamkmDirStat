@@ -330,6 +330,7 @@ mod win {
     pub(crate) fn parse_full_dir_info(b: &[u8], entries: &mut Vec<Entry>) {
         let u32_at = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
         let mut offset = 0usize;
+        let mut units = Vec::new();
         while offset + 68 <= b.len() {
             let e = &b[offset..];
             let next = u32_at(e, 0) as usize;
@@ -338,8 +339,8 @@ mod win {
             if 68 + 2 * name_len > e.len() {
                 break;
             }
-            let units: Vec<u16> =
-                (0..name_len).map(|i| u16::from_le_bytes([e[68 + 2 * i], e[69 + 2 * i]])).collect();
+            units.clear();
+            units.extend(e[68..68 + 2 * name_len].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])));
             let tag = u32_at(e, 64);
             if !is_dot(&units) && !is_link(attrs, tag) {
                 let name = OsString::from_wide(&units);

@@ -466,7 +466,7 @@ fn add_entries(
     progress: &ScanProgress,
     node: usize,
     dir: &str,
-    entries: &[Entry],
+    entries: &mut [Entry],
     err: Option<io::Error>,
 ) -> Vec<usize> {
     let incomplete = err.is_some();
@@ -475,9 +475,13 @@ fn add_entries(
     }
     let sep = std::path::MAIN_SEPARATOR;
     let prepared: Vec<(String, String)> = entries
-        .iter()
+        .iter_mut()
         .map(|e| {
-            let name = e.name.to_string_lossy().into_owned();
+            let name = if e.kind == Kind::File {
+                std::mem::take(&mut e.name).into_string().unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
+            } else {
+                e.name.to_string_lossy().into_owned()
+            };
             // Only folders keep their path (see `ScanTree::path_of`).
             let path = if e.kind == Kind::Dir { ntfs::join_path(dir, sep, &name) } else { String::new() };
             (name, path)
@@ -490,6 +494,7 @@ fn add_entries(
         if incomplete {
             t.nodes[node].incomplete = true;
         }
+        t.nodes[node].children.reserve(entries.len());
         for (e, (name, path)) in entries.iter().zip(prepared) {
             let is_dir = e.kind == Kind::Dir;
             let id = t.add_node(node, name, path, if is_dir { 0 } else { e.size }, is_dir, false);
@@ -596,13 +601,13 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
         let h = match opened {
             Ok(h) => h,
             Err(e) => {
-                add_entries(tree, progress, job.node, &job.path, &[], Some(e));
+                add_entries(tree, progress, job.node, &job.path, &mut [], Some(e));
                 return Vec::new();
             }
         };
         progress.set_current_path(&job.path);
-        let (entries, err) = BUFFER.with(|b| fslist::read(&h, &mut b.borrow_mut()));
-        let subs = add_entries(tree, progress, job.node, &job.path, &entries, err);
+        let (mut entries, err) = BUFFER.with(|b| fslist::read(&h, &mut b.borrow_mut()));
+        let subs = add_entries(tree, progress, job.node, &job.path, &mut entries, err);
         if subs.is_empty() {
             return Vec::new();
         }
@@ -635,8 +640,8 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
             return Vec::new();
         }
         progress.set_current_path(&job.display);
-        let (entries, err) = fslist::list(&job.path, device);
-        let subs = add_entries(tree, progress, job.node, &job.display, &entries, err);
+        let (mut entries, err) = fslist::list(&job.path, device);
+        let subs = add_entries(tree, progress, job.node, &job.display, &mut entries, err);
         entries
             .into_iter()
             .filter(|e| e.kind == Kind::Dir)
@@ -814,14 +819,34 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn file_names_are_lossy_but_walk_keeps_original_directory_names() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let progress = ScanProgress::default();
+        let tree = Mutex::new(ScanTree::new_root("root".into(), "root".into(), true));
+        let raw = OsString::from_wide(&[0x03bb, 0xd800]);
+        let mut entries = [
+            Entry { name: raw.clone(), kind: Kind::File, size: 7 },
+            Entry { name: raw.clone(), kind: Kind::Dir, size: 0 },
+        ];
+        let subs = add_entries(&tree, &progress, 0, "root", &mut entries, None);
+        assert_eq!(entries[1].name, raw);
+        let tree = tree.into_inner().unwrap();
+        assert_eq!(tree.nodes[1].name, "\u{3bb}\u{fffd}");
+        assert_eq!(tree.nodes[subs[0]].name, tree.nodes[1].name);
+    }
+
     #[test]
     fn errors_mark_incomplete_and_are_capped() {
         let progress = ScanProgress::default();
         let tree = Mutex::new(ScanTree::new_root("root".into(), "root".into(), true));
         let sub_entry = Entry { name: "sub".into(), kind: Kind::Dir, size: 0 };
-        let sub = add_entries(&tree, &progress, 0, "root", &[sub_entry], None)[0];
+        let sub = add_entries(&tree, &progress, 0, "root", &mut [sub_entry], None)[0];
         let denied = io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
-        assert!(add_entries(&tree, &progress, sub, "root/sub", &[], Some(denied)).is_empty());
+        assert!(add_entries(&tree, &progress, sub, "root/sub", &mut [], Some(denied)).is_empty());
         for i in 0..250 {
             progress.add_error(format!("e{i}"));
         }

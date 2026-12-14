@@ -153,18 +153,7 @@ impl ScanTree {
 
     /// Recomputes folder sizes, file counts, and sorts every folder's children largest-first.
     pub fn finalize(&mut self) {
-        // Post-order traversal using an explicit stack to avoid recursion overflow on deep trees.
-        let mut order = Vec::with_capacity(self.nodes.len());
-        let mut stack = vec![self.root];
-        while let Some(id) = stack.pop() {
-            order.push(id);
-            for &c in &self.nodes[id].children {
-                if self.nodes[c].is_dir {
-                    stack.push(c);
-                }
-            }
-        }
-        for &id in order.iter().rev() {
+        for id in (0..self.nodes.len()).rev() {
             if !self.nodes[id].is_dir {
                 continue;
             }
@@ -182,7 +171,7 @@ impl ScanTree {
                     inc = true;
                 }
             }
-            kids.sort_by(|&a, &b| {
+            kids.sort_unstable_by(|&a, &b| {
                 self.nodes[b]
                     .size
                     .cmp(&self.nodes[a].size)
