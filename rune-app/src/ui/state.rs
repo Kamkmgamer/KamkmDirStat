@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewTab {
+    Explorer,
     #[default]
     Activity,
     Storage,
@@ -119,6 +120,7 @@ pub struct AppState {
     pub settings: Settings,
     pub themes: Vec<ThemeDef>,
     pub active_tab: ViewTab,
+    pub explorer: super::explorer::Explorer,
     pub machine_tab: MachineTab,
     pub is_elevated: bool,
 
@@ -216,6 +218,7 @@ impl AppState {
             settings,
             themes,
             active_tab: ViewTab::Activity,
+            explorer: Default::default(),
             // The tab last used is remembered (Go's `target`); nothing about the server is.
             machine_tab,
             is_elevated,

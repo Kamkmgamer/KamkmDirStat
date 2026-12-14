@@ -37,6 +37,8 @@ pub struct Settings {
     pub split: f32,
     #[serde(default = "default_true")]
     pub sidebar_open: bool,
+    #[serde(default)]
+    pub favorites: Vec<String>,
     /// The last connection: "local" or "remote" (Go: `target`).
     #[serde(default = "default_target")]
     pub last_target: String,
@@ -131,6 +133,7 @@ impl Default for Settings {
             map_labels: true,
             split: 0.44,
             sidebar_open: true,
+            favorites: Vec::new(),
             last_target: default_target(),
             activity_layout: ActivityLayout::default(),
             last_tab: String::new(),

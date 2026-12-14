@@ -172,6 +172,10 @@ fn build_app() -> App<AppState> {
                 demo_scene(state, ViewTab::History);
                 ui::workflow::demo(state);
             }),
+            ("explorer", |state| {
+                demo_scene(state, ViewTab::Explorer);
+                ui::explorer::demo(state);
+            }),
             ("activity", |s| demo_scene(s, ViewTab::Activity)),
             ("activity-mono", |s| {
                 s.settings.theme = "mono".into();
@@ -394,6 +398,9 @@ fn main() {
     let ready_handle = handle.clone();
     app.init(move || {
         let mut s = AppState::new(Some(handle));
+        if windowed && s.machine_tab == ui::state::MachineTab::Local {
+            s.active_tab = ViewTab::Explorer;
+        }
         // A look change opens as a circle where the window can picture its old look; headless
         // runs keep changes instant unless KAMKM_REVEAL=1 asks for it.
         s.reveal.enabled = windowed || std::env::var("KAMKM_REVEAL").is_ok_and(|v| v == "1");
@@ -404,6 +411,7 @@ fn main() {
             h.update(|s, _| {
                 s.start_local_monitor();
                 s.start_history_updates();
+                ui::explorer::poll(s);
             });
         })
         .run();
@@ -1054,6 +1062,30 @@ mod tests {
         tap(&mut rt, "layout-done");
         assert!(!rt.state.layout_editing);
         assert!(rt.find("layout-bar").is_none());
+    }
+
+    #[test]
+    fn compact_views_keep_navigation_and_contextual_controls() {
+        let mut state = AppState::default();
+        state.load_demo_data(true);
+        state.settings.sidebar_open = true;
+        state.active_tab = ViewTab::Explorer;
+        ui::explorer::demo(&mut state);
+        ui::workflow::demo(&mut state);
+        let mut runtime = Runtime::new(state, ui::view, (800.0, 580.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("browse-item-0").is_some());
+        assert!(runtime.find("statusbar").is_some());
+        assert!(runtime.find("drives-all").is_none());
+        tap(&mut runtime, "tab-History");
+        assert!(runtime.find("statusbar").is_none());
+        assert!(runtime.find("machine-SSH server").is_some());
+        tap(&mut runtime, "hour-2026-12-13 12:00 +02:00");
+        assert!(runtime.find("workflow-list-2026-12-13 12:00 +02:00").is_some());
+        tap(&mut runtime, "workflow-Follow latest");
+        assert!(runtime.find("workflow-list-2026-12-13 16:00 +02:00").is_some());
+        tap(&mut runtime, "workflow-Back to history");
+        assert!(runtime.find("history-metrics").is_some());
     }
 
     #[test]

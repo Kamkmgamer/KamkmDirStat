@@ -35,3 +35,4 @@ pub mod history_store;
 pub mod identity_other;
 #[cfg(windows)]
 pub mod identity_windows;
+pub mod explorer;

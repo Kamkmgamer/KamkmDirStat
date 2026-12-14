@@ -284,6 +284,7 @@ pub fn shutdown(s: &mut AppState) {
 
 /// Stops and forgets the current server: its monitor, scan, results and session.
 fn close_machine(s: &mut AppState) {
+    super::explorer::disconnect(s);
     s.server.poll_gen.fetch_add(1, Ordering::SeqCst);
     if let Some(m) = s.server.machine.take() {
         if s.server.monitor_attached || s.remote.mon.session.is_some() {
