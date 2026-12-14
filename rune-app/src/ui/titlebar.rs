@@ -74,7 +74,7 @@ fn shortcut(n: char) -> String {
 
 pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_panel: bool) -> El {
     let available = width - insets.leading - insets.trailing - if compact_panel { 258.0 } else { 0.0 };
-    let compact = available < 690.0;
+    let compact = available < if s.workflow.running { 730.0 } else { 690.0 };
     let mut tabs = row().gap(2.0).center_y();
     for (tab, label) in TABS {
         let active = s.active_tab == tab;
@@ -145,6 +145,15 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_
                 .child(icons::logo_mark()),
         )
         .child(tabs);
+    if s.workflow.running {
+        bar = bar.child(
+            row().key("workflow-pause").role("button").label("Pause workflow tracking").focusable(true)
+                .h(28.0).px(6.0).center_y().hover(p.hover).radius(5.0)
+                .help("Pause workflow tracking")
+                .child(icons::pause(16.0, p.accent_text))
+                .on_press(|s: &mut AppState| s.workflow.pause()),
+        );
+    }
     bar = bar.child(el().grow(1.0).h_full().window_drag());
     if compact_panel {
         bar = bar.child(row().w(248.0).child(super::sidebar::machine_segment(s, p)));

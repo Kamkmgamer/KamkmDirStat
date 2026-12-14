@@ -350,6 +350,9 @@ impl AppState {
 
     /// Stops a machine's monitor; `text` becomes the line under its name (Go: `endMonitor`).
     pub fn end_monitor(&mut self, which: MachineTab, text: &str, error: bool) {
+        if which == MachineTab::Local {
+            self.workflow.pause();
+        }
         let ws = self.ws_mut(which);
         let mon = &mut ws.mon;
         mon.generation.fetch_add(1, Ordering::SeqCst);
@@ -397,6 +400,12 @@ impl AppState {
 
     /// Applies one status of a machine's session to its view.
     pub fn apply_monitor_status(&mut self, which: MachineTab, st: MonitorStatus) {
+        if which == MachineTab::Local && self.workflow.running && st.running && st.seq != self.local.mon.last_seq
+            && let Some(sample) = &st.sample
+            && self.workflow.observe(sample)
+        {
+            self.show_toast("Workflow reminder".into(), "Optional: capture a screenshot or clip from History > Workflow.".into(), false);
+        }
         let mut machine_changed = false;
         {
             let ws = self.ws_mut(which);

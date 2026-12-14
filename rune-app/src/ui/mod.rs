@@ -6,6 +6,7 @@ pub mod drives_bar;
 pub mod drives_state;
 pub mod history_state;
 pub mod history_view;
+pub mod workflow;
 pub mod icons;
 pub mod menus;
 pub mod results;

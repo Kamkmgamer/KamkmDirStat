@@ -853,6 +853,9 @@ impl AppState {
     pub fn clear_history_now(&mut self, machine: &str, label: &str) {
         match self.history.clear(machine) {
             Ok(()) => {
+                if normalize_machine(machine) == "local" {
+                    self.workflow = Default::default();
+                }
                 if normalize_machine(machine) == self.shown_history_machine() {
                     let h = &mut self.hist;
                     h.request += 1;
@@ -941,6 +944,7 @@ impl AppState {
         self.hist.cursor = Some(t);
         self.hist.hover = None;
         self.hist.custom = Some((t - 1_800_000, t + 1_800_000));
+        self.workflow.visible = false;
         self.active_tab = ViewTab::History;
         self.load_history();
         self.load_history_processes(t, false);
@@ -994,7 +998,7 @@ impl AppState {
         self.poll_event_popups();
         match self.active_tab {
             ViewTab::Events => self.load_events(),
-            ViewTab::History if self.hist.custom.is_none() && self.hist.drag.is_none() => self.load_history(),
+            ViewTab::History if !self.workflow.visible && self.hist.custom.is_none() && self.hist.drag.is_none() => self.load_history(),
             _ => {}
         }
     }

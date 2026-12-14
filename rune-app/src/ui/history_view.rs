@@ -537,6 +537,9 @@ fn processes_panel(s: &AppState, p: Palette) -> El {
 }
 
 pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
+    if s.workflow.visible {
+        return super::workflow::view(s, p);
+    }
     let refresh = refresh_button("hist-refresh", p).on_press(|s: &mut AppState| s.load_history());
     let clear = row()
         .key("hist-clear")
@@ -561,6 +564,7 @@ pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
         .center_y()
         .flex_wrap()
         .child(header("History", p))
+        .child(super::workflow::entry(s, p))
         .child(machine_picker(s, "hist-machine", "Computer whose history is shown", p))
         .child(refresh)
         .child(clear);

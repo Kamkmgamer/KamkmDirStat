@@ -144,6 +144,7 @@ pub struct AppState {
 
     // History & Events
     pub history: HistoryStore,
+    pub workflow: super::workflow::Workflow,
     pub history_metric: HistoryMetric,
     pub history_range_secs: i64,
     pub event_filter_severity: Option<EventSeverity>,
@@ -231,6 +232,7 @@ impl AppState {
             proc_sort: ProcSortCol::Cpu,
             proc_sort_desc: true,
             history: HistoryStore::for_app(),
+            workflow: Default::default(),
             history_metric,
             history_range_secs: 3600,
             event_filter_severity: None,
