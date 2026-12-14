@@ -175,11 +175,20 @@ pub fn transfer(source: &Path, destination: &Path, moving: bool) -> io::Result<(
         }
         #[cfg(not(windows))]
         {
-            if !meta.is_file() {
-                return Err(io::Error::other("Only regular files can be moved here."));
+            // A hard link never replaces an existing name, so a file moves without
+            // overwriting anything. Folders, and file systems without hard links, are renamed
+            // after checking that the name is free.
+            if meta.is_file() {
+                match fs::hard_link(source, destination) {
+                    Ok(()) => return fs::remove_file(source),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
+                    Err(_) => {}
+                }
             }
-            fs::hard_link(source, destination)?;
-            return fs::remove_file(source);
+            if fs::symlink_metadata(destination).is_ok() {
+                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+            }
+            return fs::rename(source, destination);
         }
     }
     if !meta.is_file() {
@@ -187,8 +196,13 @@ pub fn transfer(source: &Path, destination: &Path, moving: bool) -> io::Result<(
     }
     let mut input = File::open(source)?;
     let mut output = File::create_new(destination)?;
-    io::copy(&mut input, &mut output)?;
-    output.sync_all()
+    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    if copied.is_err() {
+        // Leave no partial copy behind.
+        drop(output);
+        let _ = fs::remove_file(destination);
+    }
+    copied
 }
 
 #[cfg(test)]
@@ -225,6 +239,11 @@ mod tests {
         assert_eq!(visible(&entries, "SAMPLE", Sort::Name, false), vec![order[1]]);
         transfer(&source, &root.join("renamed"), true)?;
         assert!(!source.exists());
+        // Folders can be renamed, but never onto an existing name.
+        transfer(&root.join("folder"), &root.join("renamed folder"), true)?;
+        assert!(root.join("renamed folder").is_dir() && !root.join("folder").exists());
+        assert!(transfer(&root.join("renamed folder"), &root.join("renamed"), true).is_err());
+        assert!(root.join("renamed").is_file());
         fs::remove_dir_all(root)
     }
 }
