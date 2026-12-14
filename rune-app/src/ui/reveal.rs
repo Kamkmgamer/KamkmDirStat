@@ -8,9 +8,15 @@
 //! then happens, and that picture is laid over the new look with a growing round hole cut through
 //! it (`El::cutout_circle`). With reduced motion, outside a real window, or when the picture
 //! can't be had in time, the change happens at once.
+//!
+//! On Windows the window is drawn on the CPU, which redraws only the tiles whose drawing changed
+//! since the frame before. One window-sized picture with a hole, or one round border the size of
+//! the circle, changes every tile every frame (about 50 ms a frame at 1320 x 850 points). So the
+//! picture is cut into squares, and only the squares on the circle's edge change from frame to
+//! frame, and the ring is drawn as short straight lines, each in the few tiles it crosses.
 
 use crate::ui::state::AppState;
-use rune::{Color, CaptureError, Cx, El, FramePixels, Pixels, Tx, el};
+use rune::{Color, CaptureError, Cx, El, FramePixels, Pixels, Shape, Tx, canvas, el};
 use std::cell::Cell;
 use std::time::Duration;
 
@@ -21,6 +27,11 @@ const CAPTURE_TIMEOUT: f64 = 0.5;
 /// The ring on the circle's edge: its width in points and its starting opacity.
 const RING_WIDTH: f32 = 2.0;
 const RING_ALPHA: f32 = 0.7;
+/// The side of the squares the old look is cut into, in points. A multiple of 4, so their edges
+/// fall on whole pixels at 100, 125, 150, 175 and 200 % scale.
+const SQUARE: f32 = 32.0;
+/// The longest straight line in the ring, in points.
+const RING_STEP: f32 = 6.0;
 
 /// The reveal's state, kept in `AppState::reveal`.
 #[derive(Default)]
@@ -51,10 +62,83 @@ struct Run {
     origin: [f32; 2],
     /// The radius that covers the whole window from `origin`.
     radius: f32,
-    old: Pixels,
+    old: Old,
     started: Option<f64>,
     /// Eased progress, 0 to 1.
     eased: f32,
+}
+
+/// The picture of the old look: cut into squares, or whole when the screen's scale would put
+/// the squares' edges between pixels.
+enum Old {
+    Whole(Pixels),
+    Squares(Vec<Square>),
+}
+
+/// A square of the old look: its top-left corner and size in points, and its pixels.
+struct Square {
+    at: [f32; 2],
+    size: [f32; 2],
+    pixels: Pixels,
+}
+
+/// Cuts a `width` x `height` picture taken at `scale` into squares of `SQUARE` points (the last
+/// in each row and column smaller), or `None` when a square's side isn't a whole number of
+/// pixels.
+fn squares(width: u32, height: u32, scale: f32, rgba: &[u8]) -> Option<Vec<Square>> {
+    let side = SQUARE * scale;
+    if !(side >= 1.0) || (side - side.round()).abs() > 1e-3 || rgba.len() != width as usize * height as usize * 4 {
+        return None;
+    }
+    let squares = cut(width, height, side.round() as u32, rgba)
+        .into_iter()
+        .map(|([x0, y0, w, h], data)| {
+            let pixels = Pixels::new();
+            pixels.set(w, h, data);
+            Square { at: [x0 as f32 / scale, y0 as f32 / scale], size: [w as f32 / scale, h as f32 / scale], pixels }
+        })
+        .collect();
+    Some(squares)
+}
+
+/// A `width` x `height` RGBA picture cut into `side`-pixel squares, row by row: each square's
+/// left, top, width and height in pixels, and its pixels.
+fn cut(width: u32, height: u32, side: u32, rgba: &[u8]) -> Vec<([u32; 4], Vec<u8>)> {
+    let mut out = Vec::with_capacity(width.div_ceil(side) as usize * height.div_ceil(side) as usize);
+    for y0 in (0..height).step_by(side as usize) {
+        let h = side.min(height - y0);
+        for x0 in (0..width).step_by(side as usize) {
+            let w = side.min(width - x0);
+            let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+            for y in y0..y0 + h {
+                let row = (y as usize * width as usize + x0 as usize) * 4;
+                data.extend_from_slice(&rgba[row..row + w as usize * 4]);
+            }
+            out.push(([x0, y0, w, h], data));
+        }
+    }
+    out
+}
+
+/// Where a box lies against a circle.
+#[derive(Debug, PartialEq)]
+enum Side {
+    /// None of it inside the circle.
+    Outside,
+    /// Crossed by the circle's edge.
+    Edge,
+    /// All of it inside the circle.
+    Inside,
+}
+
+/// Where the `size` box at `at` lies against the circle of radius `r` round `c`.
+fn side(at: [f32; 2], size: [f32; 2], c: [f32; 2], r: f32) -> Side {
+    let near = (c[0].clamp(at[0], at[0] + size[0]) - c[0]).hypot(c[1].clamp(at[1], at[1] + size[1]) - c[1]);
+    if near >= r {
+        return Side::Outside;
+    }
+    let far = (at[0] - c[0]).abs().max((at[0] + size[0] - c[0]).abs()).hypot((at[1] - c[1]).abs().max((at[1] + size[1] - c[1]).abs()));
+    if far <= r { Side::Inside } else { Side::Edge }
 }
 
 impl Reveal {
@@ -165,10 +249,14 @@ fn captured(s: &mut AppState, id: u64, shot: Result<FramePixels, CaptureError>, 
         return;
     }
     let origin = p.origin.unwrap_or([size.0 / 2.0, size.1 / 2.0]);
+    let old = match squares(shot.width, shot.height, shot.scale, &shot.rgba) {
+        Some(squares) => Old::Squares(squares),
+        None => Old::Whole(Pixels::from_shared(shot.width, shot.height, shot.rgba)),
+    };
     s.reveal.run = Some(Run {
         origin,
         radius: cover_radius(origin, size),
-        old: Pixels::from_shared(shot.width, shot.height, shot.rgba),
+        old,
         started: None,
         eased: 0.0,
     });
@@ -216,14 +304,71 @@ pub fn overlay(s: &AppState) -> Option<El> {
     let e = run.eased.clamp(0.0, 1.0);
     let r = run.radius * e;
     let [x, y] = run.origin;
-    let old = el().absolute(0.0, 0.0).size(w, h).pixels(&run.old).cutout_circle([x, y], r, r);
-    let outer = r + RING_WIDTH;
-    let ring = el()
-        .absolute(x - outer, y - outer)
-        .size(outer * 2.0, outer * 2.0)
-        .radius(outer)
-        .border(RING_WIDTH, Color { r: 1.0, g: 1.0, b: 1.0, a: RING_ALPHA * (1.0 - e) });
-    Some(el().key("theme-reveal").absolute(0.0, 0.0).size(w, h).child(old).child(ring))
+    let mut root = el().key("theme-reveal").absolute(0.0, 0.0).size(w, h);
+    match &run.old {
+        Old::Whole(px) => root = root.child(el().absolute(0.0, 0.0).size(w, h).pixels(px).cutout_circle([x, y], r, r)),
+        Old::Squares(squares) => {
+            for sq in squares {
+                let piece = || el().absolute(sq.at[0], sq.at[1]).size(sq.size[0], sq.size[1]).pixels(&sq.pixels);
+                match side(sq.at, sq.size, [x, y], r) {
+                    Side::Outside => root = root.child(piece()),
+                    Side::Edge => root = root.child(piece().cutout_circle([x - sq.at[0], y - sq.at[1]], r, r)),
+                    Side::Inside => {}
+                }
+            }
+        }
+    }
+    let ring = Color { r: 1.0, g: 1.0, b: 1.0, a: RING_ALPHA * (1.0 - e) };
+    let mut shape = Shape::new().view_box(w, h);
+    let mut drawn = false;
+    for line in ring_lines([x, y], r + RING_WIDTH / 2.0, (w, h)) {
+        shape = shape.stroke(line, RING_WIDTH, ring);
+        drawn = true;
+    }
+    if drawn && ring.a > 0.0 {
+        root = root.child(canvas(shape).absolute(0.0, 0.0).size(w, h));
+    }
+    Some(root)
+}
+
+/// The circle of radius `r` round `c` as runs of points no more than `RING_STEP` apart, only
+/// where it crosses a `size` window: each run is a part of the circle inside the window, from
+/// the point before it enters to the point after it leaves.
+fn ring_lines(c: [f32; 2], r: f32, size: (f32, f32)) -> Vec<Vec<[f32; 2]>> {
+    if !(r >= 1.0) {
+        return Vec::new();
+    }
+    let n = ((std::f32::consts::TAU * r / RING_STEP).ceil() as usize).max(16);
+    let at = |i: usize| {
+        let a = i as f32 * std::f32::consts::TAU / n as f32;
+        [c[0] + r * a.cos(), c[1] + r * a.sin()]
+    };
+    let margin = RING_WIDTH;
+    let shows = |p: [f32; 2]| p[0] >= -margin && p[1] >= -margin && p[0] <= size.0 + margin && p[1] <= size.1 + margin;
+    let mut runs: Vec<Vec<[f32; 2]>> = Vec::new();
+    let mut run: Vec<[f32; 2]> = Vec::new();
+    for i in 1..=n {
+        let (a, b) = (at(i - 1), at(i));
+        if shows(a) || shows(b) {
+            if run.is_empty() {
+                run.push(a);
+            }
+            run.push(b);
+        } else if !run.is_empty() {
+            runs.push(std::mem::take(&mut run));
+        }
+    }
+    if !run.is_empty() {
+        // The circle closes where it began: join the last run to the first.
+        match runs.first_mut() {
+            Some(first) if first[0] == at(0) => {
+                run.extend_from_slice(&first[1..]);
+                *first = run;
+            }
+            _ => runs.push(run),
+        }
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -272,6 +417,73 @@ mod tests {
         assert_eq!(progress(0.46), 1.0);
         assert_eq!(progress(2.0), 1.0);
         assert_eq!(progress(-1.0), 0.0);
+    }
+
+    #[test]
+    fn the_picture_is_cut_into_squares_that_keep_its_pixels() {
+        // 150 % scale: squares of 48 pixels, 32 points; the last column and row are smaller.
+        let (w, h) = (100u32, 60u32);
+        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / 251) as u8, 7, 255]).collect();
+        let sq = squares(w, h, 1.5, &rgba).expect("whole pixels at 150 %");
+        assert_eq!(sq.len(), 3 * 2);
+        assert_eq!(sq[0].at, [0.0, 0.0]);
+        assert_eq!(sq[0].size, [32.0, 32.0]);
+        assert_eq!(sq[2].at, [64.0, 0.0]);
+        assert!((sq[2].size[0] - 4.0 / 1.5).abs() < 1e-4 && sq[2].size[1] == 32.0);
+        assert_eq!(sq[5].at, [64.0, 32.0]);
+        let total: f32 = sq.iter().map(|s| s.size[0] * s.size[1] * 1.5 * 1.5).sum();
+        assert!((total - (w * h) as f32).abs() < 1e-2, "the squares cover the picture once");
+        // Each square holds the picture's pixels where it lies.
+        for ([x0, y0, sw, sh], data) in cut(w, h, 48, &rgba) {
+            assert_eq!(data.len(), (sw * sh * 4) as usize);
+            for y in 0..sh {
+                for x in 0..sw {
+                    let i = (((y0 + y) * w + x0 + x) * 4) as usize;
+                    let j = ((y * sw + x) * 4) as usize;
+                    assert_eq!(data[j..j + 4], rgba[i..i + 4], "pixel {x},{y} of the square at {x0},{y0}");
+                }
+            }
+        }
+        // A scale that puts the squares' edges between pixels keeps the picture whole.
+        assert!(squares(w, h, 1.1, &rgba).is_none());
+        assert!(squares(w, h, 1.0, &rgba[4..]).is_none(), "a short buffer is refused");
+    }
+
+    #[test]
+    fn squares_are_sorted_against_the_circle() {
+        let c = [100.0, 100.0];
+        assert_eq!(side([0.0, 0.0], [32.0, 32.0], c, 10.0), Side::Outside);
+        assert_eq!(side([90.0, 90.0], [32.0, 32.0], c, 0.0), Side::Outside, "a circle of no size covers nothing");
+        assert_eq!(side([90.0, 90.0], [32.0, 32.0], c, 5.0), Side::Edge, "the circle's centre inside the square");
+        assert_eq!(side([96.0, 96.0], [8.0, 8.0], c, 6.0), Side::Inside);
+        assert_eq!(side([120.0, 96.0], [8.0, 8.0], c, 21.0), Side::Edge);
+        assert_eq!(side([120.0, 96.0], [8.0, 8.0], c, 20.0), Side::Outside, "touching the edge only");
+    }
+
+    #[test]
+    fn the_ring_is_short_lines_where_it_shows() {
+        let size = (200.0, 100.0);
+        // Wholly inside the window: one closed run.
+        let runs = ring_lines([100.0, 50.0], 30.0, size);
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert!((run[0][0] - run[run.len() - 1][0]).abs() < 1e-3 && (run[0][1] - run[run.len() - 1][1]).abs() < 1e-3, "it closes");
+        for w in run.windows(2) {
+            assert!((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) <= RING_STEP + 1e-3);
+        }
+        // From a corner, most of a large circle is outside the window and left out; what shows is
+        // one arc, whose ends lie just outside the window.
+        let r = cover_radius([0.0, 0.0], size) * 0.8;
+        let runs = ring_lines([0.0, 0.0], r, size);
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let points: usize = runs.iter().map(Vec::len).sum();
+        assert!(points < ((std::f32::consts::TAU * r / RING_STEP) as usize) / 3, "{points} points");
+        for p in &runs[0][1..runs[0].len() - 1] {
+            assert!(p[0] >= -RING_WIDTH && p[1] >= -RING_WIDTH && p[0] <= 200.0 + RING_WIDTH && p[1] <= 100.0 + RING_WIDTH, "{p:?}");
+        }
+        // Past the window's farthest corner, nothing shows.
+        assert!(ring_lines([0.0, 0.0], 400.0, size).is_empty());
+        assert!(ring_lines([0.0, 0.0], 0.0, size).is_empty());
     }
 
     fn shot(w: u32, h: u32) -> Result<FramePixels, CaptureError> {
