@@ -91,6 +91,10 @@ pub fn history(s: &mut AppState, ev: &KeyEvent) -> bool {
     if dialog_open(s) || ev.key != Key::Escape {
         return false;
     }
+    if s.workflow.visible {
+        s.workflow.visible = false;
+        return true;
+    }
     if s.hist.drag.is_some() {
         s.hist.drag = None;
         return true;

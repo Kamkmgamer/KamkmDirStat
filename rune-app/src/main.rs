@@ -168,6 +168,10 @@ fn build_app() -> App<AppState> {
     let spec = AppSpec::<AppState> {
         scenes: &[
             ("default", |s| snap_overrides(s)),
+            ("workflow", |state| {
+                demo_scene(state, ViewTab::History);
+                ui::workflow::demo(state);
+            }),
             ("activity", |s| demo_scene(s, ViewTab::Activity)),
             ("activity-mono", |s| {
                 s.settings.theme = "mono".into();
@@ -1050,6 +1054,25 @@ mod tests {
         tap(&mut rt, "layout-done");
         assert!(!rt.state.layout_editing);
         assert!(rt.find("layout-bar").is_none());
+    }
+
+    #[test]
+    fn workflow_is_opt_in_and_can_pause_from_any_tab() {
+        let mut state = AppState::default();
+        state.load_demo_data(true);
+        let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        tap(&mut rt, "tab-History");
+        tap(&mut rt, "workflow-Workflow");
+        assert!(rt.state.workflow.visible && !rt.state.workflow.running);
+        rt.update(|state, _| state.workflow.running = true);
+        rt.frame(1.0 / 60.0);
+        tap(&mut rt, "tab-Activity");
+        tap(&mut rt, "workflow-pause");
+        assert!(!rt.state.workflow.running);
+        tap(&mut rt, "tab-History");
+        tap(&mut rt, "workflow-Back to history");
+        assert!(!rt.state.workflow.visible);
     }
 
     #[test]
