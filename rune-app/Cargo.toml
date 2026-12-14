@@ -9,6 +9,9 @@ build = "build.rs"
 name = "kamkmdirstat"
 path = "src/main.rs"
 
+[features]
+profile-instance = []
+
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cd14bcba7d5c1778177d0c47c832605f2da0db1e" }
@@ -71,6 +74,7 @@ windows = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
     "Win32_UI_Shell_Common",
