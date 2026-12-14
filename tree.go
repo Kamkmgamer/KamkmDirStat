@@ -118,7 +118,7 @@ func (t *Tree) finalize() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, d := range t.dirs {
-		slices.SortStableFunc(d.Children, bySize)
+		slices.SortFunc(d.Children, bySize)
 	}
 }
 

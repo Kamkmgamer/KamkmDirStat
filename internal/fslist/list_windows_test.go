@@ -45,9 +45,12 @@ func TestOpenRelativeAndRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(sub)
-	inner, err := Read(sub, buf)
+	inner, err := ReadInto(sub, buf, got)
 	if err != nil || len(inner) != 1 || inner[0] != (Entry{Name: "inner", Kind: File, Size: 100}) {
 		t.Fatalf("subfolder read %+v, %v", inner, err)
+	}
+	if &inner[0] != &got[0] {
+		t.Fatal("subfolder listing did not reuse the previous entry buffer")
 	}
 	if _, err := Read(h, buf); err == nil {
 		t.Fatal("the parent handle was still open after its last release")

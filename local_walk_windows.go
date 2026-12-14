@@ -36,12 +36,12 @@ func (w *localWalk) walk(root *Node, rootPath string) {
 		mu.Unlock()
 		cond.Broadcast()
 	}
-	buffers := sync.Pool{New: func() any { return fslist.NewBuffer() }}
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var scratch walkScratch
 			for {
 				mu.Lock()
 				for len(stack) == 0 && active > 0 {
@@ -56,7 +56,7 @@ func (w *localWalk) walk(root *Node, rootPath string) {
 				stack = stack[:len(stack)-1]
 				active++
 				mu.Unlock()
-				w.visit(job, push, &buffers)
+				w.visit(job, push, &scratch)
 				mu.Lock()
 				active--
 				mu.Unlock()
@@ -67,7 +67,12 @@ func (w *localWalk) walk(root *Node, rootPath string) {
 	wg.Wait()
 }
 
-func (w *localWalk) visit(job walkJob, push func([]walkJob), buffers *sync.Pool) {
+type walkScratch struct {
+	buf     []byte
+	entries []fslist.Entry
+}
+
+func (w *localWalk) visit(job walkJob, push func([]walkJob), scratch *walkScratch) {
 	var root windows.Handle
 	if job.parent != nil {
 		root = job.parent.H
@@ -83,9 +88,13 @@ func (w *localWalk) visit(job walkJob, push func([]walkJob), buffers *sync.Pool)
 		return
 	}
 	w.current.Store(job.path)
-	buf := buffers.Get().([]byte)
-	entries, err := fslist.Read(h, buf)
-	buffers.Put(buf)
+	if scratch.buf == nil {
+		scratch.buf = fslist.NewBuffer()
+	}
+	entries, err := fslist.ReadInto(h, scratch.buf, scratch.entries)
+	if cap(entries) <= 4096 {
+		scratch.entries = entries[:0]
+	}
 	subs := w.add(job.node, job.path, entries, err)
 	if len(subs) == 0 {
 		windows.CloseHandle(h)
