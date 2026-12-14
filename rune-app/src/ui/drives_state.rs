@@ -503,6 +503,7 @@ pub fn menu_entries(h: &Hit) -> Vec<(&'static str, String)> {
     vec![
         ("open", if h.dir { format!("Open in {fm}") } else { "Open".into() }),
         ("reveal", format!("Show in {fm}")),
+        ("browse", "Browse in KamkmDirStat".into()),
         ("-", String::new()),
         ("copy-path", "Copy path".into()),
     ]
@@ -513,6 +514,7 @@ pub fn run_menu(s: &mut AppState, h: &Hit, id: &str, tx: &mut Tx) {
     match id {
         "open" => open_path(s, h.path.clone(), OpenAction::Open),
         "reveal" => open_path(s, h.path.clone(), OpenAction::Reveal),
+        "browse" => super::explorer::browse_hit(s, &h.path, h.dir),
         "copy-path" => {
             tx.copy(h.path.clone());
             st::toast(s, format!("Copied {}", h.path));
@@ -701,7 +703,8 @@ mod tests {
         let file: Vec<_> = menu_entries(&hits[0]).into_iter().map(|(id, l)| (id, l)).collect();
         assert_eq!(file[0].1, "Open");
         assert_eq!(file[1].1, format!("Show in {}", file_manager_name()));
-        assert_eq!(file[3].1, "Copy path");
+        assert_eq!(file[2].0, "browse");
+        assert_eq!(file[4].1, "Copy path");
         let folder = menu_entries(&hits[2]);
         assert_eq!(folder[0].1, format!("Open in {}", file_manager_name()));
     }

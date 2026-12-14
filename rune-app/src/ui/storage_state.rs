@@ -1365,7 +1365,7 @@ pub fn open_hit(s: &mut AppState, item: &ItemRef) {
 // Opening files and copying paths
 
 /// The path of an item on the scanned machine: a folder's own path when `name` is empty.
-fn item_path(results: &ScanResults, item: &ItemRef, folder_itself: bool) -> Result<String, String> {
+pub(super) fn item_path(results: &ScanResults, item: &ItemRef, folder_itself: bool) -> Result<String, String> {
     if folder_itself && item.dir {
         results.path(item.id)
     } else {
