@@ -18,7 +18,7 @@ use crate::backend::monitor::{
 };
 use crate::format::format_bytes;
 use crate::ui::activity_layout::DashState;
-use crate::ui::state::{AppState, MachineTab, MachineWorkspace, ProcSortCol};
+use crate::ui::state::{AppState, MachineTab, MachineWorkspace, ProcSortCol, ViewTab};
 use rune::TextEdit;
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -321,7 +321,7 @@ impl AppState {
                 let sig = signature(&st);
                 if last.as_ref() != Some(&sig) {
                     last = Some(sig);
-                    handle.update(move |s, _| s.poll_monitor(which, token));
+                    handle.update_if(move |s, _| s.poll_monitor_for_view(which, token));
                 }
                 if !st.running {
                     return;
@@ -367,6 +367,15 @@ impl AppState {
             mon.notice("Monitoring stopped before the server confirmed the last action.", NoticeKind::Error);
         }
         ws.monitor_running = false;
+    }
+
+    fn poll_monitor_for_view(&mut self, which: MachineTab, token: u64) -> bool {
+        let running = self.ws(which).monitor_running;
+        let previous_machine = self.history_machine.clone();
+        self.poll_monitor(which, token);
+        (self.active_tab == ViewTab::Activity && self.machine_tab == which)
+            || running != self.ws(which).monitor_running
+            || previous_machine != self.history_machine
     }
 
     /// Takes in what a machine's session knows (Go: `pollMonitor`). Called by the poller when

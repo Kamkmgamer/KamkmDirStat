@@ -143,11 +143,22 @@ pub fn run_bg<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
     apply: impl FnOnce(&mut AppState, T) + Send + 'static,
 ) {
+    run_bg_if(s, work, move |state, result| {
+        apply(state, result);
+        true
+    });
+}
+
+fn run_bg_if<T: Send + 'static>(
+    s: &mut AppState,
+    work: impl FnOnce() -> T + Send + 'static,
+    apply: impl FnOnce(&mut AppState, T) -> bool + Send + 'static,
+) {
     match s.handle.clone() {
         Some(h) => {
             let spawned = std::thread::Builder::new().name("history-read".into()).spawn(move || {
                 let r = work();
-                h.update(move |s, _| apply(s, r));
+                h.update_if(move |s, _| apply(s, r));
             });
             if spawned.is_err() {
                 // The work is gone with the failed thread; nothing to apply.
@@ -967,13 +978,13 @@ impl AppState {
         let store = self.history.clone();
         let watcher = self.hist.watcher.clone();
         let prefs = PopupPrefs::from_settings(&self.settings);
-        run_bg(
+        run_bg_if(
             self,
             move || watcher.lock().map(|mut w| w.poll(&store, &prefs).1).unwrap_or(None),
             |s, popup| {
-                if let Some(p) = popup {
-                    s.show_toast(p.title, p.sub, false);
-                }
+                let Some(p) = popup else { return false };
+                s.show_toast(p.title, p.sub, false);
+                true
             },
         );
     }
@@ -1000,7 +1011,10 @@ impl AppState {
         let _ = std::thread::Builder::new().name("history-tick".into()).spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
-                handle.update(|s, _| s.history_tick());
+                handle.update_if(|s, _| {
+                    s.history_tick();
+                    matches!(s.active_tab, ViewTab::History | ViewTab::Events)
+                });
             }
         });
     }
