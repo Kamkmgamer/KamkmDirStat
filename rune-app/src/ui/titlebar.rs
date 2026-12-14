@@ -27,9 +27,9 @@ pub fn tab_key(current: ViewTab, key: &Key) -> Option<ViewTab> {
 }
 
 /// A view tab, with its shortcut in its tooltip as the Go page's titles have it.
-fn nav_tab(label: &str, tab: ViewTab, active: bool, shortcut: &str, icon: El, p: Palette) -> El {
+fn nav_tab(label: &str, tab: ViewTab, active: bool, shortcut: &str, icon: El, p: Palette, compact: bool) -> El {
     let key = format!("tab-{label}");
-    row()
+    let button = row()
         .key(key)
         .role("tab")
         .label(label)
@@ -56,8 +56,11 @@ fn nav_tab(label: &str, tab: ViewTab, active: bool, shortcut: &str, icon: El, p:
         .border(1.0, if active { p.border } else { Color::TRANSPARENT })
         .hover(p.hover)
         .on_press(move |s: &mut AppState| s.set_tab(tab))
-        .child(icon)
-        .child(
+        .child(icon);
+    if compact && !active {
+        return button;
+    }
+    button.child(
             text(label)
                 .font(if active { fs_medium(12.5) } else { fs(12.5) })
                 .color(if active { p.text } else { p.text_muted }),
@@ -69,48 +72,21 @@ fn shortcut(n: char) -> String {
     if cfg!(target_os = "macos") { format!("⌘{n}") } else { format!("Ctrl+{n}") }
 }
 
-pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
-    let ic_col = |active: bool| if active { p.text_muted } else { p.text_faint };
-    let act_active = s.active_tab == ViewTab::Activity;
-    let sto_active = s.active_tab == ViewTab::Storage;
-    let his_active = s.active_tab == ViewTab::History;
-    let evt_active = s.active_tab == ViewTab::Events;
-
-    let tabs = row()
-        .gap(2.0)
-        .center_y()
-        .child(nav_tab(
-            "Activity",
-            ViewTab::Activity,
-            act_active,
-            &shortcut('2'),
-            icons::pulse(15.0, ic_col(act_active)),
-            p,
-        ))
-        .child(nav_tab(
-            "Storage",
-            ViewTab::Storage,
-            sto_active,
-            &shortcut('1'),
-            icons::drive(15.0, ic_col(sto_active)),
-            p,
-        ))
-        .child(nav_tab(
-            "History",
-            ViewTab::History,
-            his_active,
-            &shortcut('3'),
-            icons::history(15.0, ic_col(his_active)),
-            p,
-        ))
-        .child(nav_tab(
-            "Events",
-            ViewTab::Events,
-            evt_active,
-            &shortcut('4'),
-            icons::alert(15.0, ic_col(evt_active)),
-            p,
-        ));
+pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_panel: bool) -> El {
+    let available = width - insets.leading - insets.trailing - if compact_panel { 258.0 } else { 0.0 };
+    let compact = available < 690.0;
+    let mut tabs = row().gap(2.0).center_y();
+    for (tab, label) in TABS {
+        let active = s.active_tab == tab;
+        let ink = if active { p.accent_text } else { p.text_muted };
+        let (number, icon) = match tab {
+            ViewTab::Activity => ('2', icons::pulse(15.0, ink)),
+            ViewTab::Storage => ('1', icons::drive(15.0, ink)),
+            ViewTab::History => ('3', icons::history(15.0, ink)),
+            ViewTab::Events => ('4', icons::alert(15.0, ink)),
+        };
+        tabs = tabs.child(nav_tab(label, tab, active, &shortcut(number), icon, p, compact));
+    }
 
     let theme_btn = row()
         .key("btn-appearance")
@@ -168,8 +144,12 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets) -> El {
                 .label("KamkmDirStat")
                 .child(icons::logo_mark()),
         )
-        .child(tabs)
-        .child(el().grow(1.0).h_full().window_drag())
+        .child(tabs);
+    bar = bar.child(el().grow(1.0).h_full().window_drag());
+    if compact_panel {
+        bar = bar.child(row().w(248.0).child(super::sidebar::machine_segment(s, p)));
+    }
+    bar = bar
         .child(
             row()
                 .gap(2.0)

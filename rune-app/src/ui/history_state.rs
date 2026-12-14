@@ -21,7 +21,7 @@ pub const HISTORY_MIN_SPAN_MS: i64 = 30_000;
 pub const EVENT_PAGE: usize = 200;
 /// The hint in the Processes panel before anything is inspected.
 pub const PROCESS_HINT: &str =
-    "Hover over the timeline to see the busiest processes at that time. Snapshots are taken every 10 seconds.";
+    "Point to a time on the chart.";
 
 /// Loaded chart data: the points of the range, its alerts (newest first) and the range drawn.
 #[derive(Debug, Clone, Default)]

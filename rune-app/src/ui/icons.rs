@@ -3,10 +3,71 @@
 use rune::{Color, El, LineCap, Shape, canvas};
 
 fn svg_stroke(d: &str, size: f32, color: Color) -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(d, 1.5, LineCap::Round, color);
+    canvas(shape).size(size, size)
+}
+
+pub fn directory(size: f32) -> El {
     let shape = Shape::new()
         .view_box(16.0, 16.0)
-        .stroke_svg(d, 1.5, LineCap::Round, color);
+        .fill_svg(
+            "M1 3Q1 2 2 2H6L8 4H14Q15 4 15 5V13Q15 14 14 14H2Q1 14 1 13Z",
+            crate::theme::hex_color("#D89818"),
+        )
+        .fill_svg("M2 5H14V9H2Z", crate::theme::hex_color("#FFF1CE"))
+        .fill_svg(
+            "M1 7H7L9 5.8H15V12.8Q15 13.6 14 13.6H2Q1 13.6 1 12.8Z",
+            crate::theme::hex_color("#FBC447"),
+        );
     canvas(shape).size(size, size)
+}
+
+pub fn back(size: f32, color: Color) -> El {
+    svg_stroke("M7 3 2 8l5 5M2 8h12", size, color)
+}
+
+pub fn forward(size: f32, color: Color) -> El {
+    svg_stroke("M9 3l5 5-5 5M14 8H2", size, color)
+}
+
+pub fn document(size: f32, color: Color) -> El {
+    svg_stroke("M3 1.5h6l4 4v9H3ZM9 2v4h4M6 9h4M6 11.5h3", size, color)
+}
+
+pub fn pause(size: f32, color: Color) -> El {
+    svg_stroke("M5 3v10M11 3v10", size, color)
+}
+
+pub fn refresh(size: f32, color: Color) -> El {
+    svg_stroke("M13.5 2.5v4h-4M13.25 6.25A5.5 5.5 0 1 0 13.25 10", size, color)
+}
+
+pub fn pin(size: f32, color: Color) -> El {
+    svg_stroke("M5 2h6M6 2v5l-3 3h10l-3-3V2M8 10v4", size, color)
+}
+
+pub fn cut(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M5 6l9 7M5 10l9-7M6 4.5a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 1 1 4.5 0M6 11.5a2.25 2.25 0 1 1-4.5 0 2.25 2.25 0 1 1 4.5 0",
+        size,
+        color,
+    )
+}
+
+pub fn paste(size: f32, color: Color) -> El {
+    svg_stroke("M5.5 3H3v11h10V3h-2.5M5.5 1.5h5v3h-5zM6 8h4M6 11h3", size, color)
+}
+
+pub fn preview(size: f32, color: Color) -> El {
+    svg_stroke("M1.5 3h13v10h-13zM9 3v10", size, color)
+}
+
+pub fn camera(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M1.5 5h3l1.5-2h4l1.5 2h3v8h-13zM10.5 8.5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0",
+        size,
+        color,
+    )
 }
 
 pub fn pulse(size: f32, color: Color) -> El {
@@ -36,7 +97,12 @@ pub fn alert(size: f32, color: Color) -> El {
 pub fn theme(size: f32, color: Color) -> El {
     let shape = Shape::new()
         .view_box(16.0, 16.0)
-        .stroke_svg("M14.25 8A6.25 6.25 0 1 1 1.75 8a6.25 6.25 0 0 1 12.5 0Z", 1.5, LineCap::Round, color)
+        .stroke_svg(
+            "M14.25 8A6.25 6.25 0 1 1 1.75 8a6.25 6.25 0 0 1 12.5 0Z",
+            1.5,
+            LineCap::Round,
+            color,
+        )
         .fill_svg("M8 1.75a6.25 6.25 0 0 1 0 12.5Z", color);
     canvas(shape).size(size, size)
 }
@@ -130,11 +196,7 @@ pub fn net(size: f32, color: Color) -> El {
 }
 
 pub fn list(size: f32, color: Color) -> El {
-    svg_stroke(
-        "M5.5 4h8 M5.5 8h8 M5.5 12h8 M2.5 4h.01 M2.5 8h.01 M2.5 12h.01",
-        size,
-        color,
-    )
+    svg_stroke("M5.5 4h8 M5.5 8h8 M5.5 12h8 M2.5 4h.01 M2.5 8h.01 M2.5 12h.01", size, color)
 }
 
 pub fn search(size: f32, color: Color) -> El {
@@ -162,7 +224,12 @@ pub fn check(size: f32, color: Color) -> El {
 
 pub fn logo_mark() -> El {
     let tile_bg = crate::theme::hex_color("#252830");
-    let tile_border = Color { r: 1.0, g: 1.0, b: 1.0, a: 0.12 };
+    let tile_border = Color {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+        a: 0.12,
+    };
     let blue = crate::theme::hex_color("#4392f7");
     let coral = crate::theme::hex_color("#f07554");
     let green = crate::theme::hex_color("#58c97d");
@@ -262,7 +329,11 @@ pub fn trash_can(size: f32, color: Color) -> El {
 }
 
 pub fn shield_alert(size: f32, color: Color) -> El {
-    svg_stroke("M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4z M8 5.25v3 M8 10.75h.01", size, color)
+    svg_stroke(
+        "M8 1.75 2.75 3.75v4c0 3.1 2.2 5.4 5.25 6.5 3.05-1.1 5.25-3.4 5.25-6.5v-4z M8 5.25v3 M8 10.75h.01",
+        size,
+        color,
+    )
 }
 
 pub fn file_open(size: f32, color: Color) -> El {

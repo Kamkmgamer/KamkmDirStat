@@ -167,7 +167,7 @@ pub(crate) fn row_fill(selected: bool, flash: bool, p: Palette) -> Color {
 // -----------------------------------------------------------------------------------------
 // Toolbar
 
-fn toolbar(s: &AppState, p: Palette) -> El {
+fn toolbar(s: &AppState, p: Palette, width: f32) -> El {
     let ws = s.active_ws();
     let stw = &ws.storage;
     let local = s.machine_tab == MachineTab::Local;
@@ -226,11 +226,9 @@ fn toolbar(s: &AppState, p: Palette) -> El {
             sub = sub.child(text("Incomplete").font(fs(12.0)).color(p.warning_fg));
         }
     } else if stw.placeholder.is_none() && !ws.scanning {
-        let line = match crate::ui::server_view::monitoring_line(s) {
-            Some(l) => l,
-            None => "Pick drives or a server on the left.".to_string(),
-        };
-        sub = sub.child(text(line).font(fs(12.0)).color(p.text_muted));
+        if let Some(line) = crate::ui::server_view::monitoring_line(s) {
+            sub = sub.child(text(line).font(fs(12.0)).color(p.text_muted).truncate());
+        }
     }
 
     let mut right = row().gap(8.0).center_y();
@@ -239,7 +237,7 @@ fn toolbar(s: &AppState, p: Palette) -> El {
         let focused_border = if stw.files_mode { p.accent_text } else { p.input };
         let field = row()
             .key("search-box")
-            .w(340.0)
+            .w((width - 185.0).clamp(140.0, 340.0))
             .h(30.0)
             .pl(9.0)
             .pr(8.0)
@@ -298,13 +296,15 @@ fn toolbar(s: &AppState, p: Palette) -> El {
         }
     }
 
-    row()
+    let stacked = width < 820.0;
+    let layout = if stacked { col() } else { row().center_y() };
+    let title = col().min_w(0.0).child(crumbs).child(sub);
+    layout
         .w_full()
         .pt(14.0)
         .pb(12.0)
         .gap(8.0)
-        .center_y()
-        .child(col().grow(1.0).min_w(0.0).child(crumbs).child(sub))
+        .child(if stacked { title.w_full() } else { title.grow(1.0) })
         .child(right)
 }
 
@@ -1039,14 +1039,24 @@ fn clean_row(it: &CleanItem, open: bool, busy: bool, p: Palette) -> El {
 // -----------------------------------------------------------------------------------------
 // Placeholders
 
-fn welcome(p: Palette) -> El {
-    col()
+fn welcome(p: Palette, panel_open: bool) -> El {
+    let mut body = col()
         .w_full()
         .h_full()
         .center()
         .gap(10.0)
-        .child(text("See what is filling your drives").font(fs_semi(18.0)).color(p.text))
-        .child(text("Pick drives or a server on the left.").font(fs(13.0)).color(p.text_muted))
+        .child(icons::drive(36.0, p.accent_text))
+        .child(text("Scan a drive or folder").font(fs_semi(18.0)).color(p.text));
+    if panel_open {
+        body = body.child(text("Choose a location, then select Scan.").font(fs(13.0)).color(p.text_muted));
+    } else {
+        body = body.child(btn_sm("show-locations", Some(icons::panel(15.0, p.text)), "Choose location", false, p)
+            .on_press(|state: &mut AppState| {
+                state.settings.sidebar_open = true;
+                state.save_prefs();
+            }));
+    }
+    body
 }
 
 fn placeholder_box(s: &AppState, p: Palette) -> El {
@@ -1337,7 +1347,7 @@ pub(crate) fn toast_view(s: &AppState, p: Palette) -> Option<El> {
 // -----------------------------------------------------------------------------------------
 // The view
 
-pub fn view(s: &AppState, p: Palette) -> El {
+pub fn view(s: &AppState, p: Palette, width: f32) -> El {
     let ws = s.active_ws();
     let stw = &ws.storage;
     let content = if stw.clean_on() {
@@ -1351,7 +1361,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
     } else if let Some(prompt) = crate::ui::server_view::scan_prompt(s, p) {
         prompt
     } else {
-        welcome(p)
+        welcome(p, s.settings.sidebar_open)
     };
 
     let mut root = col()
@@ -1373,7 +1383,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
             let alt = tx.mods().alt;
             st::nav_press(s, btn, alt);
         })
-        .child(toolbar(s, p));
+        .child(toolbar(s, p, width));
 
     if !stw.ready() {
         // Before a scan the list area holds the welcome text or the scan's progress, and
