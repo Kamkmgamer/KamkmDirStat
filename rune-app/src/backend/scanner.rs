@@ -759,19 +759,29 @@ mod tests {
                 std::fs::create_dir_all(dir.0.join(format!("d{i}")).join(format!("e{j}"))).unwrap();
             }
         }
-        let progress = Arc::new(ScanProgress::default());
-        let p = progress.clone();
-        let path = dir.0.clone();
-        let worker = std::thread::spawn(move || scan_local(&[path], &p));
-        while progress.dirs.load(Ordering::Relaxed) == 0 && !progress.done.load(Ordering::Relaxed) {
-            std::thread::yield_now();
+        // A fast machine can walk the whole fixture before this thread gets to cancel, so a
+        // run that finished first is tried again; the cancel must land in one of them.
+        for _ in 0..5 {
+            let progress = Arc::new(ScanProgress::default());
+            let p = progress.clone();
+            let path = dir.0.clone();
+            let worker = std::thread::spawn(move || scan_local(&[path], &p));
+            while progress.dirs.load(Ordering::Relaxed) == 0 && !progress.done.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            let start = Instant::now();
+            progress.cancel();
+            let res = worker.join().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(2), "took {:?} to stop", start.elapsed());
+            if res.is_ok() {
+                assert_eq!(progress.dirs.load(Ordering::Relaxed), 4401, "an unfinished walk was not cancelled");
+                continue;
+            }
+            assert_eq!(res.unwrap_err(), ScanError::Cancelled);
+            assert!(progress.dirs.load(Ordering::Relaxed) < 4401, "the walk went on to the end");
+            return;
         }
-        let start = Instant::now();
-        progress.cancel();
-        let res = worker.join().unwrap();
-        assert!(start.elapsed() < Duration::from_secs(2), "took {:?} to stop", start.elapsed());
-        assert_eq!(res.unwrap_err(), ScanError::Cancelled);
-        assert!(progress.dirs.load(Ordering::Relaxed) < 4401, "the walk went on to the end");
+        panic!("every scan finished before it could be cancelled");
     }
 
     #[test]
