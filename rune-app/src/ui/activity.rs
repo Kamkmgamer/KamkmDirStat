@@ -542,7 +542,7 @@ fn processes(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette) -> E
 
 // ---- The view ----
 
-pub fn view(s: &AppState, p: Palette) -> El {
+pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
     let which = s.machine_tab;
     let ws = s.active_ws();
     let mon = &ws.mon;
@@ -629,7 +629,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
                 ..Default::default()
             }))
         };
-        heading = heading.child(text(format!("{label} · {detail}")).key("act-privilege").font(fs(11.5)).color(p.text_faint).truncate());
+        heading = heading.child(text(label).help(detail).key("act-privilege").font(fs(11.5)).color(p.text_muted).truncate());
     }
     let head = row().w_full().px(16.0).pt(14.0).pb(6.0).gap(10.0).center_y().child(heading).child(actions);
 
@@ -711,7 +711,7 @@ pub fn view(s: &AppState, p: Palette) -> El {
     if s.layout_editing {
         content = content.child(layout_bar(s, p));
     }
-    content = content.child(dashboard(s, &sample, privilege_of(hello), p));
+    content = content.child(dashboard(s, &sample, privilege_of(hello), p, content_width));
 
     col()
         .grow(1.0)
@@ -1353,9 +1353,9 @@ fn resize_handles(id: &'static str, r: Rect, p: Palette) -> Vec<El> {
 }
 
 /// Lays the sections out on the grid; while editing each gets its tools and resize edges.
-fn dashboard(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette) -> El {
+fn dashboard(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette, content_width: f32) -> El {
     let g = no_gpu(s);
-    let width = dash_width(s);
+    let width = if s.act.dash_rect[2] > 40.0 { dash_width(s) } else { (content_width - 32.0).max(1.0) };
     let ids = visible_cards(s);
     let (rects, height) = dl::place(&s.act.dash, &ids, g, width);
     let dragging = s.act.drag.as_ref().filter(|d| d.started).map(|d| d.id);
@@ -1389,7 +1389,7 @@ fn dashboard(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette) -> E
                     .cursor(Cursor::Grab)
                     .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| on_move_drag(s, id, d, tx)),
             );
-            cell = cell.child(row().absolute(0.0, 0.0).w(r.w).pt(7.0).pr(7.0).justify_end().child(card_tools(id, p)));
+            cell = cell.child(row().key(format!("tools-layer-{id}")).absolute(0.0, 0.0).w(r.w).pt(7.0).pr(7.0).justify_end().child(card_tools(id, p)));
             if Some(id) != dragging {
                 for h in resize_handles(id, r, p) {
                     cell = cell.child(h);

@@ -41,6 +41,11 @@ pub const fn fs_bold(size: f32) -> TextStyle {
     TextStyle::new(size, 650.0)
 }
 
+pub fn tool(label: &'static str, icon: El, palette: crate::theme::Palette) -> El {
+    row().role("button").label(label).help(label).focusable(true).size(30.0, 30.0)
+        .center().radius(5.0).hover(palette.hover).child(icon)
+}
+
 pub fn h_div(c: Color) -> El {
     el().w_full().h(1.0).fill(c)
 }
@@ -66,25 +71,32 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     cx.caption_color(p.text);
     let insets = cx.chrome_insets();
     let mut main_row = row().w_full().grow(1.0).min_h(0.0);
-    if s.settings.sidebar_open {
-        main_row = main_row.child(sidebar::view(s, p)).child(v_div(p.border));
+    let compact_panel = s.settings.sidebar_open && s.machine_tab == state::MachineTab::Local
+        && !matches!(s.active_tab, ViewTab::Storage);
+    let sidebar = s.settings.sidebar_open && !compact_panel;
+    let width = cx.window_size().0;
+    let panel_width = if width < 1000.0 { 244.0 } else { 296.0 };
+    let content_width = if sidebar { width - panel_width - 1.0 } else { width };
+    if sidebar {
+        main_row = main_row.child(sidebar::view(s, p).w(panel_width)).child(v_div(p.border));
     }
 
     let content = match s.active_tab {
-        ViewTab::Activity => activity::view(s, p).key("view-activity"),
-        ViewTab::Storage => storage::view(s, p).key("view-storage"),
-        ViewTab::History => history_view::view_history(s, p).key("view-history"),
+        ViewTab::Activity => activity::view(s, p, content_width).key("view-activity"),
+        ViewTab::Storage => storage::view(s, p, content_width).key("view-storage"),
+        ViewTab::History => history_view::view_history(s, p, content_width).key("view-history"),
         ViewTab::Events => history_view::view_events(s, p).key("view-events"),
     };
     main_row = main_row.child(content);
 
-    let mut root = el().w_full().h_full().fill(p.canvas).child(
-        col()
+    let mut layout = col()
             .w_full()
             .h_full()
-            .child(titlebar::view(s, p, insets))
+            .child(titlebar::view(s, p, insets, width, compact_panel))
             .child(h_div(p.border))
-            .child(main_row)
+            .child(main_row);
+    if matches!(s.active_tab, ViewTab::Storage) {
+        layout = layout
             .child(h_div(p.border))
             .child(
                 row()
@@ -100,8 +112,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                             .color(p.text_muted)
                             .truncate(),
                     ),
-            ),
-    );
+            );
+    }
+    let mut root = el().w_full().h_full().fill(p.canvas).child(layout);
 
     // The Storage toast (deletes, Clean up, opening files, drive search) shows on every tab, as
     // the Go page's one toast does; the Storage view draws it itself.

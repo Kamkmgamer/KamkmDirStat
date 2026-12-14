@@ -10,7 +10,7 @@ use crate::format::{format_count, format_rate};
 use crate::theme::{Palette, with_alpha};
 use crate::ui::history_state::{
     EVENT_PAGE, EVENT_TYPES, HistoryData, alerts_near_in, PROCESS_HINT, ProcessPanel, chart_layout, coverage_text, date_time_label,
-    event_type_label, event_when, history_gap, history_ticks, machine_name, metric_label, metric_value, process_meta,
+    event_type_label, event_when, history_gap, history_ticks, metric_label, metric_value, process_meta,
     rate_max, readout_text, severity_label, smooth, time_label, trace_smooth,
 };
 use crate::ui::state::{AppState, HistoryMetric, ViewTab};
@@ -112,13 +112,8 @@ fn storage_notice(key: &str, msg: &str, p: Palette) -> Option<El> {
     })
 }
 
-fn header(title: &str, sub: String, p: Palette) -> El {
-    col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(text(title).font(fs_bold(16.0)).color(p.text))
-        .child(text(sub).font(fs(12.0)).color(p.text_muted).truncate())
+fn header(title: &str, p: Palette) -> El {
+    text(title).font(fs_bold(16.0)).color(p.text).grow(1.0).min_w(72.0)
 }
 
 fn empty_state(key: &str, title: &str, detail: &str, p: Palette) -> El {
@@ -521,7 +516,6 @@ fn processes_panel(s: &AppState, p: Palette) -> El {
         }
     }
     col()
-        .w(310.0)
         .h_full()
         .radius(9.0)
         .fill(p.surface)
@@ -542,8 +536,7 @@ fn processes_panel(s: &AppState, p: Palette) -> El {
         .child(body.key(scroll_key).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
 }
 
-pub fn view_history(s: &AppState, p: Palette) -> El {
-    let machine = s.shown_history_machine();
+pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
     let refresh = refresh_button("hist-refresh", p).on_press(|s: &mut AppState| s.load_history());
     let clear = row()
         .key("hist-clear")
@@ -566,7 +559,8 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
         .pb(12.0)
         .gap(8.0)
         .center_y()
-        .child(header("History", format!("{} · last 72 hours", machine_name(&machine)), p))
+        .flex_wrap()
+        .child(header("History", p))
         .child(machine_picker(s, "hist-machine", "Computer whose history is shown", p))
         .child(refresh)
         .child(clear);
@@ -592,7 +586,7 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
                 .checked(on)
                 .focusable(true)
                 .h(28.0)
-                .px(12.0)
+                .px(if width < 950.0 { 6.0 } else { 12.0 })
                 .gap(6.0)
                 .center_y()
                 .radius(7.0)
@@ -642,7 +636,7 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
             format!("Zoom from {} to {}", time_label(d.start_ms.min(d.current_ms)), time_label(d.start_ms.max(d.current_ms)))
         }
         (Some(d), None, Some(t)) if !d.points.is_empty() => readout(d, t),
-        _ => "Hover to inspect · drag to zoom".to_string(),
+        _ => "Drag to zoom".to_string(),
     };
     let coverage = match (data, &s.hist.error) {
         (_, Some(_)) => "Could not load history".to_string(),
@@ -656,7 +650,8 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
         .gap(16.0)
         .center_y()
         .child(row().grow(1.0).min_w(0.0).child(text(readout_line).key("history-readout").font(fs(11.5)).color(p.text_muted).truncate()))
-        .child(text(coverage.clone()).key("history-coverage").font(fs(11.5)).color(p.text_faint).help(coverage));
+        .child(text(coverage.clone()).key("history-coverage").font(fs(11.5)).color(p.text_muted)
+            .max_w((width - 475.0).max(140.0)).truncate().help(coverage));
 
     let chart_panel = col()
         .grow(1.0)
@@ -672,7 +667,8 @@ pub fn view_history(s: &AppState, p: Palette) -> El {
         .child(h_div(p.border))
         .child(foot);
 
-    let grid = row().w_full().grow(1.0).min_h(0.0).px(16.0).pb(16.0).gap(12.0).child(chart_panel).child(processes_panel(s, p));
+    let processes = processes_panel(s, p).w((width * 0.29).clamp(205.0, 310.0));
+    let grid = row().w_full().grow(1.0).min_h(0.0).px(16.0).pb(16.0).gap(12.0).child(chart_panel).child(processes);
 
     let mut view = col().grow(1.0).h_full().min_h(0.0).min_w(0.0).fill(p.canvas).child(head);
     if let Some(n) = storage_notice("history-storage", &s.hist.storage_warning, p) {
@@ -726,15 +722,17 @@ fn event_row(e: &SystemEvent, p: Palette) -> El {
         title = title.child(text(severity_label(Some(e.severity))).font(fs_medium(11.5)).color(severity_color(e.severity, p)));
     }
     let mut body = col().grow(1.0).min_w(0.0).gap(3.0).child(title);
-    if e.shows_message() {
+    if e.shows_message() && e.kind == crate::backend::history::EventKind::ProcessNew {
+        body = body.help(e.detail.clone());
+    } else if e.shows_message() {
         body = body.child(text(e.detail.clone()).font(fs(12.0)).color(p.text_muted).w_full().wrap());
     }
-    let details = e.details();
+    let details = if e.process.is_none() && e.shows_message() { String::new() } else { e.details() };
     let cmd = e.process.as_ref().map(|p| p.cmd.clone()).unwrap_or_default();
     if !details.is_empty() || !cmd.is_empty() {
         let mut meta = row().w_full().gap(10.0);
         if !details.is_empty() {
-            meta = meta.child(text(details).font(fs(11.5)).color(p.text_faint));
+            meta = meta.child(text(details.clone()).font(fs(11.5)).color(p.text_muted).shrink().truncate().help(details));
         }
         if !cmd.is_empty() {
             meta = meta.child(text(cmd.clone()).font(fs(11.5)).color(p.text_faint).grow(1.0).min_w(0.0).truncate().help(cmd));
@@ -801,7 +799,6 @@ pub fn event_count_text(s: &AppState) -> String {
 }
 
 pub fn view_events(s: &AppState, p: Palette) -> El {
-    let machine = s.shown_history_machine();
     let refresh = refresh_button("events-refresh", p).on_press(|s: &mut AppState| {
         s.load_machine_list();
         s.load_events();
@@ -813,7 +810,8 @@ pub fn view_events(s: &AppState, p: Palette) -> El {
         .pb(12.0)
         .gap(8.0)
         .center_y()
-        .child(header("Events", machine_name(&machine), p))
+        .flex_wrap()
+        .child(header("Events", p))
         .child(machine_picker(s, "events-machine", "Computer whose events are shown", p))
         .child(refresh);
 

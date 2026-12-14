@@ -9,7 +9,7 @@ use crate::ui::state::{AppState, MachineTab};
 use crate::ui::{fs, fs_bold, fs_medium, h_div};
 use rune::{Color, El, ScrollSpec, col, el, row, text, text_input};
 
-fn machine_segment(s: &AppState, p: Palette) -> El {
+pub(super) fn machine_segment(s: &AppState, p: Palette) -> El {
     let local_active = s.machine_tab == MachineTab::Local;
     let seg_btn = |label: &str, tab: MachineTab, active: bool, icon: El| {
         row()
@@ -388,17 +388,6 @@ pub fn view(s: &AppState, p: Palette) -> El {
 
     let status_row = row().w_full().child(text(status_msg).font(fs(12.5)).color(status_col).w_full().wrap());
 
-    let privacy = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(icons::lock(14.0, p.text_faint))
-        .child(
-            text("Nothing is uploaded or remembered")
-                .font(fs(11.5))
-                .color(p.text_faint),
-        );
-
     let top = col()
         .w_full()
         .gap(18.0)
@@ -413,14 +402,12 @@ pub fn view(s: &AppState, p: Palette) -> El {
         });
 
     col()
-        .w(296.0)
         .h_full()
         .min_h(0.0)
         .padding(16.0)
         .gap(16.0)
         .fill(p.chrome)
         .child(top.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0))
-        .child(privacy)
 }
 
 #[cfg(test)]
