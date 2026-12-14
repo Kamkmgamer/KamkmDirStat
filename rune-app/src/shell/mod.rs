@@ -34,9 +34,13 @@ pub const APP_MUTEX: &str = r"Local\KamkmDirStat.App";
 pub const SHOW_WINDOW_MESSAGE: &str = "KamkmDirStat.ShowWindow";
 /// The names of the mutex and the show-window message this process uses. Debug builds append
 /// `KAMKM_INSTANCE_SUFFIX` to both, so a test copy can run beside the installed app (Go or
-/// Rust) without touching it; release builds always use the fixed names the installer knows.
+/// Rust) without touching it; normal release builds use the fixed names the installer knows.
 pub fn instance_names() -> (String, String) {
-    let suffix = if cfg!(debug_assertions) { std::env::var("KAMKM_INSTANCE_SUFFIX").unwrap_or_default() } else { String::new() };
+    let suffix = if cfg!(any(debug_assertions, feature = "profile-instance")) {
+        std::env::var("KAMKM_INSTANCE_SUFFIX").unwrap_or_default()
+    } else {
+        String::new()
+    };
     (format!("{APP_MUTEX}{suffix}"), format!("{SHOW_WINDOW_MESSAGE}{suffix}"))
 }
 
