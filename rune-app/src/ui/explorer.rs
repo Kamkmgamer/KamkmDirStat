@@ -18,7 +18,9 @@ use std::{
     sync::Arc,
 };
 
+mod split;
 mod rename;
+mod watch;
 mod transfers;
 mod actions;
 
@@ -113,6 +115,8 @@ struct RowMeta {
 #[derive(Default)]
 pub struct Explorer {
     transfers: transfers::Transfers,
+    pane: split::Pane,
+    watch: watch::Watch,
     local: Tabs,
     remote: Tabs,
     target: Option<(MachineTab, bool)>,
@@ -166,6 +170,7 @@ impl Explorer {
 
     pub(crate) fn shutdown(&mut self) {
         transfers::shutdown(self);
+        self.watch = Default::default();
     }
 
     fn tabs(&self) -> &Tabs {
@@ -305,6 +310,9 @@ pub(super) fn drives_removed(state: &mut AppState, roots: &[PathBuf]) {
     {
         state.storage_ui.confirm = None;
     }
+    if state.explorer.pane.path.as_deref().is_some_and(removed) {
+        split::close(state);
+    }
     let b = &mut state.explorer;
     b.local.closed.retain_mut(|t| {
         if removed(Path::new(&t.path)) {
@@ -352,6 +360,7 @@ pub fn disconnect(state: &mut AppState) {
 }
 
 pub fn poll(state: &mut AppState) -> bool {
+    watch::poll(state);
     if state.active_tab != ViewTab::Explorer {
         return false;
     }
@@ -379,6 +388,7 @@ fn load(state: &mut AppState, reset: bool) {
     let browser = &mut state.explorer;
     let path = browser.path().to_owned();
     browser.clear_selection();
+    browser.watch = Default::default();
     browser.generation += 1;
     let generation = browser.generation;
     browser.entries = Arc::default();
@@ -408,8 +418,9 @@ fn load(state: &mut AppState, reset: bool) {
         "explorer-list",
         move || -> Result<_, String> {
             if !remote {
+                let stamp = watch::modified(Path::new(&path));
                 return explorer::list(Path::new(&path))
-                    .map(|(entries, skipped)| (path, entries, skipped))
+                    .map(|(entries, skipped)| (path, entries, skipped, stamp))
                     .map_err(|error| error.to_string());
             }
             let session = machine.and_then(|machine| machine.session()).ok_or("SSH session closed")?;
@@ -440,7 +451,7 @@ fn load(state: &mut AppState, reset: bool) {
                     })
                 })
                 .collect();
-            Ok((path, entries, skipped))
+            Ok((path, entries, skipped, None))
         },
         move |state, result| {
             let browser = &mut state.explorer;
@@ -450,7 +461,8 @@ fn load(state: &mut AppState, reset: bool) {
             browser.loading = false;
             match result {
                 Err(error) => browser.error = Some(error),
-                Ok((path, entries, skipped)) => {
+                Ok((path, entries, skipped, stamp)) => {
+                    browser.watch.stamp = stamp;
                     if browser.path().is_empty() {
                         browser.tab_mut().path = path.clone();
                         browser.address = TextEdit::new(path);
@@ -1108,8 +1120,10 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
             tx.scroll_into_view(format!("browse-tab-{index}"));
         }
         _ if event.is_command('w') => close_tab(state),
+        Key::Function(6) if local && !typing => split::toggle(state),
         Key::Function(5) => {
             load(state, false);
+            if local && let Some(path) = state.explorer.pane.path.clone() { split::open(state, path); }
         }
         _ if event.is_command('r') => load(state, false),
         Key::Left | Key::Right if event.mods.alt => travel(state, event.key == Key::Left),
@@ -1702,6 +1716,7 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
         }
         if entry.dir {
             items.push(("tab", "Open in new tab".into()));
+            if local { items.push(("pane", "Open in second pane".into())); }
             items.push(("scan", "Analyze folder".into()));
             if local {
                 items.push((
@@ -1782,6 +1797,7 @@ fn context_menu(state: &mut AppState, index: usize, at: rune::PointerPress, tx: 
         match id {
             "open" => activate(state, index),
             "tab" => open_in_tab(state, path, tx),
+            "pane" => split::open(state, path.into()),
             "scan" => scan_path(state, path),
             "pin" => pin(state, path),
             "external" => shell_open(state, path, OpenAction::Open),
@@ -1876,8 +1892,11 @@ fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table
 pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
     let browser = &state.explorer;
     let preview_width = (width * 0.42).clamp(160.0, 280.0);
+    let split = browser.pane.path.is_some() && state.machine_tab == MachineTab::Local && browser.preview.is_none();
+    let stacked = split && width < 560.0;
+    let pane_width = if stacked { width } else { (width * 0.46).max(255.0) };
     let table_width = width - if browser.preview.is_some() { preview_width + 1.0 }
-        else { 0.0 };
+        else if split && !stacked { pane_width + 1.0 } else { 0.0 };
     let mut body = col().grow(1.0).min_w(0.0).min_h(0.0).h_full();
     if browser.tabs().items.is_empty() || browser.target.map(|target| target.0) != Some(state.machine_tab) {
         return body;
@@ -2036,6 +2055,13 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
                     ),
                 ),
         );
+    }
+    if split {
+        let pane = split::view(state, palette, pane_width);
+        if stacked {
+            return body.child(content).child(h_div(palette.border)).child(el().grow(1.0).min_h(0.0).w_full().child(pane));
+        }
+        content = content.child(super::v_div(palette.border)).child(pane);
     }
     body.child(content)
 }

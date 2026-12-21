@@ -309,6 +309,29 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
                 tx.focus_when_shown("browse-name", true);
             })
         };
+        let split = browser.pane.path.is_some();
+        let split_label = if split {
+            "Close second pane (F6)"
+        } else {
+            "Open second pane (F6)"
+        };
+        let mut pane = tool(
+            split_label,
+            icons::panel(16.0, if split { p.accent_text } else { p.text }),
+            p,
+        )
+        .key("browse-split")
+        .checked(split)
+        .on_press(split::toggle);
+        if split {
+            pane = pane.fill(p.accent_surface);
+            if width >= 540.0 {
+                pane = pane
+                    .w(77.0)
+                    .gap(5.0)
+                    .child(text("Split on").font(fs(12.0)).color(p.accent_text));
+            }
+        }
         let can_paste = native_clipboard(s) || browser.clipboard.is_some();
         let paste_disabled = unavailable
             .or_else(|| {
@@ -324,6 +347,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
                 Prompt::Folder,
                 unavailable.or(blocked),
             ))
+            .child(pane)
             .child(divider())
             .child(
                 control(s, p, Action::Cut, "", needs_selection)
