@@ -86,6 +86,7 @@ pub(super) fn poll(s: &mut AppState) {
         || b.preview.is_some()
         || b.editing_address
         || transfers::busy(b)
+        || s.commands.open
         || s.storage_ui.confirm.is_some()
     {
         return;

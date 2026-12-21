@@ -155,6 +155,7 @@ pub struct AppState {
     // Dialogs & notices
     pub appearance_open: bool,
     pub preferences: super::preferences::Preferences,
+    pub commands: super::commands::Commands,
     pub processes: super::processes::Processes,
     pub fps: super::fps::Fps,
     pub theme_pane: crate::ui::theme_edit::ThemePane,
@@ -248,6 +249,7 @@ impl AppState {
             event_filter_severity: None,
             appearance_open: false,
             preferences: Default::default(),
+            commands: Default::default(),
             processes: Default::default(),
             fps: Default::default(),
             theme_pane: Default::default(),

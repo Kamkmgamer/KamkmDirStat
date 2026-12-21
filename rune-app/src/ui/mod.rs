@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod activity_layout;
+pub mod commands;
 pub mod processes;
 pub mod fps;
 pub mod activity_state;
@@ -136,6 +137,9 @@ fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets,
 fn overlays(s: &AppState, p: crate::theme::Palette, mut root: El, window: (f32, f32)) -> El {
     if let Some(overlay) = fps::overlay(s, p) {
         root = root.child(overlay);
+    }
+    if s.commands.open {
+        root = root.child(commands::view(s, p, window));
     }
     // The Storage toast (deletes, Clean up, opening files, drive search) shows on every tab, as
     // the Go page's one toast does; the Storage view draws it itself.

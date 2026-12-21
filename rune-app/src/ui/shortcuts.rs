@@ -41,33 +41,7 @@ pub fn global(s: &mut AppState, ev: &KeyEvent) -> bool {
     if dialog_open(s) {
         return false;
     }
-    if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
-        match &ev.key {
-            Key::Command(',') => {
-                super::preferences::open(s);
-                return true;
-            }
-            Key::Command('b') | Key::Command('B') => {
-                s.settings.sidebar_open = !s.settings.sidebar_open;
-                s.save_prefs();
-                return true;
-            }
-            _ => {}
-        }
-        let tab = match &ev.key {
-            Key::Command('1') => Some(ViewTab::Storage),
-            Key::Command('2') => Some(ViewTab::Activity),
-            Key::Command('3') => Some(ViewTab::History),
-            Key::Command('4') => Some(ViewTab::Events),
-            Key::Command('5') => Some(ViewTab::Explorer),
-            _ => None,
-        };
-        if let Some(t) = tab {
-            s.set_tab(t);
-            return true;
-        }
-    }
-    false
+    super::commands::run_global(s, ev)
 }
 
 /// The Storage view's own keys (added by the Storage view's work).
