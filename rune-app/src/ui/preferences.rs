@@ -1,0 +1,327 @@
+//! The settings pages share the existing theme editor and modal keyboard handling.
+use super::{
+    fs, fs_medium, h_div, icons,
+    state::{AppState, ViewTab},
+};
+use crate::{
+    settings::{Renderer},
+    theme::Palette,
+};
+use rune::{El, col, el, row, text};
+
+#[derive(Debug, Default, Copy, Clone, PartialEq)]
+pub enum Page {
+    General,
+    #[default]
+    Appearance,
+}
+
+#[derive(Default)]
+pub struct Preferences {
+    pub page: Page,
+    pub running_renderer: Renderer,
+}
+
+pub fn open(s: &mut AppState) {
+    s.preferences.page = Page::General;
+    s.appearance_open = true;
+}
+
+fn control(key: &str, label: &str, active: bool, p: Palette) -> El {
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(label.to_owned())
+        .checked(active)
+        .focusable(true)
+        .h(31.0)
+        .px(11.0)
+        .center()
+        .radius(6.0)
+        .fill(if active { p.accent_surface } else { p.surface_raised })
+        .border(1.0, if active { p.accent_text } else { p.border_strong })
+        .hover(p.hover)
+        .child(
+            text(label.to_owned())
+                .font(fs_medium(12.5))
+                .color(if active { p.accent_text } else { p.text }),
+        )
+}
+
+fn toggle(key: &'static str, name: &'static str, on: bool, p: Palette) -> El {
+    row()
+        .key(key)
+        .role("switch")
+        .label(name)
+        .checked(on)
+        .focusable(true)
+        .size(40.0, 23.0)
+        .radius(12.0)
+        .fill(if on { p.accent } else { p.border_strong })
+        .child(
+            el().size(17.0, 17.0)
+                .radius(9.0)
+                .fill(if on { p.accent_fg } else { p.text })
+                .absolute(if on { 20.0 } else { 3.0 }, 3.0),
+        )
+}
+
+fn navigation(s: &AppState, p: Palette, wide: bool) -> El {
+    let mut list = if wide {
+        col().w(210.0).h_full().padding(14.0).pt(24.0).gap(5.0).fill(p.chrome)
+    } else {
+        row().w_full().px(14.0).py(8.0).gap(4.0).fill(p.chrome).scroll_x()
+    };
+    for (page, icon) in [
+        (Page::General, icons::settings as fn(f32, rune::Color) -> El),
+        (Page::Appearance, icons::sun),
+    ] {
+        let active = page == s.preferences.page;
+        let ink = if active { p.accent_text } else { p.text };
+        let name = format!("{page:?}");
+        let mut item = row()
+            .key(format!("settings-{name}"))
+            .role("button")
+            .label(name.clone())
+            .checked(active)
+            .h(if wide { 40.0 } else { 34.0 })
+            .px(12.0)
+            .gap(10.0)
+            .center_y()
+            .radius(7.0)
+            .focusable(true)
+            .hover(p.hover)
+            .fill(if active { p.accent_surface } else { p.chrome })
+            .on_press_tx(move |s: &mut AppState, tx| {
+                if s.preferences.page != page {
+                    let draft = s.theme_pane != super::theme_edit::ThemePane::None;
+                    s.close_theme_panes();
+                    if draft {
+                        s.after_theme_change();
+                    }
+                    s.preferences.page = page;
+                    tx.instant();
+                }
+            })
+            .child(icon(17.0, if active { ink } else { p.text_muted }))
+            .child(text(name).font(fs_medium(13.5)).color(ink));
+        if wide {
+            item = item.w_full();
+        }
+        list = list.child(item);
+    }
+    list
+}
+
+pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
+    let wide = width >= 900.0;
+    let available = (width - if wide { 211.0 } else { 0.0 } - 48.0).clamp(420.0, 760.0);
+    let (title, subtitle) = match s.preferences.page {
+        Page::General => ("General", "Choose how the app starts, renders and refreshes live data."),
+        Page::Appearance => ("Appearance", "Choose a theme and arrange your Activity dashboard."),
+    };
+    let head = row()
+        .w_full()
+        .h(44.0)
+        .pl(left + 12.0)
+        .center_y()
+        .gap(10.0)
+        .fill(p.chrome)
+        .window_drag()
+        .child(
+            super::tool("Back to app (Esc)", icons::back(18.0, p.text), p)
+                .key("appearance-close")
+                .on_press_tx(|s: &mut AppState, tx| {
+                    s.close_appearance();
+                    tx.instant();
+                }),
+        )
+        .child(text("Settings").font(fs_medium(15.0)).color(p.text));
+    let page = col()
+        .w(available)
+        .gap(16.0)
+        .pt(26.0)
+        .pb(32.0)
+        .child(
+            col()
+                .gap(5.0)
+                .child(text(title).font(super::fs_bold(24.0)).color(p.text))
+                .child(text(subtitle).font(fs(13.5)).color(p.text_muted).wrap()),
+        )
+        .child(page(s, p, available));
+    let scroll = col()
+        .key(format!("settings-body-{:?}", s.preferences.page))
+        .scroll(rune::ScrollSpec::default())
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .items_center()
+        .child(page);
+    let content = if wide {
+        row()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(navigation(s, p, true))
+            .child(super::v_div(p.border))
+            .child(scroll.h_full())
+    } else {
+        col()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .child(navigation(s, p, false))
+            .child(h_div(p.border))
+            .child(scroll.w_full())
+    };
+    col()
+        .key("appearance-dialog")
+        .role("dialog")
+        .label("Settings")
+        .w_full()
+        .h_full()
+        .fill(p.canvas)
+        .child(head)
+        .child(h_div(p.border))
+        .child(content)
+        .on_escape(|s: &mut AppState, tx| {
+            if s.theme_draft.picker.is_some() {
+                s.theme_draft.picker = None;
+            } else if s.theme_pane != super::theme_edit::ThemePane::None {
+                s.close_theme_panes();
+                s.after_theme_change();
+            } else {
+                s.close_appearance();
+            }
+            tx.instant();
+        })
+}
+
+fn card(p: Palette) -> El {
+    col()
+        .w_full()
+        .gap(15.0)
+        .padding(18.0)
+        .fill(p.surface)
+        .border(1.0, p.border)
+        .radius(10.0)
+}
+
+fn section(name: &'static str, p: Palette) -> El {
+    text(name).font(super::fs_bold(15.0)).color(p.text)
+}
+
+fn setting(title: &str, hint: &str, controls: El, p: Palette) -> El {
+    let mut label = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(4.0)
+        .child(text(title.to_owned()).font(fs_medium(14.0)).color(p.text));
+    if !hint.is_empty() {
+        label = label.child(text(hint.to_owned()).wrap().w_full().font(fs(12.5)).color(p.text_muted));
+    }
+    row().w_full().center_y().gap(16.0).child(label).child(controls)
+}
+
+fn choices<T: Copy + PartialEq + 'static>(
+    key: &'static str,
+    selected: T,
+    options: &[(&str, T)],
+    p: Palette,
+    set: fn(&mut AppState, T),
+) -> El {
+    let mut line = row().padding(3.0).gap(2.0).radius(8.0).fill(p.canvas).border(1.0, p.border);
+    for &(name, value) in options {
+        let active = selected == value;
+        line = line.child(
+            row()
+                .key(format!("{key}-{name}"))
+                .role("button")
+                .label(name.to_owned())
+                .checked(active)
+                .focusable(true)
+                .h(29.0)
+                .px(11.0)
+                .center()
+                .radius(5.0)
+                .hover(p.hover)
+                .fill(if active { p.accent_surface } else { p.canvas })
+                .child(
+                    text(name.to_owned())
+                        .font(fs_medium(12.5))
+                        .color(if active { p.accent_text } else { p.text_muted }),
+                )
+                .on_press(move |s: &mut AppState| {
+                    if !active {
+                        set(s, value);
+                        s.save_prefs();
+                    }
+                }),
+        );
+    }
+    line
+}
+
+fn general(s: &AppState, p: Palette, body: El, _width: f32) -> El {
+    let app = card(p).child(setting(
+        "Renderer",
+        "Takes effect when the app restarts.",
+        choices(
+            "renderer",
+            s.settings.renderer,
+            &[("Auto", Renderer::Auto), ("CPU", Renderer::Cpu), ("GPU", Renderer::Gpu)],
+            p,
+            |s, v| s.settings.renderer = v,
+        ),
+        p,
+    ));
+    let mut body = body.child(app);
+    if cfg!(windows) {
+        let behavior = card(p).child(setting(
+            "Close to system tray", "Keep monitoring when the window closes. Turn off to quit instead.",
+            toggle("close-to-tray", "Close to system tray", s.settings.close_to_tray, p)
+                .on_press(|s: &mut AppState| {
+                    s.settings.close_to_tray = !s.settings.close_to_tray;
+                    s.save_prefs();
+                }), p));
+        body = body.child(behavior);
+    }
+    body
+}
+
+pub fn customize(s: &AppState, p: Palette) -> El {
+    let enabled = s.active_ws().monitor_sample.is_some();
+    let mut button = control("btn-layout", "Customize layout", false, p)
+        .gap(6.0)
+        .child(icons::layout(15.0, p.text_muted));
+    if enabled {
+        button = button.on_press(|s: &mut AppState| {
+            s.close_appearance();
+            s.set_tab(ViewTab::Activity);
+            s.layout_editing = true;
+        });
+    } else {
+        button = button.disabled(true).focusable(false);
+    }
+    setting(
+        "Activity dashboard",
+        if enabled {
+            "Move, resize or hide sections."
+        } else {
+            "Start monitoring to arrange sections."
+        },
+        button,
+        p,
+    )
+}
+
+fn page(s: &AppState, p: Palette, width: f32) -> El {
+    let body = col().w_full().gap(16.0);
+    match s.preferences.page {
+        Page::Appearance => super::dialogs::appearance_body(s, p, width)
+            .fill(p.surface)
+            .border(1.0, p.border)
+            .radius(10.0),
+        Page::General => general(s, p, body, width),
+    }
+}

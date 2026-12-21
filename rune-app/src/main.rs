@@ -10,7 +10,7 @@ mod ui;
 
 use crate::theme::AppearanceMode;
 use crate::ui::state::{AppState, ViewTab};
-use rune::{App, AppSpec, ColorScheme, CpuFirst, Titlebar};
+use rune::{App, AppSpec, ColorScheme, Titlebar};
 
 /// Screenshot runs pick the theme and appearance with KAMKM_THEME (a theme id) and
 /// KAMKM_MODE (light, dark or system), so every scene can be captured in every look.
@@ -168,6 +168,10 @@ fn build_app() -> App<AppState> {
     let spec = AppSpec::<AppState> {
         scenes: &[
             ("default", |s| snap_overrides(s)),
+            ("settings", |s| {
+                demo_scene(s, ViewTab::Activity);
+                ui::preferences::open(s);
+            }),
             ("workflow", |state| {
                 demo_scene(state, ViewTab::History);
                 ui::workflow::demo(state);
@@ -361,11 +365,8 @@ fn build_app() -> App<AppState> {
     };
 
     App::new(spec)
-        // Windows: the window stays on Rune's CPU renderer. A Direct3D 12 device alone keeps
-        // 40 to 60 MB in the graphics driver on many cards, more than the rest of the app;
-        // this window draws nothing the CPU renderer can't, and draws it the same. A frame
-        // that ever needs the GPU still gets it. RUNE_CPU_FIRST=auto brings the GPU back.
-        .cpu_first(if cfg!(windows) { CpuFirst::Only } else { CpuFirst::Auto })
+        // Rune chooses its renderer before the window and AppState are created.
+        .cpu_first(settings::load_settings().renderer.startup())
         .color_scheme(ColorScheme::System)
         .titlebar(Titlebar::new(44.0))
         // Platforms without native pop-up menus (Linux) draw them in the window.
@@ -398,6 +399,7 @@ fn main() {
     let ready_handle = handle.clone();
     app.init(move || {
         let mut s = AppState::new(Some(handle));
+        s.preferences.running_renderer = s.settings.renderer;
         if windowed && s.machine_tab == ui::state::MachineTab::Local {
             s.active_tab = ViewTab::Explorer;
         }
@@ -408,7 +410,7 @@ fn main() {
     })
         .on_ready(move |_| {
             let h = ready_handle.clone();
-            h.update(|s, _| {
+            h.update(move |s, _| {
                 s.start_local_monitor();
                 s.start_history_updates();
                 ui::explorer::poll(s);
@@ -441,6 +443,19 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn settings_controls_change_preferences_and_switch_pages() {
+        let mut rt = storage_runtime();
+        tap(&mut rt, "btn-appearance");
+        tap(&mut rt, "renderer-GPU");
+        assert_eq!(rt.state.settings.renderer.startup(), rune::CpuFirst::Off);
+        tap(&mut rt, "renderer-CPU");
+        assert_eq!(rt.state.settings.renderer.startup(), rune::CpuFirst::Only);
+        let bytes = serde_json::to_vec(&rt.state.settings).unwrap();
+        let saved = settings::parse_settings(&bytes).unwrap();
+        assert_eq!(saved.renderer, settings::Renderer::Cpu);
     }
 
     #[test]
@@ -522,6 +537,7 @@ mod tests {
         assert!(rt.state.appearance_open);
         assert!(rt.find("appearance-dialog").is_some());
 
+        tap(&mut rt, "settings-Appearance");
         tap(&mut rt, "theme-ocean");
         assert_eq!(rt.state.settings.theme, "ocean");
         tap(&mut rt, "mode-Light");
@@ -1025,6 +1041,8 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("card-tools-cpu").is_none() && rt.find("layout-bar").is_none());
 
+        tap(&mut rt, "btn-appearance");
+        tap(&mut rt, "settings-Appearance");
         tap(&mut rt, "btn-layout");
         assert!(rt.state.layout_editing);
         assert!(rt.find("layout-bar").is_some());

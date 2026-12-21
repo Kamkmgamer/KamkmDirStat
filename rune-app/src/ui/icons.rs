@@ -1,25 +1,64 @@
 //! Crisp 16x16 SVG vector icons ported directly from `ui/index.html`.
 
 use rune::{Color, El, LineCap, Shape, canvas};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
-fn svg_stroke(d: &str, size: f32, color: Color) -> El {
-    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(d, 1.5, LineCap::Round, color);
+#[derive(Hash, PartialEq, Eq)]
+struct StrokeKey {
+    ptr: usize,
+    len: usize,
+    width: u32,
+    rgba: [u32; 4],
+}
+
+thread_local! {
+    static STROKE_CACHE: RefCell<HashMap<StrokeKey, Shape>> = RefCell::new(HashMap::new());
+}
+
+fn svg_stroke_width(d: &'static str, width: f32, size: f32, color: Color) -> El {
+    let key = StrokeKey {
+        ptr: d.as_ptr() as usize,
+        len: d.len(),
+        width: width.to_bits(),
+        rgba: [color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), color.a.to_bits()],
+    };
+    let shape = STROKE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(shape) = cache.get(&key) {
+            return shape.clone();
+        }
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(d, width, LineCap::Round, color);
+        cache.insert(key, shape.clone());
+        shape
+    });
     canvas(shape).size(size, size)
 }
 
+pub(super) fn svg_stroke(d: &'static str, size: f32, color: Color) -> El {
+    svg_stroke_width(d, 1.5, size, color)
+}
+
 pub fn directory(size: f32) -> El {
-    let shape = Shape::new()
-        .view_box(16.0, 16.0)
-        .fill_svg(
-            "M1 3Q1 2 2 2H6L8 4H14Q15 4 15 5V13Q15 14 14 14H2Q1 14 1 13Z",
-            crate::theme::hex_color("#D89818"),
-        )
-        .fill_svg("M2 5H14V9H2Z", crate::theme::hex_color("#FFF1CE"))
-        .fill_svg(
-            "M1 7H7L9 5.8H15V12.8Q15 13.6 14 13.6H2Q1 13.6 1 12.8Z",
-            crate::theme::hex_color("#FBC447"),
-        );
-    canvas(shape).size(size, size)
+    static SHAPE: OnceLock<Shape> = OnceLock::new();
+    let shape = SHAPE.get_or_init(|| {
+        Shape::new()
+            .view_box(16.0, 16.0)
+            .fill_svg(
+                "M1 3Q1 2 2 2H6L8 4H14Q15 4 15 5V13Q15 14 14 14H2Q1 14 1 13Z",
+                crate::theme::hex_color("#D89818"),
+            )
+            .fill_svg("M2 5H14V9H2Z", crate::theme::hex_color("#FFF1CE"))
+            .fill_svg(
+                "M1 7H7L9 5.8H15V12.8Q15 13.6 14 13.6H2Q1 13.6 1 12.8Z",
+                crate::theme::hex_color("#FBC447"),
+            )
+    });
+    canvas(shape.clone()).size(size, size)
 }
 
 pub fn back(size: f32, color: Color) -> El {
@@ -94,17 +133,8 @@ pub fn alert(size: f32, color: Color) -> El {
     svg_stroke("M8 1.75 14.25 13H1.75Z M8 6v3.25 M8 11.5h.01", size, color)
 }
 
-pub fn theme(size: f32, color: Color) -> El {
-    let shape = Shape::new()
-        .view_box(16.0, 16.0)
-        .stroke_svg(
-            "M14.25 8A6.25 6.25 0 1 1 1.75 8a6.25 6.25 0 0 1 12.5 0Z",
-            1.5,
-            LineCap::Round,
-            color,
-        )
-        .fill_svg("M8 1.75a6.25 6.25 0 0 1 0 12.5Z", color);
-    canvas(shape).size(size, size)
+pub fn settings(size: f32, color: Color) -> El {
+    svg_stroke("M1.5 4h2m4 0h7m-13 8h7m4 0h2 M7.5 4a2 2 0 1 1-4 0a2 2 0 1 1 4 0 M12.5 12a2 2 0 1 1-4 0a2 2 0 1 1 4 0", size, color)
 }
 
 pub fn panel(size: f32, color: Color) -> El {
@@ -199,6 +229,14 @@ pub fn list(size: f32, color: Color) -> El {
     svg_stroke("M5.5 4h8 M5.5 8h8 M5.5 12h8 M2.5 4h.01 M2.5 8h.01 M2.5 12h.01", size, color)
 }
 
+pub fn grid(size: f32, color: Color) -> El {
+    svg_stroke("M2 2h4.5v4.5H2Z M9.5 2H14v4.5H9.5Z M2 9.5h4.5V14H2Z M9.5 9.5H14V14H9.5Z", size, color)
+}
+
+pub fn minus(size: f32, color: Color) -> El {
+    svg_stroke("M3.25 8h9.5", size, color)
+}
+
 pub fn search(size: f32, color: Color) -> El {
     svg_stroke(
         "M11.25 7a4.25 4.25 0 1 1-8.5 0 4.25 4.25 0 0 1 8.5 0Z M10.25 10.25 13.5 13.5",
@@ -216,36 +254,36 @@ pub fn stop(size: f32, color: Color) -> El {
 }
 
 pub fn check(size: f32, color: Color) -> El {
-    let shape = Shape::new()
-        .view_box(16.0, 16.0)
-        .stroke_svg("M3.5 8.5 6.5 11.5 12.5 4.5", 2.1, LineCap::Round, color);
-    canvas(shape).size(size, size)
+    svg_stroke_width("M3.5 8.5 6.5 11.5 12.5 4.5", 2.1, size, color)
 }
 
 pub fn logo_mark() -> El {
-    let tile_bg = crate::theme::hex_color("#252830");
-    let tile_border = Color {
-        r: 1.0,
-        g: 1.0,
-        b: 1.0,
-        a: 0.12,
-    };
-    let blue = crate::theme::hex_color("#4392f7");
-    let coral = crate::theme::hex_color("#f07554");
-    let green = crate::theme::hex_color("#58c97d");
-    let shape = Shape::new()
-        .view_box(24.0, 24.0)
-        .rounded_rect([1.0, 1.0, 22.0, 22.0], 5.0, tile_bg)
-        .rounded_rect([4.3, 4.3, 7.83, 15.4], 0.8, blue)
-        .rounded_rect([13.03, 4.3, 6.67, 7.25], 0.8, coral)
-        .rounded_rect([13.03, 12.45, 6.67, 7.25], 0.8, green)
-        .stroke_svg(
-            "M6 1.5h12a4.5 4.5 0 0 1 4.5 4.5v12a4.5 4.5 0 0 1-4.5 4.5H6A4.5 4.5 0 0 1 1.5 18V6A4.5 4.5 0 0 1 6 1.5Z",
-            1.0,
-            LineCap::Round,
-            tile_border,
-        );
-    canvas(shape).size(20.0, 20.0)
+    static SHAPE: OnceLock<Shape> = OnceLock::new();
+    let shape = SHAPE.get_or_init(|| {
+        let tile_bg = crate::theme::hex_color("#252830");
+        let tile_border = Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.12,
+        };
+        let blue = crate::theme::hex_color("#4392f7");
+        let coral = crate::theme::hex_color("#f07554");
+        let green = crate::theme::hex_color("#58c97d");
+        Shape::new()
+            .view_box(24.0, 24.0)
+            .rounded_rect([1.0, 1.0, 22.0, 22.0], 5.0, tile_bg)
+            .rounded_rect([4.3, 4.3, 7.83, 15.4], 0.8, blue)
+            .rounded_rect([13.03, 4.3, 6.67, 7.25], 0.8, coral)
+            .rounded_rect([13.03, 12.45, 6.67, 7.25], 0.8, green)
+            .stroke_svg(
+                "M6 1.5h12a4.5 4.5 0 0 1 4.5 4.5v12a4.5 4.5 0 0 1-4.5 4.5H6A4.5 4.5 0 0 1 1.5 18V6A4.5 4.5 0 0 1 6 1.5Z",
+                1.0,
+                LineCap::Round,
+                tile_border,
+            )
+    });
+    canvas(shape.clone()).size(20.0, 20.0)
 }
 
 pub fn sun(size: f32, color: Color) -> El {

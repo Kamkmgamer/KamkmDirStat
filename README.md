@@ -80,7 +80,7 @@ On an SSH server, the monitor runs Python 3 over its own SSH connection and read
 
 The monitor stops when you select **Stop monitoring**, start again, or exit the app. On Windows, closing the window hides it in the notification area and monitoring and history keep running; click the icon to bring the window back, or right-click it and choose **Exit** to quit. Starting the app again while it runs in the background reopens the existing window. Switching between **This PC** and **SSH server** does not stop either monitor: both keep sampling, both keep their own history and their own process list, and the numbers are waiting when you switch back.
 
-Select **Customize** (the layout icon) to change the layout. Drag a section by its handle to move it, or drag any edge or corner to resize it on a grid of 12 columns. The other sections adjust so no gaps are left: those in the same row shrink or widen, sections that no longer fit move to a row of their own, and a section taller than its neighbours has the next sections stack up beside it. Dragging an edge past the opposite one grows the section the other way. Hold Shift while resizing to change only that section. From the keyboard, the arrow keys move the focused section's handle and Shift with the arrow keys resizes it. Hidden sections are listed in the bar at the top, and **Reset** restores the default. The layout is saved with the other settings.
+Select **Settings → Appearance → Customize layout** to change the layout. Drag a section by its handle to move it, or drag any edge or corner to resize it on a grid of 12 columns. The other sections adjust so no gaps are left: those in the same row shrink or widen, sections that no longer fit move to a row of their own, and a section taller than its neighbours has the next sections stack up beside it. Dragging an edge past the opposite one grows the section the other way. Hold Shift while resizing to change only that section. From the keyboard, the arrow keys move the focused section's handle and Shift with the arrow keys resizes it. Hidden sections are listed in the bar at the top, and **Reset** restores the default. The layout is saved with the other settings.
 
 On this PC, what you can change depends on whether the app runs as administrator:
 
@@ -96,13 +96,19 @@ On an SSH server, what you can change depends on the account:
 
 Every action asks for confirmation. On servers, init, kernel threads and the processes running the monitor session cannot be ended. A process is only ended if its start time still matches, so a PID reused by a new process is left alone.
 
-## Appearance
+## Settings
 
-Select the half-filled circle in the title bar, or press Ctrl+comma, to choose a theme and whether the app is light, dark or follows the system. Graphite is the default; Mono, Grove, Ocean, Ember and Iris are built in. On Windows the title bar takes the theme's colours too (Windows 10 only switches between light and dark).
+Select the sliders in the title bar or press **Ctrl+,** (⌘, on macOS).
+
+**Auto** lets Rune use hardware acceleration where available. Restart the app to apply renderer changes. CPU mode can still use graphics hardware for video. GPU mode requires a compatible adapter. If GPU startup fails, set `RUNE_CPU_FIRST=only` to open the app and change the setting back.
+
+### Appearance
+
+Open **Settings → Appearance** to choose a theme and whether the app is light, dark or follows the system. Graphite is the default. Mono, Grove, Ocean, Ember and Iris are built in. On Windows the title bar takes the theme's colours too (Windows 10 only switches between light and dark).
 
 **New theme** starts from the current one. Pick a background for light and dark and an accent colour; the app works out every other colour from them, keeping text readable against each background. **Export** shows the theme as a file you can copy or save to your Downloads folder, and **Import** reads one back. Theme files use the same format as T3 Code's, so T3 Code themes can be imported; colours this app does not use are skipped.
 
-The theme, custom themes and the layout (This PC or SSH server, the connection panel and the list and map split) are saved in `settings.json` in a `KamkmDirStat` folder in the user's configuration folder: `%AppData%` on Windows, `~/.config` on Linux and `~/Library/Application Support` on macOS.
+Preferences, including custom themes and Explorer macros, are stored in `settings-rune.json` in the `KamkmDirStat` configuration directory under `%AppData%` on Windows, `~/.config` on Linux and `~/Library/Application Support` on macOS. Startup registration is managed by the operating system.
 
 ## How scanning works
 

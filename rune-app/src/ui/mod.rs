@@ -18,6 +18,7 @@ pub mod server_view;
 mod server_tests;
 pub mod shortcuts_storage;
 pub mod monitor_dialog;
+pub mod preferences;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod state;
@@ -72,11 +73,22 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // dark Windows (or the reverse) turns into pale symbols on a pale bar.
     cx.caption_color(p.text);
     let insets = cx.chrome_insets();
+    let window = cx.window_size();
+    let width = window.0;
+    // While settings occupy the window, avoid building charts, thumbnails and file rows underneath.
+    let layout = if s.appearance_open {
+        preferences::view(s, p, width, insets.leading)
+    } else {
+        workspace(s, p, insets, width)
+    };
+    overlays(s, p, el().w_full().h_full().fill(p.canvas).child(layout), window)
+}
+
+fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets, width: f32) -> El {
     let mut main_row = row().w_full().grow(1.0).min_h(0.0);
     let compact_panel = s.settings.sidebar_open && s.machine_tab == state::MachineTab::Local
         && !matches!(s.active_tab, ViewTab::Storage | ViewTab::Explorer);
     let sidebar = s.settings.sidebar_open && !compact_panel;
-    let width = cx.window_size().0;
     let panel_width = if width < 1000.0 { 244.0 } else { 296.0 };
     let content_width = if sidebar { width - panel_width - 1.0 } else { width };
     if sidebar {
@@ -117,8 +129,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     ),
             );
     }
-    let mut root = el().w_full().h_full().fill(p.canvas).child(layout);
+    layout
+}
 
+fn overlays(s: &AppState, p: crate::theme::Palette, mut root: El, _window: (f32, f32)) -> El {
     // The Storage toast (deletes, Clean up, opening files, drive search) shows on every tab, as
     // the Go page's one toast does; the Storage view draws it itself.
     if s.active_tab != ViewTab::Storage {
@@ -129,7 +143,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if let Some(toast) = monitor_dialog::toast(s, p) {
         root = root.child(toast);
     }
-    if let Some(overlay) = dialogs::view_overlays(s, p, cx.window_size().1) {
+    if let Some(overlay) = dialogs::view_overlays(s, p) {
         root = root.child(overlay);
     }
     if let Some(c) = &s.act.confirm {

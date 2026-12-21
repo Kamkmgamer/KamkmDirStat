@@ -153,6 +153,7 @@ pub struct AppState {
 
     // Dialogs & notices
     pub appearance_open: bool,
+    pub preferences: super::preferences::Preferences,
     pub theme_pane: crate::ui::theme_edit::ThemePane,
     pub theme_draft: crate::ui::theme_edit::ThemeDraft,
     pub theme_file_edit: TextEdit,
@@ -240,6 +241,7 @@ impl AppState {
             history_range_secs: 3600,
             event_filter_severity: None,
             appearance_open: false,
+            preferences: Default::default(),
             theme_pane: Default::default(),
             theme_draft: Default::default(),
             theme_file_edit: TextEdit::default(),
@@ -282,7 +284,7 @@ impl AppState {
 
     pub fn palette(&self, system_dark: bool) -> Palette {
         let dark = self.is_dark(system_dark);
-        theme::resolve_palette(&self.shown_theme(), dark)
+        self.shown_palette(dark)
     }
 
     pub fn save_prefs(&self) {
