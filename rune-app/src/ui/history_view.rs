@@ -6,7 +6,7 @@
 //! The state and the reads behind both live in `history_state`.
 
 use crate::backend::history::{EventSeverity, HistProcess, Point, SystemEvent};
-use crate::format::{format_count, format_rate};
+use crate::format::{format_count, format_rate, process_line};
 use crate::theme::{Palette, with_alpha};
 use crate::ui::history_state::{
     EVENT_PAGE, EVENT_TYPES, HistoryData, alerts_near_in, PROCESS_HINT, ProcessPanel, chart_layout, coverage_text, date_time_label,
@@ -232,64 +232,96 @@ fn draw_series(
     shape
 }
 
+fn active_metric(s: &AppState, has_gpu: bool) -> HistoryMetric {
+    if s.history_metric == HistoryMetric::Gpu && !has_gpu {
+        HistoryMetric::Cpu
+    } else {
+        s.history_metric
+    }
+}
+
 /// The chart and its labels for a size (Go: `drawResourceHistory`).
 fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
-    let m = s.history_metric;
-    let points = &data.points;
-    let max = metric_max(m, points);
+    let m = active_metric(s, data.has_gpu);
     let (left, right, top, bottom) = chart_layout(w, h, scale_width(data, m));
     let (from, to) = (data.from_ms as f64 / 1000.0, data.to_ms as f64 / 1000.0);
     let span = (to - from).max(0.001);
     let x = move |t: f64| left + ((t - from) / span) as f32 * (right - left);
-    let ch = (bottom - top).max(1.0);
-    let y = move |v: f64| bottom - (v / max).clamp(0.0, 1.0) as f32 * ch;
-    let gap = history_gap(points);
-    let mut shape = Shape::new().view_box(w, h);
-    let mut labels: Vec<El> = Vec::new();
-    let label = |t: String, lx: f32, ly: f32, c: Color| text(t).font(fs_medium(10.0)).color(c).absolute(lx, ly);
+    // Scrubbing changes the cursor and tooltip, never the underlying series.
+    let version = (s.hist.chart_revision, m as u8, w.to_bits(), h.to_bits(), p.cache_key());
+    let background = rune::memo("history-plot", version, || {
+        let points = &data.points;
+        let max = metric_max(m, points);
+        let ch = (bottom - top).max(1.0);
+        let y = move |v: f64| bottom - (v / max).clamp(0.0, 1.0) as f32 * ch;
+        let gap = history_gap(points);
+        let mut shape = Shape::new().view_box(w, h);
+        let mut labels: Vec<El> = Vec::new();
+        let label = |t: String, lx: f32, ly: f32, c: Color| text(t).font(fs_medium(10.0)).color(c).absolute(lx, ly);
 
-    // Breaks in the recording.
-    for pair in points.windows(2) {
-        if pair[1].time - pair[0].time > gap {
-            let gx = x(pair[1].time);
-            shape = dashed(shape, [gx, top], [gx, bottom], p.border);
+        // Breaks in the recording.
+        for pair in points.windows(2) {
+            if pair[1].time - pair[0].time > gap {
+                let gx = x(pair[1].time);
+                shape = dashed(shape, [gx, top], [gx, bottom], p.border);
+            }
         }
-    }
-    // Quarter lines, labelled on the right.
-    for f in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
-        let gy = (bottom - f * ch).round() + 0.5;
-        if f == 0.0 {
-            shape = shape.line([left, gy], [right, gy], 1.0, LineCap::Butt, p.border);
-        } else {
-            shape = dashed(shape, [left, gy], [right, gy], p.border);
-            labels.push(label(scale_label(m, max * f as f64), right + 8.0, gy - 7.0, p.text_faint));
+        // Quarter lines, labelled on the right.
+        for f in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let gy = (bottom - f * ch).round() + 0.5;
+            if f == 0.0 {
+                shape = shape.line([left, gy], [right, gy], 1.0, LineCap::Butt, p.border);
+            } else {
+                shape = dashed(shape, [left, gy], [right, gy], p.border);
+                labels.push(label(scale_label(m, max * f as f64), right + 8.0, gy - 7.0, p.text_faint));
+            }
         }
-    }
-    // About twelve points' worth of time is averaged, so the curve looks alike at every range.
-    let radius = (span / (right - left).max(1.0) as f64 * 12.0).max(2.0);
-    shape = draw_series(shape, points, |pt| metric_value(m, pt), radius, gap, &x, &y, p.chart1, 1.8, Some(bottom));
-    if m == HistoryMetric::Network {
-        shape = draw_series(shape, points, |pt| Some(pt.tx), radius, gap, &x, &y, p.chart2, 1.5, None);
-        let mut kx = left + 8.0;
-        for (name, color) in [("Download", p.chart1), ("Upload", p.chart2)] {
-            shape = shape.rect([kx, top + 6.0, 10.0, 2.5], color);
-            labels.push(text(name).font(fs_medium(10.5)).color(p.text_muted).absolute(kx + 15.0, top + 1.0));
-            kx += 15.0 + name.len() as f32 * 6.0 + 16.0;
+        // About twelve points' worth of time is averaged, so the curve looks alike at every range.
+        let radius = (span / (right - left).max(1.0) as f64 * 12.0).max(2.0);
+        shape = draw_series(shape, points, |pt| metric_value(m, pt), radius, gap, &x, &y, p.chart1, 1.8, Some(bottom));
+        if m == HistoryMetric::Network {
+            shape = draw_series(shape, points, |pt| Some(pt.tx), radius, gap, &x, &y, p.chart2, 1.5, None);
+            let mut kx = left + 8.0;
+            for (name, color) in [("Download", p.chart1), ("Upload", p.chart2)] {
+                shape = shape.rect([kx, top + 6.0, 10.0, 2.5], color);
+                labels.push(text(name).font(fs_medium(10.5)).color(p.text_muted).absolute(kx + 15.0, top + 1.0));
+                kx += 15.0 + name.len() as f32 * 6.0 + 16.0;
+            }
         }
-    }
-    // Alerts stay visible even when their series is flat.
-    for e in &data.events {
-        if e.time < from || e.time > to {
-            continue;
+        // Alerts stay visible even when their series is flat.
+        for e in &data.events {
+            if e.time < from || e.time > to {
+                continue;
+            }
+            let ex = x(e.time);
+            let color = match e.severity.as_str() {
+                "warning" => p.warning_fg,
+                "notice" => p.accent,
+                _ => p.text_faint,
+            };
+            shape = shape.fill(vec![[ex, 5.0], [ex + 3.5, 9.0], [ex, 13.0], [ex - 3.5, 9.0]], color);
         }
-        let ex = x(e.time);
-        let color = match e.severity.as_str() {
-            "warning" => p.warning_fg,
-            "notice" => p.accent,
-            _ => p.text_faint,
-        };
-        shape = shape.fill(vec![[ex, 5.0], [ex + 3.5, 9.0], [ex, 13.0], [ex - 3.5, 9.0]], color);
-    }
+        // Time labels that do not overlap.
+        let mut last_right = f32::NEG_INFINITY;
+        for (t, name) in history_ticks(data.from_ms, data.to_ms, right - left) {
+            let tx = x(t as f64 / 1000.0);
+            let tw = name.chars().count() as f32 * 5.6;
+            let lx = (tx - tw / 2.0).min(right - tw).max(left);
+            if lx < last_right + 12.0 {
+                continue;
+            }
+            shape = shape.line([tx.round() + 0.5, bottom], [tx.round() + 0.5, bottom + 4.0], 1.0, LineCap::Butt, p.border);
+            labels.push(label(name, lx, h - 19.0, p.text_faint));
+            last_right = lx + tw;
+        }
+        let mut layer = el().size(w, h).child(canvas(shape).size(w, h));
+        for l in labels {
+            layer = layer.child(l);
+        }
+        layer
+    });
+    let mut layer = el().size(w, h).child(background);
+    let mut shape = Shape::new().view_box(w, h);
     if let Some(sel) = &s.hist.selected_event {
         let sx = x(sel.time) + 0.5;
         shape = shape.line([sx, top], [sx, bottom], 1.5, LineCap::Butt, p.warning_fg);
@@ -315,23 +347,7 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
             .line([a, top + 0.5], [a + rw, top + 0.5], 1.0, LineCap::Butt, p.accent)
             .line([a, bottom - 0.5], [a + rw, bottom - 0.5], 1.0, LineCap::Butt, p.accent);
     }
-    // Time labels that do not overlap.
-    let mut last_right = f32::NEG_INFINITY;
-    for (t, name) in history_ticks(data.from_ms, data.to_ms, right - left) {
-        let tx = x(t as f64 / 1000.0);
-        let tw = name.chars().count() as f32 * 5.6;
-        let lx = (tx - tw / 2.0).min(right - tw).max(left);
-        if lx < last_right + 12.0 {
-            continue;
-        }
-        shape = shape.line([tx.round() + 0.5, bottom], [tx.round() + 0.5, bottom + 4.0], 1.0, LineCap::Butt, p.border);
-        labels.push(label(name, lx, h - 19.0, p.text_faint));
-        last_right = lx + tw;
-    }
-    let mut layer = el().size(w, h).child(canvas(shape).size(w, h));
-    for l in labels {
-        layer = layer.child(l);
-    }
+    layer = layer.child(canvas(shape).size(w, h).absolute(0.0, 0.0));
     // The tip above the chart while hovering; at the pinned time once the pointer leaves.
     let dragging = s.hist.drag.is_some_and(|d| d.moved);
     let tip_at = match (s.hist.hover, pinned) {
@@ -459,14 +475,14 @@ fn process_rows(stamp: i64, processes: &[HistProcess], p: Palette) -> El {
     let keys = rows.clone();
     let version: u64 = rows.iter().fold(rows.len() as u64, |h, r| h.wrapping_mul(31).wrapping_add(r.pid as u64 ^ r.start as u64));
     let _ = p;
-    col().key("history-processes").w_full().growth(GrowthSpec::default()).virtual_rows_version(version).virtual_rows(
+    col().key("history-processes").w_full().growth(GrowthSpec::default()).virtual_rows_version(version).virtual_overscan(0.5, 0.2).virtual_rows(
         rows.len(),
         58.0,
         move |_: &AppState, i| Cow::Owned(format!("hp{}:{}:{}", stamp, keys[i].pid, keys[i].start)),
         move |s: &AppState, i| {
             let p = s.current_palette();
             let pr = &rows[i];
-            let name = if pr.name.is_empty() { "Unknown process".to_string() } else { pr.name.clone() };
+            let name = if pr.name.is_empty() { "Unknown process".to_string() } else { process_line(&pr.name) };
             let mut item = col()
                 .w_full()
                 .gap(3.0)
@@ -481,7 +497,7 @@ fn process_rows(stamp: i64, processes: &[HistProcess], p: Palette) -> El {
                 )
                 .child(text(process_meta(pr)).font(fs(11.5)).color(p.text_muted).w_full().wrap());
             if !pr.cmd.is_empty() {
-                item = item.child(text(pr.cmd.clone()).font(fs(11.0)).color(p.text_faint).w_full().truncate());
+                item = item.child(text(process_line(&pr.cmd)).font(fs(11.0)).color(p.text_faint).w_full().truncate());
             }
             col().w_full().child(item).child(h_div(p.border))
         },
@@ -540,6 +556,14 @@ pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
     if s.workflow.visible {
         return super::workflow::view(s, p);
     }
+    let machine = s.shown_history_machine();
+    let machine_label = if machine == "local" { "This computer".into() } else { format!("SSH · {machine}") };
+    let monitoring = s.monitored_machines().iter().any(|key| *key == machine);
+    let source = col().gap(2.0)
+        .child(text(if monitoring { "History source · Monitoring" } else { "History source · Not monitoring" })
+            .font(fs_medium(11.5)).color(p.text_muted))
+        .child(picker_button("hist-machine", "History source computer", machine_label, 228.0, p)
+            .on_press_tx(|s: &mut AppState, tx: &mut Tx| open_machine_menu(s, tx, "hist-machine")));
     let refresh = refresh_button("hist-refresh", p).on_press(|s: &mut AppState| s.load_history());
     let clear = row()
         .key("hist-clear")
@@ -565,12 +589,13 @@ pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
         .flex_wrap()
         .child(header("History", p))
         .child(super::workflow::entry(s, p))
-        .child(machine_picker(s, "hist-machine", "Computer whose history is shown", p))
+        .child(source)
         .child(refresh)
         .child(clear);
 
     // Metric tabs with the values under the pointer, or the latest.
     let data = s.hist.data.as_ref();
+    let has_gpu = data.is_some_and(|d| d.has_gpu);
     let shown_point = data.and_then(|d| {
         let i = match shown_time(s) {
             Some(t) => crate::ui::history_state::nearest_point(&d.points, t),
@@ -578,9 +603,13 @@ pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
         };
         i.map(|i| &d.points[i])
     });
+    let shown_metric = active_metric(s, has_gpu);
     let mut metric_row = row().key("history-metrics").gap(4.0).center_y().flex_wrap();
     for (lbl, m) in [("CPU", HistoryMetric::Cpu), ("Memory", HistoryMetric::Memory), ("GPU", HistoryMetric::Gpu), ("Network", HistoryMetric::Network)] {
-        let on = s.history_metric == m;
+        if m == HistoryMetric::Gpu && !has_gpu {
+            continue;
+        }
+        let on = shown_metric == m;
         let value = shown_point.map(|pt| metric_label(m, pt)).unwrap_or_else(|| "–".into());
         metric_row = metric_row.child(
             row()
@@ -657,7 +686,7 @@ pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
         .child(text(coverage.clone()).key("history-coverage").font(fs(11.5)).color(p.text_muted)
             .max_w((width - 475.0).max(140.0)).truncate().help(coverage));
 
-    let chart_panel = col()
+    let mut chart_panel = col()
         .grow(1.0)
         .min_w(0.0)
         .h_full()
@@ -670,6 +699,12 @@ pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
         .child(chart_area(s, p))
         .child(h_div(p.border))
         .child(foot);
+    if data.is_some_and(|d| !d.points.is_empty()) && !has_gpu {
+        let notice = "No GPU readings in this range";
+        let message = s.live_gpu_note(&machine).map_or_else(|| notice.into(), |note| format!("{notice} · Live monitor reports {note}"));
+        chart_panel = chart_panel.child(text(message.clone()).key("history-gpu-unavailable")
+            .font(fs(11.5)).color(p.text_faint).px(14.0).pb(8.0).truncate().help(message));
+    }
 
     let processes = processes_panel(s, p).w((width * 0.29).clamp(205.0, 310.0));
     let grid = row().w_full().grow(1.0).min_h(0.0).px(16.0).pb(16.0).gap(12.0).child(chart_panel).child(processes);
@@ -739,7 +774,7 @@ fn event_row(e: &SystemEvent, p: Palette) -> El {
             meta = meta.child(text(details.clone()).font(fs(11.5)).color(p.text_muted).shrink().truncate().help(details));
         }
         if !cmd.is_empty() {
-            meta = meta.child(text(cmd.clone()).font(fs(11.5)).color(p.text_faint).grow(1.0).min_w(0.0).truncate().help(cmd));
+            meta = meta.child(text(process_line(&cmd)).font(fs(11.5)).color(p.text_faint).grow(1.0).min_w(0.0).truncate().help(cmd));
         }
         body = body.child(meta);
     }
@@ -892,7 +927,7 @@ pub fn view_events(s: &AppState, p: Palette) -> El {
             let rest = pg.matching.saturating_sub(pg.events.len());
             let version: u64 = rows.iter().fold(rows.len() as u64, |h, e| h.wrapping_mul(31).wrapping_add(e.timestamp_ms as u64));
             let mut c = col().w_full().child(
-                col().key("event-list").w_full().growth(GrowthSpec::default()).virtual_rows_version(version).virtual_rows(
+                col().key("event-list").w_full().growth(GrowthSpec::default()).virtual_rows_version(version).virtual_overscan(0.5, 0.2).virtual_rows(
                     rows.len(),
                     64.0,
                     move |_: &AppState, i| Cow::Owned(format!("{}:{}", keys[i].id, keys[i].timestamp_ms)),
@@ -951,7 +986,7 @@ mod tests {
 
     fn data() -> HistoryData {
         let points = (0..10).map(|i| Point { time: 1000.0 + i as f64 * 10.0, cpu: 10.0 * i as f64, memory: 50.0, ..Default::default() }).collect();
-        HistoryData { from_ms: 1_000_000, to_ms: 1_090_000, points, events: Vec::new(), oldest: 1000.0 }
+        HistoryData { from_ms: 1_000_000, to_ms: 1_090_000, points, oldest: 1000.0, ..Default::default() }
     }
 
     #[test]
@@ -973,6 +1008,59 @@ mod tests {
         let r = readout(&d, 1_040_000);
         assert!(r.contains("CPU 40%") && r.ends_with(" · High CPU use"), "{r}");
         assert!(!readout(&d, 1_000_000).contains("High CPU use"));
+    }
+
+    #[test]
+    fn gpu_tab_and_live_note_follow_the_history_source_and_range() {
+        use crate::backend::history::HistorySample;
+        use crate::backend::monitor::{MonitorHello, MonitorSample};
+        use crate::ui::state::MachineTab;
+
+        let remote = "user@server:22";
+        let note = "No supported GPU found.";
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut s = AppState::default();
+        s.active_tab = ViewTab::History;
+        s.history_range_secs = 3600;
+        s.history_metric = HistoryMetric::Gpu;
+        s.remote.mon.machine = remote.into();
+        s.show_demo_sample(MachineTab::Remote, MonitorSample { gpu_note: note.into(), ..Default::default() }, MonitorHello::default(), remote);
+        s.history.record_sample(remote, HistorySample {
+            point: Point { time: (now - 10_000) as f64 / 1000.0, cpu: 27.0, ..Default::default() },
+            ..Default::default()
+        });
+        s.history.record_sample("local", HistorySample {
+            point: Point { time: (now - 600_000) as f64 / 1000.0, gpu: Some(0.0), ..Default::default() },
+            ..Default::default()
+        });
+        s.select_history_machine(remote);
+
+        let mut rt = rune::Runtime::new(s, crate::ui::view, (1200.0, 750.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert_eq!(rt.state.machine_tab, MachineTab::Local);
+        assert_eq!(rt.state.history_metric, HistoryMetric::Cpu);
+        assert!(rt.find("hm-GPU").is_none());
+        assert!(rt.find("history-gpu-unavailable").is_some());
+        let remote_texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(remote_texts.iter().any(|text| text.contains(remote)));
+        assert!(remote_texts.iter().any(|text| text.contains(note)));
+        assert!(!readout(rt.state.hist.data.as_ref().unwrap(), now).contains("GPU"));
+
+        rt.update(|s, _| s.select_history_machine("local"));
+        rt.frame(0.016);
+        assert!(rt.find("hm-GPU").is_some(), "an idle GPU supplies a known reading");
+        assert!(rt.find("history-gpu-unavailable").is_none());
+        assert!(readout(rt.state.hist.data.as_ref().unwrap(), now).contains("GPU 0%"));
+
+        rt.update(|s, _| {
+            s.history_metric = HistoryMetric::Gpu;
+            s.set_history_range(300);
+        });
+        rt.frame(0.016);
+        assert_eq!(rt.state.history_metric, HistoryMetric::Cpu);
+        assert!(rt.find("hm-GPU").is_none());
+        assert!(rt.state.live_gpu_note("local").is_none());
     }
 
     #[test]
