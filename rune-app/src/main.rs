@@ -449,6 +449,10 @@ mod tests {
     fn settings_controls_change_preferences_and_switch_pages() {
         let mut rt = storage_runtime();
         tap(&mut rt, "btn-appearance");
+        tap(&mut rt, "settings-startup");
+        assert_eq!(rt.state.preferences.login, Some(rune::LoginItemStatus::Enabled));
+        tap(&mut rt, "settings-startup");
+        assert_eq!(rt.state.preferences.login, Some(rune::LoginItemStatus::Disabled));
         tap(&mut rt, "renderer-GPU");
         assert_eq!(rt.state.settings.renderer.startup(), rune::CpuFirst::Off);
         tap(&mut rt, "renderer-CPU");

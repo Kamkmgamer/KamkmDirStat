@@ -100,6 +100,7 @@ Every action asks for confirmation. On servers, init, kernel threads and the pro
 
 Select the sliders in the title bar or press **Ctrl+,** (⌘, on macOS).
 
+**General** controls startup at sign-in, the renderer. Startup is per user and off until enabled. macOS login registration requires a packaged app on macOS 13 or newer.
 **Auto** lets Rune use hardware acceleration where available. Restart the app to apply renderer changes. CPU mode can still use graphics hardware for video. GPU mode requires a compatible adapter. If GPU startup fails, set `RUNE_CPU_FIRST=only` to open the app and change the setting back.
 
 ### Appearance
