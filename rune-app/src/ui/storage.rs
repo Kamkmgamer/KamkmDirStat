@@ -21,6 +21,10 @@ use rune::{
     el, row, text, text_input,
 };
 
+mod duplicates;
+pub(super) mod insights;
+mod snapshots;
+
 pub(crate) const ROW_H: f32 = 32.0;
 pub(crate) const C_SIZE: f32 = 104.0;
 const C_SHARE: f32 = 180.0;
@@ -237,7 +241,7 @@ fn toolbar(s: &AppState, p: Palette, width: f32) -> El {
         let focused_border = if stw.files_mode { p.accent_text } else { p.input };
         let field = row()
             .key("search-box")
-            .w((width - 185.0).clamp(140.0, 340.0))
+            .w((width - 185.0).clamp(140.0, if insights::available(s) { 275.0 } else { 340.0 }))
             .h(30.0)
             .pl(9.0)
             .pr(8.0)
@@ -286,6 +290,13 @@ fn toolbar(s: &AppState, p: Palette, width: f32) -> El {
                     }
                 }),
             );
+        }
+        if insights::available(s) {
+            let preparing = stw.insights.preparing.is_some();
+            let button = btn_sm("btn-storage-insights", None, if preparing { "Insights…" } else { "Insights" }, stw.insights.open, p);
+            right = right.child(if preparing {
+                button.disabled(true).help("Preparing scan history and duplicate candidates")
+            } else { button.on_press(insights::toggle) });
         }
         // A server scan still running shows its partial results but cannot be cleared.
         if !stw.partial {
@@ -1350,7 +1361,9 @@ pub(crate) fn toast_view(s: &AppState, p: Palette) -> Option<El> {
 pub fn view(s: &AppState, p: Palette, width: f32) -> El {
     let ws = s.active_ws();
     let stw = &ws.storage;
-    let content = if stw.clean_on() {
+    let content = if stw.insights.open {
+        insights::view(s, p)
+    } else if stw.clean_on() {
         clean_panel(s, p)
     } else if stw.files_mode {
         search_panel(s, p)
@@ -1385,7 +1398,7 @@ pub fn view(s: &AppState, p: Palette, width: f32) -> El {
         })
         .child(toolbar(s, p, width));
 
-    if !stw.ready() {
+    if stw.insights.open || !stw.ready() {
         // Before a scan the list area holds the welcome text or the scan's progress, and
         // there is no map.
         root = root.child(el().w_full().grow(1.0).min_h(0.0).child(content));

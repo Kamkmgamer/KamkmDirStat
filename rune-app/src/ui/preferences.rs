@@ -500,8 +500,24 @@ fn general(s: &AppState, p: Palette, body: El, width: f32) -> El {
                 s.settings.show_fps = !s.settings.show_fps;
                 s.save_prefs();
             }), p));
-    let mut body = body
-        .child(app)
+    let mut behavior = card(p).child(setting(
+        "Keep scan history after quitting",
+        "Save paths and sizes for the last eight scans per folder set. Turning this off keeps new scans temporary.",
+        toggle("keep-scan-history", "Keep scan history after quitting", s.settings.keep_scan_history, p)
+            .on_press(|s: &mut AppState| {
+                s.settings.keep_scan_history = !s.settings.keep_scan_history;
+                s.save_prefs();
+            }), p));
+    if cfg!(windows) {
+        behavior = behavior.child(h_div(p.border)).child(setting(
+            "Close to system tray", "Keep monitoring when the window closes. Turn off to quit instead.",
+            toggle("close-to-tray", "Close to system tray", s.settings.close_to_tray, p)
+                .on_press(|s: &mut AppState| {
+                    s.settings.close_to_tray = !s.settings.close_to_tray;
+                    s.save_prefs();
+                }), p));
+    }
+    body.child(app)
         .child(card(p)
             .child(performance_profile(s, p, width))
             .child(h_div(p.border))
@@ -520,18 +536,8 @@ fn general(s: &AppState, p: Palette, body: El, width: f32) -> El {
                 p,
             )))
         .child(text("Drag a slider or use the arrow keys to adjust by 0.1 seconds. Activity always shows the last minute.")
-            .font(fs(12.5)).color(p.text_muted).w_full().wrap());
-    if cfg!(windows) {
-        let behavior = card(p).child(setting(
-            "Close to system tray", "Keep monitoring when the window closes. Turn off to quit instead.",
-            toggle("close-to-tray", "Close to system tray", s.settings.close_to_tray, p)
-                .on_press(|s: &mut AppState| {
-                    s.settings.close_to_tray = !s.settings.close_to_tray;
-                    s.save_prefs();
-                }), p));
-        body = body.child(behavior);
-    }
-    body
+            .font(fs(12.5)).color(p.text_muted).w_full().wrap())
+        .child(behavior)
 }
 
 pub fn customize(s: &AppState, p: Palette) -> El {

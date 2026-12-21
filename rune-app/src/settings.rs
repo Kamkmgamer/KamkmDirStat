@@ -93,6 +93,8 @@ pub struct Settings {
     #[serde(default)]
     pub show_fps: bool,
     #[serde(default)]
+    pub keep_scan_history: bool,
+    #[serde(default)]
     pub renderer: Renderer,
     #[serde(default = "default_activity_refresh")]
     pub activity_refresh_ms: u64,
@@ -230,6 +232,7 @@ impl Default for Settings {
             chart_smoothing: ChartSmoothing::default(),
             close_to_tray: true,
             show_fps: false,
+            keep_scan_history: false,
             activity_refresh_ms: default_activity_refresh(),
             history_refresh_ms: default_history_refresh(),
             custom_refresh_ms: None,

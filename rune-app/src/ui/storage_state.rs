@@ -25,6 +25,7 @@ use crate::backend::tree_store::scan_folder_ids;
 use crate::format::{format_bytes, format_count};
 use crate::ui::results::ScanResults;
 use crate::ui::state::{AppState, MachineTab, MachineWorkspace, ViewTab};
+use crate::ui::storage::insights;
 use crate::ui::treemap::{RenderedTreemap, render_treemap};
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
@@ -194,6 +195,7 @@ pub struct StorageWs {
 
     // Clean up
     pub clean: Option<CleanView>,
+    pub(super) insights: insights::State,
 
     // Layout, in points, reported by the view.
     pub map_size: (u32, u32),
@@ -242,6 +244,7 @@ impl Default for StorageWs {
             search_text: String::new(),
             search_selected: None,
             clean: None,
+            insights: insights::State::default(),
             map_size: (0, 0),
             storage_h: 0.0,
             partial: false,
@@ -420,6 +423,8 @@ pub struct Toast {
 /// Storage state shown once in the window, whichever machine tab is selected.
 #[derive(Default)]
 pub struct StorageUi {
+    // Hold the session folder across scans. Dropping it removes temporary snapshots.
+    session_scans: Arc<std::sync::OnceLock<Result<tempfile::TempDir, String>>>,
     pub confirm: Option<StorageConfirm>,
     pub toast: Option<Toast>,
     toast_seq: u64,
@@ -835,15 +840,16 @@ struct LocalScanDone {
     error_count: usize,
     errors: Vec<String>,
     notes: Vec<String>,
+    tree: ScanTree,
     secs: f64,
 }
 
 /// Moves a finished scan into its results, and keeps what Clean up and deletes need.
-fn keep_scan(tree: ScanTree, roots: Vec<String>, demo_dir: Option<PathBuf>) -> Result<(ScanResults, ScanMeta), String> {
-    let plan = if tree.is_local { cleanup::plan_cleanup(&tree, &CleanupEnv::system()).ok() } else { None };
+fn keep_scan(tree: &ScanTree, roots: Vec<String>, demo_dir: Option<PathBuf>) -> Result<(ScanResults, ScanMeta), String> {
+    let plan = if tree.is_local { cleanup::plan_cleanup(tree, &CleanupEnv::system()).ok() } else { None };
     let mut plan_nodes = HashMap::new();
     if let Some(plan) = &plan {
-        let ids = scan_folder_ids(&tree);
+        let ids = scan_folder_ids(tree);
         let mut note = |node: usize| {
             if let Some(n) = tree.nodes.get(node)
                 && let Some(p) = n.parent
@@ -866,10 +872,9 @@ fn keep_scan(tree: ScanTree, roots: Vec<String>, demo_dir: Option<PathBuf>) -> R
     }
     let demo = demo_dir.is_some();
     let results = match demo_dir {
-        Some(d) => ScanResults::store_in(&tree, &d)?,
-        None => ScanResults::store(&tree)?,
+        Some(d) => ScanResults::store_in(tree, &d)?,
+        None => ScanResults::store(tree)?,
     };
-    drop(tree);
     Ok((results, ScanMeta { roots, plan, plan_nodes: Arc::new(plan_nodes), demo }))
 }
 
@@ -925,8 +930,12 @@ pub fn start_local_scan(s: &mut AppState) {
             let files = r.tree.nodes[r.tree.root].files as u64;
             let size = r.tree.nodes[r.tree.root].size.min(i64::MAX as u64) as i64;
             let (mode, error_count, errors, notes, roots) = (r.mode, r.error_count, r.errors, r.notes, r.roots);
-            let (results, meta) = keep_scan(r.tree, roots, None).map_err(ScanError::Invalid)?;
-            Ok(LocalScanDone { results, meta, files, size, mode, error_count, errors, notes, secs: started.elapsed().as_secs_f64() })
+            let (results, meta) = keep_scan(&r.tree, roots, None).map_err(ScanError::Invalid)?;
+            if prog.is_cancelled() {
+                results.close();
+                return Err(ScanError::Cancelled);
+            }
+            Ok(LocalScanDone { results, meta, files, size, mode, error_count, errors, notes, tree: r.tree, secs: started.elapsed().as_secs_f64() })
         },
         move |s, res| finish_local_scan(s, &progress, res),
     );
@@ -936,7 +945,12 @@ fn finish_local_scan(s: &mut AppState, progress: &Arc<ScanProgress>, res: Result
     // A scan replaced by a newer one, or one whose results were cleared, changes nothing.
     if !s.local.scan_progress.as_ref().is_some_and(|p| Arc::ptr_eq(p, progress)) {
         if let Ok(done) = res {
-            done.results.close();
+            let _ = std::thread::Builder::new()
+                .name("scan-drop".into())
+                .spawn(move || {
+                    done.results.close();
+                    drop(done);
+                });
         }
         return;
     }
@@ -971,6 +985,21 @@ fn finish_local_scan(s: &mut AppState, progress: &Arc<ScanProgress>, res: Result
             s.local.scan_status = status;
             s.local.scan_error = None;
             refresh_tab(s, MachineTab::Local);
+            // Make the map usable before compressing large scans. The worker
+            // also drops the scan tree off the UI thread once it is done.
+            let temporary = (!s.settings.keep_scan_history).then(|| s.storage_ui.session_scans.clone());
+            let roots = s.local.storage.meta.roots.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            s.local.storage.insights.preparing = Some(cancel.clone());
+            let work = cancel.clone();
+            bg(s, "scan-snapshot", move || {
+                insights::capture(&done.tree, &roots, done.error_count, &work, temporary.as_deref())
+            }, move |s, result| {
+                let state = &mut s.local.storage.insights;
+                if state.preparing.as_ref().is_some_and(|active| Arc::ptr_eq(active, &cancel)) {
+                    *state = result;
+                }
+            });
         }
         Err(ScanError::Cancelled) => {
             st.placeholder = Some(Placeholder { text: "No results.".into(), done: true });
@@ -1026,7 +1055,7 @@ pub fn set_tree(s: &mut AppState, tab: MachineTab, tree: ScanTree, demo_dir: Opt
     let note = tree.source_note.clone();
     let roots = cleanup::scan_roots(&tree);
     let local = tree.is_local;
-    match keep_scan(tree, roots, demo_dir) {
+    match keep_scan(&tree, roots, demo_dir) {
         Ok((results, meta)) => {
             let st = &mut ws_of(s, tab).storage;
             st.close_results();
@@ -1101,6 +1130,7 @@ pub fn enter_files(s: &mut AppState) {
     if !find_available(s) {
         return;
     }
+    insights::exit(s);
     let st = sw_mut(s);
     if st.files_mode {
         return;
@@ -1128,6 +1158,10 @@ pub fn exit_files(s: &mut AppState) {
 
 /// Esc in the search box: clears the text first, then closes the Files view.
 pub fn escape_search(s: &mut AppState) -> bool {
+    if sw(s).insights.open {
+        insights::exit(s);
+        return true;
+    }
     if sw(s).ext_open {
         sw_mut(s).ext_open = false;
         return true;
@@ -1547,6 +1581,7 @@ fn scan_changed(s: &mut AppState, tab: MachineTab) {
         st.selected = None;
     }
     st.types_loaded = false;
+    st.insights.invalidate_duplicates();
     refresh_tab(s, tab);
     if s.machine_tab == tab && sw(s).files_mode {
         start_search(s);
@@ -1566,6 +1601,7 @@ pub fn clean_enter(s: &mut AppState) {
     if !clean_available(s) || sw(s).clean.as_ref().is_some_and(CleanView::busy) {
         return;
     }
+    insights::exit(s);
     exit_files(s);
     let st = sw_mut(s);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1842,6 +1878,28 @@ pub fn confirm_cancel(s: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_history_survives_clearing_the_view_and_expires_on_exit() {
+        let mut s = AppState::default();
+        assert!(!s.settings.keep_scan_history);
+        let cache = tempfile::tempdir().unwrap();
+        let tree = crate::ui::state::demo_tree();
+        let (results, meta) = keep_scan(&tree, vec!["fixture".into()], Some(cache.path().into())).unwrap();
+        let progress = Arc::new(ScanProgress::default());
+        s.local.scan_progress = Some(progress.clone());
+        finish_local_scan(&mut s, &progress, Ok(LocalScanDone {
+            results, meta, tree, files: 1, size: 1, mode: ScanMode::Local, error_count: 0,
+            errors: Vec::new(), notes: Vec::new(), secs: 1.0,
+        }));
+        assert!(s.local.storage.results.is_some());
+        assert!(insights::available(&s));
+        let dir = s.storage_ui.session_scans.get().unwrap().as_ref().unwrap().path().to_owned();
+        clear_results(&mut s);
+        assert!(dir.exists());
+        drop(s);
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn natural_order_ignores_case_and_reads_numbers() {
