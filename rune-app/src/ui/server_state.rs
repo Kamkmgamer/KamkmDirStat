@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub mod profiles;
+pub mod transfers;
 
 /// How the user signs in, as the Go form's Method list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
@@ -124,6 +125,7 @@ pub struct StatusLine {
 #[derive(Default)]
 pub struct ServerUi {
     pub profiles: profiles::Profiles,
+    pub transfers: transfers::Transfers,
     pub port_edit: TextEdit,
     pub method: AuthMethod,
     pub password_edit: TextEdit,
@@ -245,7 +247,7 @@ fn clear_secrets(s: &mut AppState) {
 /// Connect: checks the form, then resolves the host, reads its key and, once it is
 /// trusted, monitors the server.
 pub fn connect(s: &mut AppState) {
-    if s.server.connecting || s.server.scan_active {
+    if s.server.connecting || s.server.scan_active || s.server.transfers.active() {
         return;
     }
     s.sync_ssh_from_edits();
@@ -289,6 +291,7 @@ pub fn shutdown(s: &mut AppState) {
 
 /// Stops and forgets the current server: its monitor, scan, results and session.
 fn close_machine(s: &mut AppState) {
+    s.server.transfers.reset();
     super::explorer::disconnect(s);
     s.server.poll_gen.fetch_add(1, Ordering::SeqCst);
     if let Some(m) = s.server.machine.take() {
@@ -432,17 +435,18 @@ fn start_poller(s: &mut AppState) {
     let Some(h) = s.handle.clone() else { return };
     let token = s.server.poll_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let gen_ = s.server.poll_gen.clone();
+    let transfer_signature = s.server.transfers.poll_signature();
     let _ = std::thread::Builder::new().name("server-poll".into()).spawn(move || {
-        let mut last = String::new();
+        let mut last = None;
         let mut quiet = 0u32;
         loop {
             std::thread::sleep(Duration::from_millis(150));
             if gen_.load(Ordering::SeqCst) != token {
                 return;
             }
-            let sig = signature(&m);
-            if sig != last {
-                last = sig;
+            let sig = (signature(&m), transfer_signature());
+            if last.as_ref() != Some(&sig) {
+                last = Some(sig);
                 quiet = 0;
                 h.update(move |s, tx| {
                     if s.server.poll_gen.load(Ordering::SeqCst) == token {
@@ -478,6 +482,7 @@ pub fn poll(s: &mut AppState) {
     if s.server.download.is_some() {
         poll_download(s, &m);
     }
+    transfers::poll(s);
 }
 
 fn poll_connection(s: &mut AppState, status: &MachineStatus) {

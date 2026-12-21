@@ -231,7 +231,7 @@ pub fn panel(s: &AppState, p: Palette) -> El {
         actions = actions
             .child(button("btn-ssh-connect", "Connecting…", Some(icons::scan(15.0, p.text_faint)), 0, p).layer_opacity(0.6))
             .child(button("btn-ssh-cancel", "Cancel", None, 0, p).on_press(sv::cancel_connect));
-    } else if !f.scan_active {
+    } else if !f.scan_active && !f.transfers.active() {
         actions = actions.child(
             button("btn-ssh-connect", "Connect", Some(icons::scan(15.0, p.accent_fg)), 1, p).on_press(|s: &mut AppState| sv::connect(s)),
         );
@@ -243,7 +243,11 @@ pub fn panel(s: &AppState, p: Palette) -> El {
         actions = actions.child(button("btn-scan-remote", &label_, Some(icons::scan(15.0, p.text_muted)), 0, p).on_press(sv::scan));
     }
 
-    col().w_full().gap(18.0).child(server).child(auth).child(scan).child(actions)
+    let mut panel = col().w_full().gap(18.0).child(server).child(auth).child(scan).child(actions);
+    if let Some(transfers) = features::transfers(s, p) {
+        panel = panel.child(transfers);
+    }
+    panel
 }
 
 /// The status box under the server form: the scan's bar and the status lines.

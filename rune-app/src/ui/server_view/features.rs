@@ -230,3 +230,93 @@ pub(in crate::ui) fn profile_editor(s: &AppState, profile: &sv::profiles::Draft,
     }
     editor.child(actions)
 }
+
+pub fn transfers(s: &AppState, p: Palette) -> Option<El> {
+    let transfers = &s.server.transfers;
+    let ready = sv::transfers::ready(s);
+    if !transfers.enabled {
+        return ready.then(|| {
+            button(
+                "ssh-transfer-settings",
+                "SFTP file transfer settings",
+                None,
+                0,
+                p,
+            )
+            .on_press(preferences::open_ssh)
+        });
+    }
+    let mut section = col().w_full().gap(8.0).child(
+        text(format!("Files on {}", s.server.who))
+            .w_full()
+            .truncate()
+            .font(fs_bold(12.0))
+            .color(p.text),
+    );
+    section = section
+        .child(label("Remote file path", None, p))
+        .child(field_box(
+            None,
+            plain_input(
+                &transfers.remote_path,
+                "ssh-transfer-path",
+                "Remote file path",
+                "/path/to/file",
+                p,
+                |s| &mut s.server.transfers.remote_path,
+            ),
+            p,
+        ));
+    let mut upload = button("ssh-upload-file", "Upload…", None, 0, p)
+        .grow(1.0)
+        .min_w(0.0);
+    let mut download = button("ssh-download-file", "Download…", None, 0, p)
+        .grow(1.0)
+        .min_w(0.0);
+    if ready && !transfers.active() {
+        upload = upload.on_press_tx(|s: &mut AppState, tx| sv::transfers::pick(s, tx, true));
+        download = download.on_press_tx(|s: &mut AppState, tx| sv::transfers::pick(s, tx, false));
+    } else {
+        upload = upload.layer_opacity(0.6);
+        download = download.layer_opacity(0.6);
+    }
+    section = section.child(row().w_full().gap(6.0).child(upload).child(download));
+    if !ready && !transfers.active() {
+        section = section.child(
+            text("Reconnect to transfer files.")
+                .font(fs(11.5))
+                .color(p.error_fg)
+                .w_full()
+                .wrap(),
+        );
+    }
+    if transfers.status.busy {
+        section = section
+            .child(crate::ui::storage::progress_bar(
+                transfers.progress,
+                200.0,
+                p,
+            ))
+            .child(
+                button("ssh-cancel-file", "Cancel transfer", None, 0, p)
+                    .on_press(sv::transfers::cancel),
+            );
+    }
+    let status = &transfers.status;
+    if !status.text.is_empty() {
+        section = section.child(
+            text(status.text.clone())
+                .key("ssh-transfer-status")
+                .role("status")
+                .font(fs(11.5))
+                .color(if status.error {
+                    p.error_fg
+                } else {
+                    p.text_muted
+                })
+                .w_full()
+                .wrap_anywhere(),
+        );
+    }
+    Some(section)
+}

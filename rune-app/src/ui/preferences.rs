@@ -1,7 +1,7 @@
 //! The settings pages share the existing theme editor and modal keyboard handling.
 use super::{
     fs, fs_medium, h_div, icons,
-    server_state::profiles,
+    server_state::{profiles, transfers},
     state::{AppState, ViewTab},
     storage_state,
 };
@@ -168,7 +168,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
     let (title, subtitle) = match s.preferences.page {
         Page::General => ("General", "Choose how the app starts, renders and refreshes live data."),
         Page::Appearance => ("Appearance", "Choose a theme and arrange your Activity dashboard."),
-        Page::Ssh => ("SSH", "Manage saved connections."),
+        Page::Ssh => ("SSH", "Manage saved connections and enable SFTP file transfers."),
     };
     let head = row()
         .w_full()
@@ -620,7 +620,23 @@ fn ssh_page(s: &AppState, p: Palette, body: El) -> El {
         list
     };
 
+    let active = s.server.transfers.active();
+    let ready = transfers::ready(s);
+    let toggle = toggle("ssh-transfer-enable", "SFTP file transfers", s.server.transfers.enabled, p);
+    let toggle = if ready && !active {
+        toggle.on_press(transfers::toggle)
+    } else {
+        toggle.focusable(false).layer_opacity(0.6)
+    };
+    let hint = if active {
+        "Finish or cancel the current transfer to change this setting."
+    } else if !ready {
+        "Connect to a server to enable uploads and downloads for that connection."
+    } else {
+        "Allow uploads and downloads of individual files for this connection."
+    };
     body.child(profile_card)
+        .child(card(p).child(setting("SFTP file transfers", hint, toggle, p)))
 }
 
 fn page(s: &AppState, p: Palette, width: f32) -> El {
