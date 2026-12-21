@@ -150,7 +150,7 @@ fn pending(s: &AppState, action: Action) -> Option<&'static str> {
     {
         Some("Confirm move")
     } else {
-        None
+        transfers::toolbar_status(&s.explorer, action)
     }
 }
 
@@ -216,7 +216,7 @@ fn control(s: &AppState, p: Palette, action: Action, caption: &str, disabled: Op
 }
 
 fn naming_form(browser: &Explorer, kind: Prompt, p: Palette) -> El {
-    let multi = false;
+    let multi = kind == Prompt::Rename && browser.selected.len() > 1;
     let title = if kind == Prompt::Folder {
         "Create folder"
     } else {
@@ -246,6 +246,9 @@ fn naming_form(browser: &Explorer, kind: Prompt, p: Palette) -> El {
     let mut body = col().w_full().min_w(0.0).child(controls);
     if let Some(error) = &browser.prompt_error {
         body = body.child(error_line("browse-name-error", error, p));
+    }
+    if multi {
+        body = body.child(rename::preview(browser, p));
     }
     body
 }
@@ -295,7 +298,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
             .is_empty()
             .then_some("Select one or more items")
     });
-    let blocked = browser.busy
+    let blocked = (browser.busy || transfers::busy(browser))
         .then_some("Wait for the current operation to finish");
     let single = browser.selected.len() == 1;
     let divider = || el().w(1.0).h(18.0).fill(p.border);
@@ -306,7 +309,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
                 tx.focus_when_shown("browse-name", true);
             })
         };
-        let can_paste = browser.clipboard.is_some();
+        let can_paste = native_clipboard(s) || browser.clipboard.is_some();
         let paste_disabled = unavailable
             .or_else(|| {
                 browser
@@ -335,9 +338,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
                 Action::Rename,
                 "",
                 Prompt::Rename,
-                unavailable
-                    .or_else(|| (!single).then_some("Select one item to rename"))
-                    .or(blocked),
+                needs_selection.or(blocked),
             ))
             .child(
                 control(s, p, Action::Delete, "", needs_selection.or(blocked))

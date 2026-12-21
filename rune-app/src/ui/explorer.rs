@@ -18,10 +18,12 @@ use std::{
     sync::Arc,
 };
 
+mod rename;
+mod transfers;
 mod actions;
 
 pub(super) fn poll_transfers(s: &mut AppState, tx: &mut Tx) -> bool {
-    actions::poll(&mut s.explorer, tx)
+    transfers::poll(s, tx) | actions::poll(&mut s.explorer, tx)
 }
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -110,6 +112,7 @@ struct RowMeta {
 
 #[derive(Default)]
 pub struct Explorer {
+    transfers: transfers::Transfers,
     local: Tabs,
     remote: Tabs,
     target: Option<(MachineTab, bool)>,
@@ -162,6 +165,7 @@ impl Explorer {
     }
 
     pub(crate) fn shutdown(&mut self) {
+        transfers::shutdown(self);
     }
 
     fn tabs(&self) -> &Tabs {
@@ -322,6 +326,7 @@ pub(super) fn drives_removed(state: &mut AppState, roots: &[PathBuf]) {
     if b.clipboard.as_ref().is_some_and(|(paths, _)| paths.iter().any(|path| removed(path))) {
         b.clipboard = None;
     }
+    transfers::drives_removed(b, &removed);
     if active_removed && matches!(b.target, Some((MachineTab::Local, _))) {
         if state.machine_tab == MachineTab::Local {
             load(state, true);
@@ -827,6 +832,10 @@ fn job(state: &mut AppState, action: Option<actions::Action>, work: impl FnOnce(
     });
 }
 
+fn native_clipboard(state: &AppState) -> bool {
+    cfg!(all(windows, not(test))) && state.handle.is_some() && !rune::is_headless()
+}
+
 fn clipboard(state: &mut AppState, moving: bool) {
     let browser = &state.explorer;
     if browser.selected.is_empty() {
@@ -835,7 +844,16 @@ fn clipboard(state: &mut AppState, moving: bool) {
     let paths: Vec<_> = browser.selected.iter().map(|&index| PathBuf::from(browser.full(index))).collect();
     let count = paths.len();
     let action = if moving { actions::Action::Cut } else { actions::Action::Copy };
-    state.explorer.clipboard = Some((paths, moving));
+    if native_clipboard(state) {
+        if let Err(error) = crate::backend::desktop::put_files(&paths, moving) {
+            actions::result(state, action, &Err(error.clone()));
+            return storage::toast_error(state, error);
+        }
+        state.explorer.clipboard = None;
+        storage::toast(state, format!("{count} item(s) ready to paste."));
+    } else {
+        state.explorer.clipboard = Some((paths, moving));
+    }
     actions::result(state, action, &Ok(format!("{count} item(s) ready to paste.")));
 }
 
@@ -848,41 +866,42 @@ fn paste_to(state: &mut AppState, destination: PathBuf) {
     if browser.busy || browser.error.is_some() || browser.loading {
         return;
     }
-    let files = browser.clipboard.clone();
+    let files = if native_clipboard(state) {
+        match crate::backend::desktop::get_files() {
+            Ok(files) => files,
+            Err(error) => {
+                actions::result(state, actions::Action::Paste, &Err(error.clone()));
+                return storage::toast_error(state, error);
+            }
+        }
+    } else {
+        browser.clipboard.clone()
+    };
     let Some((paths, moving)) = files.filter(|(paths, _)| !paths.is_empty()) else {
         actions::notice(state, actions::Action::Paste, "Clipboard empty", "No files on the clipboard.");
         return;
     };
     if moving {
         state.explorer.clipboard = None;
-    }
-    job(state, Some(actions::Action::Paste), move || {
-        for (completed, source) in paths.iter().enumerate() {
-            let name = source.file_name().ok_or("Missing file name")?;
-            explorer::transfer(source, &destination.join(name), moving)
-                .map_err(|error| format!("{completed} completed. {}: {error}", source.display()))?;
+        if native_clipboard(state) {
+            let _ = crate::backend::desktop::clear_files();
         }
-        Ok(format!(
-            "{} {} item(s).",
-            if moving { "Moved" } else { "Copied" },
-            paths.len()
-        ))
-    });
+    }
+    transfers::enqueue(state, paths, destination, moving, Some(actions::Action::Paste));
 }
 
 fn prompt(state: &mut AppState, kind: Prompt) {
     let browser = &mut state.explorer;
-    if browser.busy || browser.loading || browser.error.is_some() {
+    if browser.busy || transfers::busy(browser) || browser.loading || browser.error.is_some() {
         return;
     }
     browser.name = TextEdit::default();
     browser.prompt_error = None;
     if kind == Prompt::Rename {
-        if browser.selected.len() != 1 {
-            return;
-        }
         let Some(&first) = browser.selected.first() else { return };
-        browser.name = TextEdit::new(browser.entry(first).name.to_string());
+        browser.name = TextEdit::new(if browser.selected.len() > 1 {
+            "{name}-{n}".to_string()
+        } else { browser.entry(first).name.to_string() });
     }
     browser.prompt = Some(kind);
 }
@@ -890,7 +909,10 @@ fn prompt(state: &mut AppState, kind: Prompt) {
 fn submit(state: &mut AppState) {
     let browser = &mut state.explorer;
     let Some(kind) = browser.prompt else { return };
-    if browser.busy { return; }
+    if transfers::busy(browser) || browser.busy { return; }
+    if kind == Prompt::Rename {
+        return rename::submit(state);
+    }
     let target = match explorer::child(Path::new(browser.path()), &browser.name.text) {
         Ok(target) => target,
         Err(error) => {
@@ -899,27 +921,16 @@ fn submit(state: &mut AppState) {
         }
     };
     browser.prompt = None;
-    match kind {
-        Prompt::Folder => job(state, Some(actions::Action::NewFolder), move || {
-            std::fs::create_dir(target)
-                .map(|_| "Folder created.".into())
-                .map_err(|error| error.to_string())
-        }),
-        Prompt::Rename => {
-            let Some(&index) = browser.selected.first() else { return };
-            let source = PathBuf::from(browser.full(index));
-            job(state, Some(actions::Action::Rename), move || {
-                explorer::transfer(&source, &target, true)
-                    .map(|_| "Renamed.".into())
-                    .map_err(|error| error.to_string())
-            });
-        }
-    }
+    job(state, Some(actions::Action::NewFolder), move || {
+        std::fs::create_dir(target)
+            .map(|_| "Folder created.".into())
+            .map_err(|error| error.to_string())
+    });
 }
 
 fn ask_recycle(state: &mut AppState) {
     let browser = &state.explorer;
-    if browser.selected.is_empty() || browser.busy {
+    if browser.selected.is_empty() || browser.busy || transfers::busy(browser) {
         return;
     }
     let paths: Vec<_> = browser.selected.iter().map(|&index| browser.full(index)).collect();
@@ -1111,6 +1122,8 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ if event.is_command('c') && local => clipboard(state, false),
         _ if event.is_command('x') && local => clipboard(state, true),
         _ if event.is_command('v') && local => paste(state),
+        _ if local && (event.is_command('y') || event.mods.shift && event.is_command('z')) => transfers::redo(state),
+        _ if local && event.is_command('z') => transfers::undo(state),
         _ if event.mods.cmd || event.mods.alt || event.mods.ctrl || event.mods.logo => return false,
         Key::Function(2) if local => {
             prompt(state, Prompt::Rename);
@@ -1469,6 +1482,18 @@ fn address_bar(state: &AppState, palette: Palette, width: f32) -> El {
     )
 }
 
+// Desktop drops always copy. Keep the destination tied to the rendered folder.
+fn drop_target(control: El, destination: PathBuf) -> El {
+    control.on_drop_files(move |s: &mut AppState, files, _| {
+        if s.active_tab == ViewTab::Explorer && s.machine_tab == MachineTab::Local
+            && !s.explorer.busy && s.explorer.prompt.is_none()
+            && !s.appearance_open && s.storage_ui.confirm.is_none()
+        {
+            transfers::enqueue(s, files.to_vec(), destination.clone(), false, None);
+        }
+    })
+}
+
 fn navigation(state: &AppState, palette: Palette, width: f32) -> El {
     let browser = &state.explorer;
     let group = browser.tabs();
@@ -1514,6 +1539,9 @@ fn navigation(state: &AppState, palette: Palette, width: f32) -> El {
                 tool("Close tab", icons::close_x(13.0, palette.text_muted), palette)
                     .on_press(move |state: &mut AppState| close_at(state, index)),
             );
+        }
+        if state.machine_tab == MachineTab::Local {
+            item = drop_target(item, tab.path.clone().into());
         }
         tabs = tabs.child(item);
     }
@@ -1702,7 +1730,7 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
     if local && !b.busy {
         items.push(("cut", "Cut".into()));
         items.push(("copy", "Copy".into()));
-        if b.clipboard.is_some() {
+        if native_clipboard(state) || b.clipboard.is_some() {
             items.push((
                 "paste",
                 if single && entry.dir {
@@ -1713,9 +1741,11 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
                 .into(),
             ));
         }
-        if !b.busy {
+        if !transfers::busy(b) {
             if single {
                 items.push(("rename", "Rename".into()));
+            } else {
+                items.push(("rename-many", "Rename selection…".into()));
             }
             items.push(("trash", format!("Move to {}", crate::backend::delete::bin_name())));
         }
@@ -1815,6 +1845,9 @@ fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table
             }
         })
         .on_secondary_press(move |state: &mut AppState, at, tx| context_menu(state, index, at, tx));
+    if item.dir && state.machine_tab == MachineTab::Local {
+        line = drop_target(line, browser.full(index).into());
+    }
     let name = text(item.name.to_string())
         .min_w(0.0)
         .truncate()
@@ -1853,6 +1886,9 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
         .child(navigation(state, palette, width))
         .child(actions::view(state, palette, width))
         .child(h_div(palette.border));
+    if let Some(panel) = transfers::panel(state, palette) {
+        body = body.child(panel).child(h_div(palette.border));
+    }
     let mut head = toolbar(palette).gap(0.0).px(12.0);
     for (sort, title, width) in [
         (Sort::Name, "Name", 0.0),
@@ -1969,6 +2005,9 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
                         ),
                 ),
         );
+    }
+    if state.machine_tab == MachineTab::Local && browser.error.is_none() && !browser.loading {
+        table = drop_target(table, browser.path().into());
     }
     let mut content = row().w_full().grow(1.0).min_h(0.0).child(table);
     if let Some(value) = &browser.preview {

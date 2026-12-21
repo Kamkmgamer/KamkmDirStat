@@ -157,54 +157,6 @@ pub fn preview(path: &Path) -> io::Result<String> {
     Ok(result)
 }
 
-pub fn transfer(source: &Path, destination: &Path, moving: bool) -> io::Result<()> {
-    let meta = fs::symlink_metadata(source)?;
-    if !meta.is_file() && !meta.is_dir() {
-        return Err(io::Error::other("Links and special files are not supported."));
-    }
-    if moving {
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::Win32::Storage::FileSystem::MoveFileW;
-            use windows::core::PCWSTR;
-            let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-            let from = wide(source);
-            let to = wide(destination);
-            return unsafe { MoveFileW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr())) }.map_err(io::Error::other);
-        }
-        #[cfg(not(windows))]
-        {
-            // A hard link never replaces an existing name, so a file moves without
-            // overwriting anything. Folders, and file systems without hard links, are renamed
-            // after checking that the name is free.
-            if meta.is_file() {
-                match fs::hard_link(source, destination) {
-                    Ok(()) => return fs::remove_file(source),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Err(error),
-                    Err(_) => {}
-                }
-            }
-            if fs::symlink_metadata(destination).is_ok() {
-                return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-            }
-            return fs::rename(source, destination);
-        }
-    }
-    if !meta.is_file() {
-        return Err(io::Error::other("Copy individual files, not folders."));
-    }
-    let mut input = File::open(source)?;
-    let mut output = File::create_new(destination)?;
-    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
-    if copied.is_err() {
-        // Leave no partial copy behind.
-        drop(output);
-        let _ = fs::remove_file(destination);
-    }
-    copied
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,18 +169,14 @@ mod tests {
     }
 
     #[test]
-    fn browse_filter_preview_and_collision_protection() -> io::Result<()> {
+    fn browse_filter_preview_and_summary() -> io::Result<()> {
         let root = std::env::temp_dir().join(format!("kds-browse-{}-{:?}", std::process::id(), std::thread::current().id()));
         fs::create_dir(&root)?;
         let source = root.join("Sample.txt");
         let target = root.join("copy.txt");
         fs::write(&source, vec![b'a'; 20000])?;
         fs::create_dir(root.join("folder"))?;
-        transfer(&source, &target, false)?;
         fs::write(&target, b"keep")?;
-        assert!(transfer(&source, &target, false).is_err());
-        assert!(transfer(&source, &target, true).is_err());
-        assert_eq!(fs::read(&target)?, b"keep");
         assert_eq!(summary(&root, &AtomicBool::new(false)), (20004, 2, 0));
         assert_eq!(summary(&root, &AtomicBool::new(true)), (0, 0, 0));
         assert!(preview(&source)?.len() < 8300);
@@ -237,13 +185,6 @@ mod tests {
         let order = visible(&entries, "", Sort::Size, true);
         assert!(entries[order[0]].dir);
         assert_eq!(visible(&entries, "SAMPLE", Sort::Name, false), vec![order[1]]);
-        transfer(&source, &root.join("renamed"), true)?;
-        assert!(!source.exists());
-        // Folders can be renamed, but never onto an existing name.
-        transfer(&root.join("folder"), &root.join("renamed folder"), true)?;
-        assert!(root.join("renamed folder").is_dir() && !root.join("folder").exists());
-        assert!(transfer(&root.join("renamed folder"), &root.join("renamed"), true).is_err());
-        assert!(root.join("renamed").is_file());
         fs::remove_dir_all(root)
     }
 }
