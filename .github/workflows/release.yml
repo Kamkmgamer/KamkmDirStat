@@ -39,6 +39,21 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path rune-app/Cargo.toml
           cp rune-app/target/release/kamkmdirstat.exe KamkmDirStat.exe
+      - name: Sign app binary with SignPath
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        if: ${{ env.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'kamkmdirstat' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ''
+          input-artifact-path: KamkmDirStat.exe
+          output-artifact-path: KamkmDirStat.exe
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 600
       - name: Install Inno Setup
         shell: pwsh
         run: |
@@ -56,6 +71,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # The bare executable stays available for running without installing.
           Copy-Item KamkmDirStat.exe dist\KamkmDirStat-windows-x64-portable.exe
+      - name: Sign installer with SignPath
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        if: ${{ env.SIGNPATH_API_TOKEN != '' && vars.SIGNPATH_ORGANIZATION_ID != '' }}
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'kamkmdirstat' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ''
+          input-artifact-path: dist\KamkmDirStat-windows-x64-setup.exe
+          output-artifact-path: dist\KamkmDirStat-windows-x64-setup.exe
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 600
       - name: Check that the installer installs and uninstalls
         shell: pwsh
         run: |
@@ -120,13 +150,29 @@ jobs:
       - name: Make the .deb and .rpm packages
         env:
           GOTOOLCHAIN: auto
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          NFPM_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           export VERSION="${TAG#v}"
           export ARCH=$([ "${{ matrix.arch }}" = x64 ] && echo amd64 || echo arm64)
           mkdir -p dist
+          nfpm_config="packaging/linux/nfpm.yaml"
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" > "$RUNNER_TEMP/gpg.key"
+            chmod 600 "$RUNNER_TEMP/gpg.key"
+            cp "$nfpm_config" "$RUNNER_TEMP/nfpm-signed.yaml"
+            cat >> "$RUNNER_TEMP/nfpm-signed.yaml" <<EOF
+
+          signature:
+            key_file: $RUNNER_TEMP/gpg.key
+            type: origin
+          EOF
+            nfpm_config="$RUNNER_TEMP/nfpm-signed.yaml"
+          fi
           for format in deb rpm; do
-            go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0 package -f packaging/linux/nfpm.yaml -p "$format" -t dist/
+            go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0 package -f "$nfpm_config" -p "$format" -t dist/
           done
+          rm -f "$RUNNER_TEMP/gpg.key" "$RUNNER_TEMP/nfpm-signed.yaml"
           mv dist/*.deb "KamkmDirStat-linux-${{ matrix.arch }}.deb"
           mv dist/*.rpm "KamkmDirStat-linux-${{ matrix.arch }}.rpm"
       - name: Check that the .deb installs and the installed app opens
@@ -216,18 +262,35 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Generate checksums and GPG signature
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          ls -l dist
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          if [ -n "$GPG_PRIVATE_KEY" ]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            gpg --batch --yes --armor --detach-sign \
+              --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
+              --output dist/SHA256SUMS.txt.asc dist/SHA256SUMS.txt
+          fi
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          ls -l dist
-          (cd dist && sha256sum * > SHA256SUMS.txt)
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --draft --verify-tag --title "KamkmDirStat $TAG" --notes "Release notes to follow."
           fi

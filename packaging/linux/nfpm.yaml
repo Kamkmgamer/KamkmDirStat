@@ -17,6 +17,7 @@ description: |
   monitors CPU, memory, GPU, network and processes live.
 vendor: Kamkmgamer
 homepage: https://github.com/Kamkmgamer/KamkmDirStat
+license: GPL-3.0-or-later
 
 contents:
   - src: ./kamkmdirstat
