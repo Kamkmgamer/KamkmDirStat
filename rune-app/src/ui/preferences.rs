@@ -1,6 +1,6 @@
 //! The settings pages share the existing theme editor and modal keyboard handling.
 use super::{
-    fs, fs_medium, h_div, icons,
+    explorer, fs, fs_medium, h_div, icons,
     server_state::{profiles, transfers},
     state::{AppState, ViewTab},
     storage_state,
@@ -16,6 +16,7 @@ pub enum Page {
     General,
     #[default]
     Appearance,
+    Explorer,
     Ssh,
 }
 
@@ -123,6 +124,7 @@ fn navigation(s: &AppState, p: Palette, wide: bool) -> El {
     for (page, icon) in [
         (Page::General, icons::settings as fn(f32, rune::Color) -> El),
         (Page::Appearance, icons::sun),
+        (Page::Explorer, icons::folder),
         (Page::Ssh, icons::server),
     ] {
         let active = page == s.preferences.page;
@@ -168,6 +170,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
     let (title, subtitle) = match s.preferences.page {
         Page::General => ("General", "Choose how the app starts, renders and refreshes live data."),
         Page::Appearance => ("Appearance", "Choose a theme and arrange your Activity dashboard."),
+        Page::Explorer => ("Explorer", "Manage saved folders and keyboard shortcuts."),
         Page::Ssh => ("SSH", "Manage saved connections and enable SFTP file transfers."),
     };
     let head = row()
@@ -578,6 +581,156 @@ pub fn customize(s: &AppState, p: Palette) -> El {
     )
 }
 
+fn keycap(keys: &str, p: Palette) -> El {
+    row()
+        .h(25.0)
+        .px(8.0)
+        .center()
+        .radius(5.0)
+        .border(1.0, p.border_strong)
+        .fill(p.canvas)
+        .child(text(keys.to_owned()).font(fs_medium(12.0)).color(p.text))
+}
+
+fn explorer_page(s: &AppState, p: Palette, body: El, width: f32) -> El {
+    let mut body = body;
+    let ctrl = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+    body = body.child(card(p).child(setting(
+        "Remember folder views",
+        "Save the layout and zoom for each local folder. Turning this off clears the saved paths.",
+        toggle("folder-views", "Remember folder views", s.settings.remember_folder_views, p)
+            .on_press(|s: &mut AppState| {
+                s.settings.remember_folder_views = !s.settings.remember_folder_views;
+                if !s.settings.remember_folder_views { s.settings.folder_views.clear(); }
+                s.save_prefs();
+            }), p)));
+    let can_save = explorer::can_save_macro(s);
+    let saved_count = s.settings.explorer_macros.len();
+    let caption = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(section("Explorer macros", p))
+        .child(text(format!("{saved_count} of 4 saved")).font(fs(12.5)).color(p.text_muted));
+    body = body.child(caption);
+    let mut saves = card(p).gap(10.0);
+    if saved_count == 0 && !can_save {
+        saves = saves.child(row().center_y().gap(14.0)
+            .child(el().size(42.0,42.0).center().radius(10.0).fill(p.accent_surface).child(icons::folder(21.0,p.accent_text)))
+            .child(col().grow(1.0).min_w(0.0).gap(5.0)
+                .child(text("Save a folder and its view").font(fs_medium(14.0)).color(p.text))
+                .child(text(format!("In a local folder, press {ctrl}+Shift+F1 to save the path, filter, sorting and view. Press {ctrl}+F1 to return."))
+                    .font(fs(13.0)).color(p.text_muted).w_full().wrap()))
+            .child(control("open-explorer","Open Explorer",true,p).on_press(|s: &mut AppState| {
+                s.close_appearance();
+                s.machine_tab = super::state::MachineTab::Local;
+                s.set_tab(ViewTab::Explorer);
+            })));
+    } else {
+        saves = saves.child(
+            text(format!(
+                "Save with {ctrl}+Shift+F1–F4. Use {ctrl}+F1–F4 to reopen a saved view."
+            ))
+            .font(fs(13.0))
+            .color(p.text_muted)
+            .wrap()
+            .w_full(),
+        );
+        for slot in 1..=4 {
+            let saved = s.settings.explorer_macros.get(&slot);
+            if saved.is_none() && !can_save {
+                continue;
+            }
+            let path = saved.map_or("Available", |m| m.path.as_str());
+            let mut line = row()
+                .w_full()
+                .key(format!("macro-{slot}"))
+                .center_y()
+                .gap(10.0)
+                .child(keycap(&format!("{ctrl}+F{slot}"), p))
+                .child(
+                    text(path.to_owned())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .help(path.to_owned())
+                        .font(fs(13.0))
+                        .color(if saved.is_some() { p.text } else { p.text_muted }),
+                );
+            if can_save {
+                line = line.child(
+                    control(
+                        &format!("save-{slot}"),
+                        if saved.is_some() { "Replace" } else { "Save" },
+                        false,
+                        p,
+                    )
+                    .on_press(move |s: &mut AppState| explorer::save_macro(s, slot)),
+                );
+            }
+            if saved.is_some() {
+                line = line
+                    .child(
+                        control(&format!("run-{slot}"), "Run", true, p).on_press(move |s: &mut AppState| {
+                            s.close_appearance();
+                            explorer::run_macro(s, slot);
+                        }),
+                    )
+                    .child(
+                        super::tool("Clear macro", icons::trash_can(16.0, p.text_muted), p)
+                            .key(format!("clear-{slot}"))
+                            .on_press(move |s: &mut AppState| {
+                                s.settings.explorer_macros.remove(&slot);
+                                s.save_prefs();
+                            }),
+                    );
+            }
+            saves = saves.child(h_div(p.border)).child(line);
+        }
+    }
+    let shortcut = move |(name, keys): (&'static str, &'static str)| {
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .child(text(name).font(fs(13.0)).color(p.text).grow(1.0))
+            .child(keycap(&keys.replace("Ctrl", ctrl), p))
+    };
+    const SHORTCUTS: [((&str, &str), (&str, &str)); 9] = [
+        (("Zoom in / out", "Ctrl++ / Ctrl+-"), ("Resize items", "Ctrl+Wheel")),
+        (("Reset zoom", "Ctrl+0"), ("List / Grid", "Ctrl+Shift+1 / 2")),
+        (("New home tab", "Ctrl+T"), ("Edit address", "Ctrl+L")),
+        (("Reopen tab", "Ctrl+Shift+T"), ("Split panes", "F6")),
+        (("Undo file operation", "Ctrl+Z"), ("Redo", "Ctrl+Y")),
+        (("Close tab", "Ctrl+W"), ("Filter folder", "Ctrl+F")),
+        (("Next tab", "Ctrl+Tab"), ("Copy path", "Ctrl+Shift+C")),
+        (("Preview", "Space"), ("Rename", "F2")),
+        (("Refresh", "F5"), ("Parent folder", "Alt+Up")),
+    ];
+    // Reuse the page's scroll viewport. Fixed heights preserve the scroll range
+    // without measuring every keycap when the page is first opened.
+    let narrow = width < 550.0;
+    let count = SHORTCUTS.len() * if narrow { 2 } else { 1 };
+    let list = col().key("folder-shortcuts").w_full()
+        .growth(rune::GrowthSpec::default())
+        .virtual_row_heights(|_: &AppState, _| 37.0)
+        .virtual_rows_version((narrow, p.cache_key()))
+        .virtual_overscan(0.1, 0.05)
+        .virtual_rows(count, 37.0, |_: &AppState, i| format!("folder-shortcut-{i}").into(),
+            move |_: &AppState, i| {
+                let (a, b) = SHORTCUTS[if narrow { i / 2 } else { i }];
+                let line = row().w_full().h(37.0).gap(36.0).center_y();
+                if narrow {
+                    line.child(shortcut(if i % 2 == 0 { a } else { b }))
+                } else {
+                    line.child(shortcut(a)).child(shortcut(b))
+                }
+            });
+    let keys = card(p).child(list);
+    body.child(saves).child(section("Keyboard shortcuts", p)).child(keys)
+}
+
 fn ssh_page(s: &AppState, p: Palette, body: El) -> El {
     let profiles = &s.server.profiles;
     let profile_card = if let Some(draft) = &profiles.draft {
@@ -647,6 +800,7 @@ fn page(s: &AppState, p: Palette, width: f32) -> El {
             .border(1.0, p.border)
             .radius(10.0),
         Page::General => general(s, p, body, width),
+        Page::Explorer => explorer_page(s, p, body, width),
         Page::Ssh => ssh_page(s, p, body),
     }
 }

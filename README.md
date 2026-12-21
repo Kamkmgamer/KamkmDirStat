@@ -14,6 +14,20 @@ On Linux and macOS the local choice is called **This computer** and **This Mac**
 
 **This PC** and **SSH server** are two tabs rather than a choice between two machines. This PC is monitored from the moment the app starts, and connecting to a server adds a second monitor beside it. Switching tabs only changes what is shown: the machine you are not looking at keeps monitoring, keeps recording its history and keeps its scan, and is as you left it when you switch back.
 
+### Explorer
+
+Browse files without starting a scan. Switch between **List** and **Grid** at the bottom right of Explorer or press **Ctrl+Shift+1** and **Ctrl+Shift+2**. Click a column heading to sort. **Settings → Explorer** controls local thumbnails.
+
+Hold **Ctrl** and scroll the mouse wheel over the files, or press **Ctrl+Plus** and **Ctrl+Minus**, to resize items. Explorer uses **List** from 70% to 100% and **Grid** from 115% to 225%. The minus and plus buttons beside the view controls do the same. Click the percentage or press **Ctrl+0** to reset to List at 100%.
+
+- **Ctrl+T** opens a new tab at Home with independent history. An SSH tab starts in the server account’s home directory, falling back to the server root. Middle-click a folder or press **Ctrl+Enter** to open that folder in a new tab.
+- **Ctrl+Tab** cycles tabs, **Ctrl+W** closes a tab, **Ctrl+L** edits the address and **Ctrl+F** filters the folder. Use Alt+Left, Alt+Right and Alt+Up to navigate.
+- On Windows, double-click a plain folder shortcut (`.lnk`) to browse its target in the app. Shortcuts to programs still require confirmation.
+- **Ctrl+Shift+F1** through **Ctrl+Shift+F4** save four local Explorer macros. **Ctrl+F1** through **Ctrl+F4** reopen the saved folder and reapply its filter, sort order, layout and zoom. Manage the slots in **Settings → Explorer**.
+- **Ctrl+Shift+T** reopens a recently closed tab with its navigation history. Each machine keeps up to 20 closed tabs during the session. **Settings → Explorer → Remember folder views** saves the layout and zoom of up to 128 local folders.
+- Right-click a selection for **Analyze folder**, **Pin folder**, **Rename**, **Copy path** and **Move to trash**. **Ctrl+Shift+C** copies paths. Select several files and press **F2** to preview a rename pattern. For example, `Trip-{n}` produces `Trip-01.jpg` and `Trip-02.jpg`. Use `{name}` for the original name without its extension. Explorer checks the destination names before it begins.
+- The toolbar shows clipboard and file operation results beside the action you used.
+
 ### This PC
 
 After a local scan, open **Storage → Insights**. **Scan timeline** compares files by path and size across up to eight scans of the same folders. A rename appears as a removal and an addition. Changes that preserve the file size are invisible to this comparison. The default history lasts until you quit. Enable **Settings → General → Keep scan history after quitting** to retain paths and sizes for future scans on this computer. Turning the setting off leaves previous saved scans intact.

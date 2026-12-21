@@ -65,7 +65,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
     fps::sample(s, t);
     let revealed = reveal::poll(s, t, tx);
     s.update_sample_intervals();
-    storage_state::poll(s) | explorer::poll(s) | s.poll_activity(tx) | s.poll_history(tx) | revealed
+    storage_state::poll(s) | explorer::poll(s) | explorer::poll_transfers(s, tx) | s.poll_activity(tx) | s.poll_history(tx) | revealed
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -115,23 +115,15 @@ fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets,
             .child(h_div(p.border))
             .child(main_row);
     if matches!(s.active_tab, ViewTab::Explorer | ViewTab::Storage) {
-        layout = layout
-            .child(h_div(p.border))
-            .child(
-                row()
-                    .key("statusbar")
-                    .w_full()
-                    .h(26.0)
-                    .px(12.0)
-                    .center_y()
-                    .fill(p.chrome)
-                    .child(
-                        text(if s.active_tab == ViewTab::Explorer { explorer::footer(s) } else { s.footer_line() })
-                            .font(fs(11.5))
-                            .color(p.text_muted)
-                            .truncate(),
-                    ),
-            );
+        let browsing = s.active_tab == ViewTab::Explorer;
+        let mut bar = row().key("statusbar").w_full().h(if browsing { 32.0 } else { 26.0 })
+            .px(12.0).gap(8.0).center_y().fill(p.chrome)
+            .child(text(if browsing { explorer::footer(s) } else { s.footer_line() })
+                .grow(1.0).min_w(0.0).font(fs(11.5)).color(p.text_muted).truncate());
+        if browsing {
+            bar = bar.child(explorer::view_controls(s, p));
+        }
+        layout = layout.child(h_div(p.border)).child(bar);
     }
     layout
 }

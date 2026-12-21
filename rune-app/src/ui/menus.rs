@@ -49,7 +49,7 @@ pub fn item_entries(s: &AppState, t: &ItemRef) -> Vec<(&'static str, String)> {
     items
 }
 
-fn build(entries: &[(&'static str, String)]) -> PopupMenu {
+pub(super) fn build(entries: &[(&'static str, String)]) -> PopupMenu {
     let mut m = PopupMenu::new();
     for (id, label) in entries {
         m = if *id == "-" { m.separator() } else { m.item(PopupItem::new(*id, label.clone())) };

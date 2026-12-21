@@ -557,8 +557,11 @@ mod tests {
         tap(&mut rt, "activity-5 s");
         tap(&mut rt, "history-10 s");
         assert_eq!((rt.state.settings.activity_refresh_ms, rt.state.settings.history_refresh_ms), (5000, 10000));
+        tap(&mut rt, "settings-Explorer");
+        assert!(rt.find("view-Tiles").is_none());
         let bytes = serde_json::to_vec(&rt.state.settings).unwrap();
         let saved = settings::parse_settings(&bytes).unwrap();
+        assert_eq!(saved.explorer_view, settings::ExplorerView::default());
         assert_eq!(saved.activity_refresh_ms, 5000);
         assert_eq!(saved.history_refresh_ms, 10000);
         assert_eq!(saved.renderer, settings::Renderer::Cpu);

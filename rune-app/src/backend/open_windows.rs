@@ -11,6 +11,60 @@ use windows::core::PCWSTR;
 
 use crate::backend::cleanup::platform::{ComThread, wide};
 
+/// Inspect only a plain folder link. Programs and links with arguments still go
+/// through the normal confirmation dialog. Never ask the shell to run the link.
+pub(crate) fn shortcut_folder(path: &str) -> Option<String> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let _com = ComThread::init(COINIT_DISABLE_OLE1DDE);
+    let mut target = vec![0u16; 32768];
+    let mut args = [0u16; 1024];
+    // SAFETY: COM is initialized for this worker. Input is NUL-terminated, and
+    // GetArguments and GetPath receive the actual lengths of the output slices.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(PCWSTR(wide(path).as_ptr()), STGM_READ).ok()?;
+        link.GetArguments(&mut args).ok()?;
+        if args[0] != 0 { return None; }
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+    }
+    let path = String::from_utf16(&target[..target.iter().position(|&u| u == 0)?]).ok()?;
+    let folder = std::path::Path::new(&path);
+    let local_disk = matches!(
+        folder.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(prefix.kind(), std::path::Prefix::Disk(_))
+    );
+    (local_disk && folder.is_absolute() && folder.is_dir()).then_some(path)
+}
+
+#[test]
+fn folder_shortcuts_resolve_without_launching() {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let _com = ComThread::init(COINIT_DISABLE_OLE1DDE);
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("sample folder");
+    std::fs::create_dir(&target).unwrap();
+    let path = dir.path().join("folder.lnk");
+    let name = path.to_str().unwrap();
+    // SAFETY: Both calls use NUL-terminated names in this test's private directory.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        link.SetPath(PCWSTR(wide(target.to_str().unwrap()).as_ptr())).unwrap();
+        let file: IPersistFile = link.cast().unwrap();
+        file.Save(PCWSTR(wide(name).as_ptr()), true).unwrap();
+    }
+    let resolved = shortcut_folder(name).expect("folder shortcut resolves");
+    assert_eq!(
+        std::fs::canonicalize(&resolved).unwrap(),
+        std::fs::canonicalize(&target).unwrap()
+    );
+}
+
 const SE_ERR_NOASSOC: isize = 31;
 const ERROR_NO_ASSOCIATION: u32 = 1155;
 

@@ -7,15 +7,24 @@ use crate::backend::{
     sshc::FileKind,
 };
 use crate::format::{format_bytes, format_count};
+use crate::settings::{ExplorerLayout, ExplorerMacro, ExplorerView};
 use crate::theme::Palette;
-use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, el, memo, row, text, text_input};
 use std::{
-    collections::BTreeSet,
+    cell::{Cell, RefCell},
+    collections::{BTreeSet, HashMap},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-#[derive(Default, Clone)]
+mod actions;
+
+pub(super) fn poll_transfers(s: &mut AppState, tx: &mut Tx) -> bool {
+    actions::poll(&mut s.explorer, tx)
+}
+
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Tab {
     path: String,
     back: Vec<String>,
@@ -23,6 +32,20 @@ struct Tab {
 }
 
 impl Tab {
+    fn home(remote: bool) -> Self {
+        // An empty remote path is resolved on the SFTP worker, after connecting.
+        let path = if remote {
+            String::new()
+        } else {
+            dirs::home_dir()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        Self { path, ..Self::default() }
+    }
+
     fn visit(&mut self, path: String) {
         if self.path != path {
             self.back.push(std::mem::replace(&mut self.path, path));
@@ -42,16 +65,47 @@ impl Tab {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Tabs {
+    #[serde(skip)]
+    closed: Vec<Tab>,
     items: Vec<Tab>,
     active: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SavedFolders {
+    tabs: Tabs,
+    filter: String,
+    sort: Sort,
+    descending: bool,
+}
+
+pub(super) fn restore_folders(s: &mut AppState, saved: SavedFolders) {
+    let b = &mut s.explorer;
+    if saved.tabs.active >= saved.tabs.items.len() || !saved.tabs.items.iter().all(|t| Path::new(&t.path).is_absolute()) {
+        return;
+    }
+    b.local = saved.tabs;
+    b.target = Some((MachineTab::Local, true));
+    b.sort = saved.sort;
+    b.descending = saved.descending;
+    b.filter = TextEdit::new(saved.filter.clone());
+    b.query = saved.filter;
+    load(s, false);
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Prompt {
     Folder,
     Rename,
+}
+
+#[derive(Clone)]
+struct RowMeta {
+    modified: Box<str>,
+    kind: Box<str>,
+    size: Box<str>,
 }
 
 #[derive(Default)]
@@ -68,6 +122,7 @@ pub struct Explorer {
     sort: Sort,
     descending: bool,
     entries: Arc<Vec<Entry>>,
+    row_meta: RefCell<((u64, u64), HashMap<usize, RowMeta>)>,
     order: Vec<usize>,
     selected: BTreeSet<usize>,
     cursor: Option<usize>,
@@ -81,12 +136,34 @@ pub struct Explorer {
     cancel_size: Option<Arc<std::sync::atomic::AtomicBool>>,
     clipboard: Option<(Vec<PathBuf>, bool)>,
     prompt: Option<Prompt>,
+    prompt_error: Option<String>,
     name: TextEdit,
     busy: bool,
-    compact: bool,
+    job_action: Option<actions::Action>,
+    feedback: Option<actions::Feedback>,
+    columns: Cell<usize>,
+    table_width: Cell<f32>,
+    scroll: std::rc::Rc<Cell<rune::ScrollPos>>,
+    wheel_steps: f32,
 }
 
 impl Explorer {
+    pub(super) fn saved_folders(&self) -> SavedFolders {
+        SavedFolders {
+            tabs: self.local.clone(),
+            filter: if matches!(self.target, Some((MachineTab::Local, _))) {
+                self.filter.text.clone()
+            } else {
+                String::new()
+            },
+            sort: self.sort,
+            descending: self.descending,
+        }
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+    }
+
     fn tabs(&self) -> &Tabs {
         if matches!(self.target, Some((MachineTab::Remote, _))) {
             &self.remote
@@ -154,6 +231,40 @@ impl Explorer {
         &self.entries[self.order[index]]
     }
 
+    fn row_meta(&self, entry_index: usize) -> RowMeta {
+        let key = (self.generation, self.revision);
+        let mut cache = self.row_meta.borrow_mut();
+        if cache.0 != key {
+            cache.0 = key;
+            cache.1.clear();
+        }
+        if let Some(meta) = cache.1.get(&entry_index) {
+            return meta.clone();
+        }
+        let item = &self.entries[entry_index];
+        let modified: Box<str> = item
+            .modified
+            .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
+            .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default()
+            .into();
+        let kind: Box<str> = if item.dir {
+            "File folder".into()
+        } else if item.extension().is_empty() {
+            "File".into()
+        } else {
+            format!("{} file", item.extension().to_uppercase()).into()
+        };
+        let size: Box<str> = if item.dir {
+            "".into()
+        } else {
+            format_bytes(item.size).into()
+        };
+        let meta = RowMeta { modified, kind, size };
+        cache.1.insert(entry_index, meta.clone());
+        meta
+    }
+
     fn full(&self, index: usize) -> String {
         let name = &self.entry(index).name;
         if matches!(self.target, Some((MachineTab::Remote, _))) {
@@ -187,19 +298,7 @@ pub fn poll(state: &mut AppState) -> bool {
         browser.target = Some(target);
         let tabs = browser.tabs_mut();
         if tabs.items.is_empty() {
-            let path = if remote {
-                "/".into()
-            } else {
-                dirs::home_dir()
-                    .or_else(|| std::env::current_dir().ok())
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            };
-            tabs.items.push(Tab {
-                path,
-                ..Default::default()
-            });
+            tabs.items.push(Tab::home(remote));
         }
         load(state, true);
         return true;
@@ -226,6 +325,9 @@ fn load(state: &mut AppState, reset: bool) {
     browser.address = TextEdit::new(path.clone());
     browser.editing_address = false;
     if reset {
+        if state.machine_tab == MachineTab::Local && state.settings.remember_folder_views {
+            state.settings.explorer_view = state.settings.folder_views.get(&path).copied().unwrap_or_default();
+        }
         browser.filter = TextEdit::default();
         browser.query.clear();
     }
@@ -242,10 +344,17 @@ fn load(state: &mut AppState, reset: bool) {
         "explorer-list",
         move || -> Result<_, String> {
             if !remote {
-                return explorer::list(Path::new(&path)).map_err(|error| error.to_string());
+                return explorer::list(Path::new(&path))
+                    .map(|(entries, skipped)| (path, entries, skipped))
+                    .map_err(|error| error.to_string());
             }
             let session = machine.and_then(|machine| machine.session()).ok_or("SSH session closed")?;
             let sftp = session.sftp()?;
+            let path = if path.is_empty() {
+                sftp.home_dir().unwrap_or_else(|| "/".into())
+            } else {
+                path
+            };
             let result = sftp.read_dir(&path);
             sftp.close();
             let mut skipped = 0;
@@ -267,7 +376,7 @@ fn load(state: &mut AppState, reset: bool) {
                     })
                 })
                 .collect();
-            Ok((entries, skipped))
+            Ok((path, entries, skipped))
         },
         move |state, result| {
             let browser = &mut state.explorer;
@@ -277,7 +386,11 @@ fn load(state: &mut AppState, reset: bool) {
             browser.loading = false;
             match result {
                 Err(error) => browser.error = Some(error),
-                Ok((entries, skipped)) => {
+                Ok((path, entries, skipped)) => {
+                    if browser.path().is_empty() {
+                        browser.tab_mut().path = path.clone();
+                        browser.address = TextEdit::new(path);
+                    }
                     browser.entries = Arc::new(entries);
                     browser.skipped = skipped;
                     reorder(state);
@@ -378,10 +491,144 @@ fn travel(state: &mut AppState, back: bool) {
 fn change_tab(state: &mut AppState, index: usize) {
     let tabs = state.explorer.tabs_mut();
     if index == tabs.items.len() {
-        tabs.items.push(tabs.items[tabs.active].clone());
+        tabs.items.push(Tab::home(state.machine_tab == MachineTab::Remote));
+    } else if index > tabs.items.len() {
+        return;
     }
     tabs.active = index;
     load(state, true);
+}
+
+fn open_in_tab(state: &mut AppState, path: String, tx: &mut Tx) {
+    let tabs = state.explorer.tabs_mut();
+    let index = tabs.items.len();
+    tabs.items.push(Tab {
+        path,
+        ..Default::default()
+    });
+    change_tab(state, index);
+    tx.scroll_into_view(format!("browse-tab-{index}"));
+}
+
+fn geometry(view: ExplorerView, width: f32) -> (f32, usize) {
+    let scale = view.zoom as f32 / 100.0;
+    match view.layout {
+        ExplorerLayout::List => ((34.0 * scale).round(), 1),
+        ExplorerLayout::Grid => {
+            let columns = ((width - 16.0) / (124.0 * scale)).floor().max(1.0) as usize;
+            ((112.0 * scale).round(), columns)
+        }
+    }
+}
+
+fn set_view(state: &mut AppState, view: ExplorerView, pointer: Option<(f32, f32)>, tx: &mut Tx) {
+    let old = state.settings.explorer_view;
+    if old == view {
+        return;
+    }
+    let b = &state.explorer;
+    let width = b.table_width.get();
+    if !b.order.is_empty() && width > 0.0 {
+        // Keep the item under the pointer (or the first visible row for keyboard
+        // zoom) in view as both row height and the number of grid columns change.
+        let (h, cols) = geometry(old, width);
+        let (new_h, new_cols) = geometry(view, width);
+        let (x, y) = pointer.unwrap_or((0.0, 0.0));
+        let row = (b.scroll.get().offset[1] + y) / h;
+        let col = (x * cols as f32 / (width - 16.0).max(1.0)) as usize;
+        let index = (row.floor() as usize * cols + col.min(cols - 1)).min(b.order.len() - 1);
+        let offset = ((index / new_cols) as f32 + row.fract()) * new_h - y;
+        tx.scroll_to_y(format!("browse-scroll-{}", b.revision), offset.max(0.0));
+    }
+    state.settings.explorer_view = view;
+    if state.machine_tab == MachineTab::Local && state.settings.remember_folder_views {
+        let views = &mut state.settings.folder_views;
+        if !b.path().is_empty() && b.path().len() <= 1024 {
+            if views.len() >= 128 && !views.contains_key(b.path()) {
+                views.pop_first();
+            }
+            views.insert(b.path().to_owned(), view);
+        }
+    }
+    state.save_prefs();
+    tx.instant();
+}
+
+fn zoom_wheel(state: &mut AppState, event: rune::WheelEvent, tx: &mut Tx) -> bool {
+    if !(event.mods.ctrl || event.mods.cmd) || event.mods.alt || event.touch {
+        state.explorer.wheel_steps = 0.0;
+        return false;
+    }
+    if event.momentum || event.dy == 0.0 {
+        return true;
+    }
+    // A mouse notch is independent of the system's lines-per-scroll setting.
+    // Accumulate smaller trackpad deltas instead of jumping a size every pixel.
+    let delta = event.ticks.unwrap_or_else(|| {
+        if event.precise { event.dy / 48.0 } else { event.dy.signum() }
+    });
+    let steps = &mut state.explorer.wheel_steps;
+    if *steps * delta < 0.0 || event.phase == rune::GesturePhase::Began {
+        *steps = 0.0;
+    }
+    *steps += delta;
+    let count = steps.trunc() as i32;
+    *steps -= count as f32;
+    if count != 0 {
+        set_view(state, state.settings.explorer_view.step(count), Some((event.x, event.y)), tx);
+    }
+    true
+}
+
+pub fn can_save_macro(state: &AppState) -> bool {
+    let b = &state.explorer;
+    state.active_tab == ViewTab::Explorer
+        && state.machine_tab == MachineTab::Local
+        && b.target == Some((MachineTab::Local, true))
+        && !b.loading
+        && b.error.is_none()
+        && Path::new(b.path()).is_absolute()
+}
+
+pub fn save_macro(state: &mut AppState, slot: u8) {
+    if !can_save_macro(state) {
+        return storage::toast_error(state, "Open a local folder to save an Explorer macro.");
+    }
+    let b = &state.explorer;
+    let action = ExplorerMacro {
+        path: b.path().into(),
+        filter: b.filter.text.clone(),
+        sort: b.sort,
+        descending: b.descending,
+        view: state.settings.explorer_view,
+    };
+    state.settings.explorer_macros.insert(slot, action);
+    state.save_prefs();
+    storage::toast(state, format!("Saved Explorer macro to Ctrl+F{slot}."));
+}
+
+pub fn run_macro(state: &mut AppState, slot: u8) {
+    let Some(action) = state.settings.explorer_macros.get(&slot).cloned() else {
+        return storage::toast(state, format!("Use Ctrl+Shift+F{slot} to save this view first."));
+    };
+    if !Path::new(&action.path).is_absolute() || action.path.contains('\0') {
+        return storage::toast_error(state, "Invalid macro folder.");
+    }
+    state.settings.explorer_view = action.view;
+    state.machine_tab = MachineTab::Local;
+    state.set_tab(ViewTab::Explorer);
+    let b = &mut state.explorer;
+    b.target = Some((MachineTab::Local, true));
+    if b.local.items.is_empty() {
+        b.local.items.push(Tab::home(false));
+    }
+    b.tab_mut().visit(action.path);
+    b.filter = TextEdit::new(action.filter.clone());
+    b.query = action.filter;
+    b.sort = action.sort;
+    b.descending = action.descending;
+    load(state, false);
+    state.save_prefs();
 }
 
 fn close_tab(state: &mut AppState) {
@@ -393,7 +640,10 @@ fn close_at(state: &mut AppState, index: usize) {
     if tabs.items.len() <= 1 || index >= tabs.items.len() {
         return;
     }
-    tabs.items.remove(index);
+    tabs.closed.push(tabs.items.remove(index));
+    if tabs.closed.len() > 20 {
+        tabs.closed.remove(0);
+    }
     if index != tabs.active {
         tabs.active -= usize::from(index < tabs.active);
         return;
@@ -414,11 +664,38 @@ fn activate(state: &mut AppState, index: usize) {
     if state.machine_tab == MachineTab::Remote {
         return storage::toast(state, "Use Download copy to save a temporary local copy.");
     }
+    #[cfg(windows)]
+    if open::file_ext(&path) == "lnk" {
+        let generation = state.explorer.generation;
+        let link = path.clone();
+        return storage::bg(
+            state,
+            "explorer-shortcut",
+            move || open::shortcut_folder(&link),
+            move |state, target| {
+                if state.explorer.generation != generation
+                    || state.machine_tab != MachineTab::Local
+                    || state.active_tab != ViewTab::Explorer
+                {
+                    return;
+                }
+                if let Some(folder) = target {
+                    visit(state, folder);
+                } else {
+                    shell_open(state, path, OpenAction::Open);
+                }
+            },
+        );
+    }
+    shell_open(state, path, OpenAction::Open);
+}
+
+fn shell_open(state: &mut AppState, path: String, action: OpenAction) {
     storage::bg(
         state,
         "explorer-open",
-        move || open::open_local(&path, OpenAction::Open, false),
-        |state, result| storage::after_open(state, OpenAction::Open, result),
+        move || open::open_local(&path, action, false),
+        move |state, result| storage::after_open(state, action, result),
     );
 }
 
@@ -469,15 +746,20 @@ fn preview(state: &mut AppState) {
     );
 }
 
-fn job(state: &mut AppState, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
+fn job(state: &mut AppState, action: Option<actions::Action>, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
     if state.explorer.busy {
         return storage::toast_error(state, "Wait for the current operation to finish.");
     }
     state.explorer.busy = true;
-    storage::bg(state, "explorer-job", work, |state, result| {
+    state.explorer.job_action = action;
+    storage::bg(state, "explorer-job", work, move |state, result| {
         state.explorer.busy = false;
+        state.explorer.job_action = None;
         if state.machine_tab == MachineTab::Local && state.explorer.target == Some((MachineTab::Local, true)) {
             load(state, false);
+        }
+        if let Some(action) = action {
+            actions::result(state, action, &result);
         }
         match result {
             Ok(message) => storage::toast(state, message),
@@ -487,34 +769,35 @@ fn job(state: &mut AppState, work: impl FnOnce() -> Result<String, String> + Sen
 }
 
 fn clipboard(state: &mut AppState, moving: bool) {
-    let browser = &mut state.explorer;
+    let browser = &state.explorer;
     if browser.selected.is_empty() {
         return;
     }
-    if !moving && browser.selected.iter().any(|&index| browser.entry(index).dir) {
-        return storage::toast_error(state, "Copy supports regular files only.");
-    }
-    let paths = browser
-        .selected
-        .iter()
-        .map(|&index| PathBuf::from(browser.full(index)))
-        .collect();
-    browser.clipboard = Some((paths, moving));
+    let paths: Vec<_> = browser.selected.iter().map(|&index| PathBuf::from(browser.full(index))).collect();
+    let count = paths.len();
+    let action = if moving { actions::Action::Cut } else { actions::Action::Copy };
+    state.explorer.clipboard = Some((paths, moving));
+    actions::result(state, action, &Ok(format!("{count} item(s) ready to paste.")));
 }
 
 fn paste(state: &mut AppState) {
-    let browser = &mut state.explorer;
+    paste_to(state, PathBuf::from(state.explorer.path()));
+}
+
+fn paste_to(state: &mut AppState, destination: PathBuf) {
+    let browser = &state.explorer;
     if browser.busy || browser.error.is_some() || browser.loading {
         return;
     }
-    let Some((paths, moving)) = browser.clipboard.clone() else {
+    let files = browser.clipboard.clone();
+    let Some((paths, moving)) = files.filter(|(paths, _)| !paths.is_empty()) else {
+        actions::notice(state, actions::Action::Paste, "Clipboard empty", "No files on the clipboard.");
         return;
     };
-    let destination = PathBuf::from(browser.path());
     if moving {
-        browser.clipboard = None;
+        state.explorer.clipboard = None;
     }
-    job(state, move || {
+    job(state, Some(actions::Action::Paste), move || {
         for (completed, source) in paths.iter().enumerate() {
             let name = source.file_name().ok_or("Missing file name")?;
             explorer::transfer(source, &destination.join(name), moving)
@@ -534,11 +817,13 @@ fn prompt(state: &mut AppState, kind: Prompt) {
         return;
     }
     browser.name = TextEdit::default();
+    browser.prompt_error = None;
     if kind == Prompt::Rename {
         if browser.selected.len() != 1 {
             return;
         }
-        browser.name = TextEdit::new(browser.entry(*browser.selected.first().unwrap()).name.to_string());
+        let Some(&first) = browser.selected.first() else { return };
+        browser.name = TextEdit::new(browser.entry(first).name.to_string());
     }
     browser.prompt = Some(kind);
 }
@@ -546,13 +831,17 @@ fn prompt(state: &mut AppState, kind: Prompt) {
 fn submit(state: &mut AppState) {
     let browser = &mut state.explorer;
     let Some(kind) = browser.prompt else { return };
+    if browser.busy { return; }
     let target = match explorer::child(Path::new(browser.path()), &browser.name.text) {
         Ok(target) => target,
-        Err(error) => return storage::toast_error(state, error.to_string()),
+        Err(error) => {
+            browser.prompt_error = Some(error.to_string());
+            return;
+        }
     };
     browser.prompt = None;
     match kind {
-        Prompt::Folder => job(state, move || {
+        Prompt::Folder => job(state, Some(actions::Action::NewFolder), move || {
             std::fs::create_dir(target)
                 .map(|_| "Folder created.".into())
                 .map_err(|error| error.to_string())
@@ -560,7 +849,7 @@ fn submit(state: &mut AppState) {
         Prompt::Rename => {
             let Some(&index) = browser.selected.first() else { return };
             let source = PathBuf::from(browser.full(index));
-            job(state, move || {
+            job(state, Some(actions::Action::Rename), move || {
                 explorer::transfer(&source, &target, true)
                     .map(|_| "Renamed.".into())
                     .map_err(|error| error.to_string())
@@ -586,7 +875,7 @@ fn ask_recycle(state: &mut AppState) {
 }
 
 pub fn recycle(state: &mut AppState, paths: Vec<String>) {
-    job(state, move || {
+    job(state, Some(actions::Action::Delete), move || {
         let env = crate::backend::cleanup::CleanupEnv::system();
         for (completed, path) in paths.iter().enumerate() {
             (env.trash)(path).map_err(|error| format!("{completed} completed. {path}: {error}"))?;
@@ -603,7 +892,7 @@ fn download(state: &mut AppState) {
     }
     let path = browser.full(index);
     let Some(machine) = state.server.machine.clone() else { return };
-    job(state, move || {
+    job(state, None, move || {
         let session = machine.session().ok_or("SSH session closed")?;
         let local = remote::download_remote(&session, &path, &Default::default(), &Default::default(), &Default::default())?;
         open::reveal(local.to_str().ok_or("Invalid local path")?)?;
@@ -613,6 +902,10 @@ fn download(state: &mut AppState) {
 
 fn scan(state: &mut AppState) {
     let path = state.explorer.path().to_owned();
+    scan_path(state, path);
+}
+
+fn scan_path(state: &mut AppState, path: String) {
     if state.machine_tab == MachineTab::Remote {
         if state.server.scan_active {
             return state.set_tab(ViewTab::Storage);
@@ -620,6 +913,10 @@ fn scan(state: &mut AppState) {
         state.server.scan_opts.path = path.clone();
         state.ssh_path_edit = TextEdit::new(path);
         server_state::scan(state);
+        if !state.server.scan_active {
+            let message = state.server.status.text.clone();
+            actions::result(state, actions::Action::Analyze, &Err(message));
+        }
     } else {
         if state.local.scanning {
             return state.set_tab(ViewTab::Storage);
@@ -627,11 +924,18 @@ fn scan(state: &mut AppState) {
         state.local_folder_edit = TextEdit::default();
         state.local_folder_edit.text = path;
         storage::start_local_scan(state);
+        if let Some(error) = state.local.scan_error.clone() {
+            actions::result(state, actions::Action::Analyze, &Err(error));
+        }
     }
 }
 
 fn search_drives(state: &mut AppState) {
+    let searching = actions::searching_drives(state);
     state.set_tab(ViewTab::Storage);
+    if searching {
+        return;
+    }
     state.search_edit = TextEdit::default();
     state.search_edit.text = state.explorer.filter.text.clone();
     storage::sw_mut(state).search_text = state.search_edit.text.clone();
@@ -646,6 +950,8 @@ fn search_drives(state: &mut AppState) {
 
 fn edit_address(state: &mut AppState, tx: &mut Tx) {
     state.explorer.editing_address = true;
+    let address = &mut state.explorer.address;
+    address.set_selection(0, address.text.len());
     tx.focus_when_shown("browse-address", true);
 }
 
@@ -657,6 +963,38 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
     let local = state.machine_tab == MachineTab::Local;
     let typing = tx.text_focused();
     match &event.key {
+        Key::Function(slot @ 1..=4)
+            if (!typing || tx.focused() == Some("browse-filter"))
+                && (event.mods.ctrl || event.mods.cmd)
+                && !event.mods.alt =>
+        {
+            if event.mods.shift {
+                save_macro(state, *slot);
+            } else {
+                run_macro(state, *slot);
+            }
+        }
+        _ if !typing && event.mods.shift && event.is_command('c') => copy_paths(browser, tx),
+        Key::Command(c @ ('+' | '=' | '-' | '_' | '0')) if !typing && !event.mods.alt => {
+            let view = state.settings.explorer_view;
+            let next = match c {
+                '+' | '=' => view.step(1),
+                '-' | '_' => view.step(-1),
+                _ => ExplorerView::default(),
+            };
+            set_view(state, next, None, tx);
+        }
+        Key::Command(digit @ ('1' | '2')) if !typing && event.mods.shift && !event.mods.alt => {
+            let layout = if *digit == '1' { ExplorerLayout::List } else { ExplorerLayout::Grid };
+            set_view(state, state.settings.explorer_view.switch_to(layout), None, tx);
+        }
+        Key::Enter if !typing && (event.mods.ctrl || event.mods.cmd) && browser.selected.len() == 1 => {
+            let index = *browser.selected.first().unwrap();
+            if browser.entry(index).dir {
+                let path = browser.full(index);
+                open_in_tab(state, path, tx);
+            }
+        }
         Key::Escape if browser.editing_address => {
             browser.editing_address = false;
             browser.address = TextEdit::new(browser.path().to_owned());
@@ -685,13 +1023,25 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus_when_shown("browse-name", true);
         }
         _ if event.is_command('f') => tx.focus("browse-filter", true),
+        _ if event.mods.shift && event.is_command('t') => {
+            let tabs = browser.tabs_mut();
+            if let Some(tab) = tabs.closed.pop() {
+                tabs.active = tabs.items.len();
+                tabs.items.push(tab);
+                tx.scroll_into_view(format!("browse-tab-{}", tabs.active));
+                load(state, true);
+            }
+        }
         _ if event.is_command('t') => {
             let index = browser.tabs().items.len();
             change_tab(state, index);
             tx.scroll_into_view(format!("browse-tab-{index}"));
         }
         _ if event.is_command('w') => close_tab(state),
-        Key::Function(5) => load(state, false),
+        Key::Function(5) => {
+            load(state, false);
+        }
+        _ if event.is_command('r') => load(state, false),
         Key::Left | Key::Right if event.mods.alt => travel(state, event.key == Key::Left),
         Key::Up if event.mods.alt => up(state),
         _ if typing => return false,
@@ -714,16 +1064,19 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
             let index = browser.cursor.unwrap();
             activate(state, index);
         }
-        Key::Down | Key::Up | Key::Home | Key::End if !browser.order.is_empty() => {
+        Key::Down | Key::Up | Key::Left | Key::Right | Key::Home | Key::End if !browser.order.is_empty() => {
             let last = browser.order.len() - 1;
+            let columns = browser.columns.get().max(1);
             let index = match event.key {
                 Key::Home => 0,
                 Key::End => last,
-                Key::Up => browser.cursor.unwrap_or(0).saturating_sub(1),
-                _ => browser.cursor.map_or(0, |index| (index + 1).min(last)),
+                Key::Left => browser.cursor.unwrap_or(0).saturating_sub(1),
+                Key::Right => browser.cursor.map_or(0, |index| (index + 1).min(last)),
+                Key::Up => browser.cursor.unwrap_or(0).saturating_sub(columns),
+                _ => browser.cursor.map_or(0, |index| (index + columns).min(last)),
             };
             browser.select(index, false, event.mods.shift);
-            tx.scroll_into_view(format!("browse-item-{index}"));
+            tx.scroll_into_view(format!("browse-line-{}", index / columns));
         }
         _ => return false,
     }
@@ -836,10 +1189,7 @@ fn field(
                 .color(palette.text)
                 .placeholder(hint, palette.text_faint)
                 .on_edit(get)
-                .on_submit(move |state: &mut AppState, tx| {
-                    submit(state);
-                    tx.blur();
-                }),
+                .on_submit(move |state: &mut AppState, _| submit(state)),
         )
 }
 
@@ -848,6 +1198,20 @@ fn toolbar(palette: Palette) -> El {
 }
 
 pub(super) fn places(state: &AppState, palette: Palette) -> El {
+    let mut version = std::collections::hash_map::DefaultHasher::new();
+    state.explorer.path().hash(&mut version);
+    palette.cache_key().hash(&mut version);
+    state.drives.len().hash(&mut version);
+    for drive in &state.drives {
+        drive.path.hash(&mut version);
+        drive.label.hash(&mut version);
+        (drive.kind == crate::backend::drives::DriveKind::Removable).hash(&mut version);
+    }
+    state.settings.favorites.hash(&mut version);
+    memo("browse-places", version.finish(), || places_inner(state, palette))
+}
+
+fn places_inner(state: &AppState, palette: Palette) -> El {
     let mut list = col().w_full().grow(1.0).min_h(0.0).gap(4.0).scroll(ScrollSpec::default());
     let link = |path: &str, label: &str, icon: El| {
         let target = path.to_owned();
@@ -907,12 +1271,13 @@ pub(super) fn places(state: &AppState, palette: Palette) -> El {
     }
     for drive in &state.drives {
         let label = if drive.label.is_empty() {
-            "Local Disk"
+            if drive.kind == crate::backend::drives::DriveKind::Removable { "Removable Drive" } else { "Local Disk" }
         } else {
             drive.label.as_str()
         };
         let title = format!("{label} ({})", drive.path.trim_end_matches('\\'));
-        list = list.child(link(&drive.path, &title, icons::drive(17.0, palette.text_muted)));
+        let place = link(&drive.path, &title, icons::drive(17.0, palette.text_muted));
+            list = list.child(place);
     }
     if !state.settings.favorites.is_empty() {
         list = list.child(h_div(palette.border));
@@ -1032,7 +1397,10 @@ fn address_bar(state: &AppState, palette: Palette, width: f32) -> El {
 fn navigation(state: &AppState, palette: Palette, width: f32) -> El {
     let browser = &state.explorer;
     let group = browser.tabs();
-    let mut tabs = row().center_y().gap(3.0).scroll_x().grow(1.0).min_w(0.0);
+    // The viewport only needs enough space for its tabs; the adjacent new-tab
+    // button stays visible when the viewport is narrower than its contents.
+    let tabs_width = (group.items.len() as f32 * 181.0 - 3.0).max(0.0);
+    let mut tabs = row().center_y().gap(3.0).scroll_x().grow(1.0).min_w(0.0).max_w(tabs_width);
     for (index, tab) in group.items.iter().enumerate() {
         let name = tab.path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("/");
         let active = index == group.active;
@@ -1074,13 +1442,18 @@ fn navigation(state: &AppState, palette: Palette, width: f32) -> El {
         }
         tabs = tabs.child(item);
     }
-    let strip = toolbar(palette).fill(palette.chrome).child(tabs.child(
-        tool("New tab (Ctrl+T)", icons::plus(16.0, palette.text), palette).on_press_tx(|state: &mut AppState, tx| {
-            let index = state.explorer.tabs().items.len();
-            change_tab(state, index);
-            tx.scroll_into_view(format!("browse-tab-{index}"));
-        }),
-    ));
+    let strip = toolbar(palette)
+        .fill(palette.chrome)
+        .child(tabs)
+        .child(
+            tool("New tab (Ctrl+T)", icons::plus(16.0, palette.text), palette)
+                .key("browse-new-tab")
+                .on_press_tx(|state: &mut AppState, tx| {
+                    let index = state.explorer.tabs().items.len();
+                    change_tab(state, index);
+                    tx.scroll_into_view(format!("browse-tab-{index}"));
+                }),
+        );
     let current = &group.items[group.active];
     let nav = |label, icon: fn(f32, rune::Color) -> El, enabled: bool, action: fn(&mut AppState)| {
         let control = tool(
@@ -1148,134 +1521,189 @@ fn navigation(state: &AppState, palette: Palette, width: f32) -> El {
                 palette,
             )
             .checked(pinned)
-            .on_press(|state: &mut AppState| {
-                let path = state.explorer.path().to_owned();
-                if state.settings.favorites.contains(&path) {
-                    state.settings.favorites.retain(|item| item != &path);
-                } else if state.explorer.error.is_none() && !state.explorer.loading {
-                    state.settings.favorites.push(path);
-                }
-                state.save_prefs();
-            }),
+            .on_press(|state: &mut AppState| pin(state, state.explorer.path().to_owned())),
         );
     }
     col().w_full().child(strip).child(address)
 }
 
-fn actions(state: &AppState, palette: Palette) -> El {
-    let browser = &state.explorer;
-    if let Some(kind) = browser.prompt {
-        return toolbar(palette)
-            .child(field(
-                &browser.name,
-                "browse-name",
-                "Name",
-                palette,
-                |state| &mut state.explorer.name,
-                submit,
-            ))
-            .child(button(
-                if kind == Prompt::Folder { "Create folder" } else { "Rename" },
-                palette,
-                submit,
-            ))
-            .child(button("Cancel", palette, |state| state.explorer.prompt = None));
-    }
-    let mut tools = row().scroll_x().grow(1.0).min_w(0.0).center_y().gap(2.0);
-    let ready = browser.error.is_none() && !browser.loading;
-    let single = browser.selected.len() == 1;
-    let command = |label, icon: fn(f32, rune::Color) -> El, enabled: bool, action: fn(&mut AppState)| {
-        let control = tool(
-            label,
-            icon(16.0, if enabled { palette.text } else { palette.text_faint }),
-            palette,
-        );
-        if enabled {
-            control.on_press(action)
-        } else {
-            control.disabled(true).focusable(false)
-        }
+pub(super) fn view_controls(state: &AppState, p: Palette) -> El {
+    let view = state.settings.explorer_view;
+    let zoom = |label, key, icon: fn(f32, rune::Color) -> El, step| {
+        let next = view.step(step);
+        let enabled = next != view;
+        tool(label, icon(15.0, if enabled { p.text } else { p.text_faint }), p)
+            .key(key)
+            .size(26.0, 24.0)
+            .disabled(!enabled)
+            .focusable(enabled)
+            .on_press_tx(move |s: &mut AppState, tx| set_view(s, next, None, tx))
     };
-    let divider = || el().w(1.0).h(18.0).fill(palette.border);
-    if state.machine_tab == MachineTab::Local {
-        let selected = ready && !browser.selected.is_empty();
-        let writable = ready && !browser.busy;
-        let naming = |label, icon: El, kind, enabled: bool| {
-            let control = tool(label, icon, palette);
-            if !enabled {
-                return control.disabled(true).focusable(false);
-            }
-            control.on_press_tx(move |state: &mut AppState, tx| {
-                prompt(state, kind);
-                tx.focus_when_shown("browse-name", true);
-            })
-        };
-        let new_folder = naming(
-            "New folder (Ctrl+Shift+N)",
-            icons::plus(16.0, if writable { palette.text } else { palette.text_faint }),
-            Prompt::Folder,
-            writable,
-        )
-        .w(104.0)
-        .gap(6.0)
+    let mut controls = row()
+        .gap(2.0)
+        .center_y()
+        .child(zoom("Zoom out (Ctrl+-)", "browse-zoom-out", icons::minus, -1))
         .child(
-            text("New folder")
-                .font(fs(13.0))
-                .color(if writable { palette.text } else { palette.text_faint }),
+            row().key("browse-zoom-reset").role("button").focusable(true)
+                .label(format!("Zoom {}%, reset to 100%", view.zoom))
+                .help("Reset to List at 100% (Ctrl+0)").size(46.0, 24.0).center().radius(5.0).hover(p.hover)
+                .child(text(format!("{}%", view.zoom)).font(fs_medium(12.0)).color(p.text))
+                .on_press_tx(|s: &mut AppState, tx| set_view(s, ExplorerView::default(), None, tx)),
+        )
+        .child(zoom("Zoom in (Ctrl++)", "browse-zoom-in", icons::plus, 1))
+        .child(row().px(6.0).child(el().w(1.0).h(16.0).fill(p.border_strong)));
+    for (layout, name, help, icon) in [
+        (ExplorerLayout::List, "List", "List view (Ctrl+Shift+1)", icons::list as fn(f32, rune::Color) -> El),
+        (ExplorerLayout::Grid, "Grid", "Grid view (Ctrl+Shift+2)", icons::grid),
+    ] {
+        let active = view.layout == layout;
+        controls = controls.child(
+            tool(help, icon(16.0, if active { p.accent_text } else { p.text_muted }), p)
+                .key(format!("browse-view-{name}"))
+                .size(30.0, 24.0)
+                .checked(active)
+                .fill(if active { p.accent_surface } else { p.chrome })
+                .on_press_tx(move |s: &mut AppState, tx| set_view(s, view.switch_to(layout), None, tx)),
         );
-        tools = tools
-            .child(new_folder)
-            .child(divider())
-            .child(command("Cut (Ctrl+X)", icons::cut, selected, |state| clipboard(state, true)))
-            .child(command("Copy (Ctrl+C)", icons::copy, selected, |state| {
-                clipboard(state, false)
-            }))
-            .child(command(
-                "Paste (Ctrl+V)",
-                icons::paste,
-                writable && browser.clipboard.is_some(),
-                paste,
-            ))
-            .child(naming(
-                "Rename (F2)",
-                icons::pen(
-                    16.0,
-                    if single && writable {
-                        palette.text
-                    } else {
-                        palette.text_faint
-                    },
-                ),
-                Prompt::Rename,
-                single && writable,
-            ))
-            .child(command(
-                "Move to Recycle Bin (Delete)",
-                icons::trash_can,
-                selected && writable,
-                ask_recycle,
-            ))
-            .child(divider());
-    } else if single && !browser.entry(*browser.selected.first().unwrap()).dir {
-        tools = tools.child(button("Download copy", palette, download));
     }
-    tools = tools.child(command("Preview (Space)", icons::preview, ready && single, preview).checked(browser.preview.is_some()));
-    if ready {
-        tools = tools.child(
-            button("Analyze", palette, scan)
-                .gap(6.0)
-                .child(icons::scan(15.0, palette.accent_text))
-                .help("Analyze folder in Storage, replacing the previous scan"),
-        );
-        if state.machine_tab == MachineTab::Local && storage::drives_search_available() {
-            tools = tools.child(tool("Search drives", icons::search(16.0, palette.text), palette).on_press(search_drives));
+    controls
+}
+
+fn pin(state: &mut AppState, path: String) {
+    if state.settings.favorites.contains(&path) {
+        state.settings.favorites.retain(|item| item != &path);
+    } else if state.explorer.error.is_none() && !state.explorer.loading {
+        state.settings.favorites.push(path);
+    }
+    state.save_prefs();
+}
+
+fn copy_paths(browser: &Explorer, tx: &mut Tx) {
+    let paths = browser.selected.iter().map(|&index| browser.full(index)).collect::<Vec<_>>();
+    tx.copy(if paths.is_empty() {
+        browser.path().to_owned()
+    } else {
+        paths.join("\r\n")
+    });
+}
+
+fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)> {
+    let b = &state.explorer;
+    let local = state.machine_tab == MachineTab::Local;
+    let single = b.selected.len() == 1;
+    let entry = b.entry(index);
+    let mut items = Vec::new();
+    if single {
+        if local || entry.dir {
+            items.push(("open", "Open".into()));
         }
+        if entry.dir {
+            items.push(("tab", "Open in new tab".into()));
+            items.push(("scan", "Analyze folder".into()));
+            if local {
+                items.push((
+                    "pin",
+                    if state.settings.favorites.contains(&b.full(index)) {
+                        "Unpin folder"
+                    } else {
+                        "Pin folder"
+                    }
+                    .into(),
+                ));
+            }
+        } else if !local {
+            items.push(("download", "Download copy".into()));
+        } else {
+            if open::CAN_OPEN_WITH {
+                items.push(("with", "Open with…".into()));
+            }
+        }
+        if local {
+            items.push(("preview", if entry.dir { "Measure folder" } else { "Preview" }.into()));
+            items.push(("show", format!("Show in {}", open::file_manager_name())));
+        }
+        items.push(("-", String::new()));
     }
-    toolbar(palette).child(tools).child(button(
-        if browser.compact { "Details" } else { "Compact" },
-        palette,
-        |state| state.explorer.compact ^= true,
-    ))
+    if local && !b.busy {
+        items.push(("cut", "Cut".into()));
+        items.push(("copy", "Copy".into()));
+        if b.clipboard.is_some() {
+            items.push((
+                "paste",
+                if single && entry.dir {
+                    "Paste into folder"
+                } else {
+                    "Paste here"
+                }
+                .into(),
+            ));
+        }
+        if !b.busy {
+            if single {
+                items.push(("rename", "Rename".into()));
+            }
+            items.push(("trash", format!("Move to {}", crate::backend::delete::bin_name())));
+        }
+        items.push(("-", String::new()));
+    }
+    items.push(("copy-path", "Copy path".into()));
+    items.push(("copy-name", "Copy name".into()));
+    items
+}
+
+fn context_menu(state: &mut AppState, index: usize, at: rune::PointerPress, tx: &mut Tx) {
+    let b = &mut state.explorer;
+    if index >= b.order.len() {
+        return;
+    }
+    if !b.selected.contains(&index) {
+        b.select(index, false, false);
+    }
+    let stamp = (b.generation, b.revision, state.machine_tab);
+    let items = context_entries(state, index);
+    tx.popup_menu(super::menus::build(&items), at, move |state: &mut AppState, picked, tx| {
+        let b = &state.explorer;
+        if stamp != (b.generation, b.revision, state.machine_tab)
+            || index >= b.order.len()
+            || !b.selected.contains(&index)
+            || state.active_tab != ViewTab::Explorer
+        {
+            return;
+        }
+        let Some(id) = picked.filter(|id| items.iter().any(|item| item.0 == *id)) else {
+            return;
+        };
+        let path = b.full(index);
+        match id {
+            "open" => activate(state, index),
+            "tab" => open_in_tab(state, path, tx),
+            "scan" => scan_path(state, path),
+            "pin" => pin(state, path),
+            "external" => shell_open(state, path, OpenAction::Open),
+            "with" => shell_open(state, path, OpenAction::OpenWith),
+            "show" => shell_open(state, path, OpenAction::Reveal),
+            "download" => download(state),
+            "preview" => preview(state),
+            "cut" => clipboard(state, true),
+            "copy" => clipboard(state, false),
+            "paste" if b.selected.len() == 1 && b.entry(index).dir => paste_to(state, path.into()),
+            "paste" => paste(state),
+            "rename" | "rename-many" => {
+                prompt(state, Prompt::Rename);
+                tx.focus_when_shown("browse-name", true);
+            }
+            "trash" => ask_recycle(state),
+            "copy-path" => copy_paths(b, tx),
+            "copy-name" => tx.copy(
+                b.selected
+                    .iter()
+                    .map(|&i| b.entry(i).name.as_ref())
+                    .collect::<Vec<_>>()
+                    .join("\r\n"),
+            ),
+            _ => {}
+        }
+    });
 }
 
 fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table_width: f32) -> El {
@@ -1285,13 +1713,19 @@ fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table
     }
     let item = browser.entry(index);
     let selected = browser.selected.contains(&index);
-    let mut line = row()
+    let mode = state.settings.explorer_view;
+    let grid = mode.layout == ExplorerLayout::Grid;
+    let base = if grid {
+        col().w(table_width).center().gap(6.0).padding(6.0).radius(7.0)
+    } else {
+        row().w_full().px(12.0).gap(8.0).center_y()
+    };
+    let mut line = base
         .key(format!("browse-item-{index}"))
-        .w_full()
+        .role("button")
+        .label(item.name.to_string())
+        .help(item.name.to_string())
         .h(height)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
         .fill(if selected { palette.accent_surface } else { palette.canvas })
         .hover(palette.hover)
         .on_press_tx(move |state: &mut AppState, tx: &mut Tx| {
@@ -1300,78 +1734,49 @@ fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table
             state.explorer.select(index, mods.cmd || mods.ctrl, mods.shift);
         })
         .on_double_press(move |state: &mut AppState| activate(state, index))
-        .on_secondary_press(move |state: &mut AppState, at: rune::PointerPress, tx: &mut Tx| {
-            let browser = &mut state.explorer;
-            if index >= browser.order.len() {
-                return;
+        .on_middle_press(move |state: &mut AppState, tx| {
+            if index < state.explorer.order.len() && state.explorer.entry(index).dir {
+                open_in_tab(state, state.explorer.full(index), tx);
             }
-            if !browser.selected.contains(&index) {
-                browser.select(index, false, false);
-            }
-            let paths = browser
-                .selected
-                .iter()
-                .map(|&selected| browser.full(selected))
-                .collect::<Vec<_>>()
-                .join("\r\n");
-            let menu = rune::PopupMenu::new().item(rune::PopupItem::new("copy-path", "Copy path"));
-            tx.popup_menu(menu, at, move |_: &mut AppState, picked, tx| {
-                if picked == Some("copy-path") {
-                    tx.copy(paths.clone());
-                }
-            });
         })
-        .child(if item.dir {
-            icons::directory(18.0)
-        } else {
-            let color = match item.extension().to_ascii_lowercase().as_str() {
-                "pdf" => palette.error_fg,
-                "txt" | "doc" | "docx" => palette.accent_text,
-                _ => palette.text_muted,
-            };
-            icons::document(16.0, color)
-        })
-        .child(
-            text(item.name.to_string())
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .font(fs(13.0))
-                .color(palette.text),
-        );
-    let cell = |value: String, width| text(value).w(width).truncate().font(fs(12.5)).color(palette.text_muted);
+        .on_secondary_press(move |state: &mut AppState, at, tx| context_menu(state, index, at, tx));
+    let name = text(item.name.to_string())
+        .min_w(0.0)
+        .truncate()
+        .font(fs((13.0 * (mode.zoom as f32 / 100.0).sqrt()).clamp(11.5, 17.0)))
+        .color(palette.text);
+    if grid {
+        return line
+        .child(if item.dir { icons::directory((height - 42.0).min(70.0)) } else { icons::document((height - 42.0).min(70.0), palette.text_muted) })
+            .child(name.max_w((table_width - 16.0).max(20.0)));
+    }
+    let size = height - 6.0;
+    line = line
+        .child(if item.dir { icons::directory(size) } else { icons::document(size, palette.text_muted) })
+        .child(name.grow(1.0));
+    let cell = |value: &str, width| text(value.to_owned()).w(width).truncate().font(fs((12.5 * (mode.zoom as f32 / 100.0).sqrt()).clamp(11.5, 14.0))).color(palette.text_muted);
+    let meta = browser.row_meta(browser.order[index]);
     if table_width >= 490.0 {
-        let modified = item
-            .modified
-            .and_then(|time| chrono::DateTime::from_timestamp(time, 0))
-            .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
-            .unwrap_or_default();
-        line = line.child(cell(modified, 152.0));
+        line = line.child(cell(&meta.modified, 152.0));
     }
     if table_width >= 650.0 {
-        let kind = if item.dir {
-            "File folder".to_owned()
-        } else if item.extension().is_empty() {
-            "File".to_owned()
-        } else {
-            format!("{} file", item.extension().to_uppercase())
-        };
-        line = line.child(cell(kind, 132.0));
+        line = line.child(cell(&meta.kind, 132.0));
     }
-    line.child(cell(if item.dir { String::new() } else { format_bytes(item.size) }, 100.0))
+    line.child(cell(&meta.size, 100.0))
 }
 
 pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
     let browser = &state.explorer;
     let preview_width = (width * 0.42).clamp(160.0, 280.0);
-    let table_width = width - if browser.preview.is_some() { preview_width + 1.0 } else { 0.0 };
+    let table_width = width - if browser.preview.is_some() { preview_width + 1.0 }
+        else { 0.0 };
     let mut body = col().grow(1.0).min_w(0.0).min_h(0.0).h_full();
     if browser.tabs().items.is_empty() || browser.target.map(|target| target.0) != Some(state.machine_tab) {
         return body;
     }
     body = body
         .child(navigation(state, palette, width))
-        .child(actions(state, palette))
+        .child(actions::view(state, palette, width))
         .child(h_div(palette.border));
     let mut head = toolbar(palette).gap(0.0).px(12.0);
     for (sort, title, width) in [
@@ -1409,6 +1814,7 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
         .h_full()
         .child(head)
         .child(h_div(palette.border));
+    browser.table_width.set(table_width);
     if browser.order.is_empty() {
         let message = browser.error.as_deref().unwrap_or(if browser.loading || browser.sorting {
             "Reading folder…"
@@ -1419,29 +1825,72 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
         });
         table = table.child(
             el().w_full()
+                .grow(1.0)
+                .on_wheel(zoom_wheel)
                 .padding(18.0)
                 .child(text(message.to_owned()).wrap().font(fs(13.0)).color(palette.text_muted)),
         );
     } else {
-        let height = if browser.compact { 24.0 } else { 32.0 };
+        let mode_key = state.settings.explorer_view;
+        let (height, columns) = geometry(mode_key, table_width);
+        browser.columns.set(columns);
+        let grid = mode_key.layout == ExplorerLayout::Grid;
+        let item_width = if grid {
+            ((table_width - 16.0) / columns as f32).max(56.0)
+        } else {
+            table_width
+        };
+        let width_key = if grid {
+            (item_width * 2.0).round() as u32
+        } else {
+            u32::from(table_width >= 490.0) | (u32::from(table_width >= 650.0) << 1)
+        };
+        let palette_key = palette.cache_key();
+        let thumbs_key = state.settings.thumbnails && state.machine_tab == MachineTab::Local;
+        let revision = browser.revision;
+        let generation = browser.generation;
+        let scroll = browser.scroll.clone();
         table = table.child(
             col()
-                .key(format!("browse-scroll-{}", browser.revision))
+                .key(format!("browse-scroll-{revision}"))
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
+                .on_scroll_offset(move |pos| scroll.set(pos))
+                .on_wheel(zoom_wheel)
                 .child(
                     col()
                         .key("browse-rows")
                         .growth(rune::GrowthSpec::default())
                         .w_full()
-                        .virtual_rows_version(browser.revision)
+                        .virtual_rows_version((generation, revision))
+                        // An estimate alone retains old measurements above the
+                        // viewport. Recompute those heights when zoom reflows it.
+                        .virtual_row_heights(move |_: &AppState, _| height)
+                        .virtual_row_heights_version(mode_key)
+                        .virtual_overscan(0.5, 0.2)
                         .virtual_rows(
-                            browser.order.len(),
+                            browser.order.len().div_ceil(columns),
                             height,
-                            |_: &AppState, index| format!("browse-item-{index}").into(),
-                            move |state: &AppState, index| item_row(state, index, palette, height, table_width),
+                            |_: &AppState, line| format!("browse-line-{line}").into(),
+                            move |state: &AppState, line| {
+                                let browser = &state.explorer;
+                                let start = line * columns;
+                                let end = ((line + 1) * columns).min(browser.order.len());
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                (generation, revision, line, columns, mode_key, width_key, palette_key, thumbs_key).hash(&mut h);
+                                for index in start..end {
+                                    browser.selected.contains(&index).hash(&mut h);
+                                }
+                                memo(format!("browse-line-{line}"), h.finish(), || {
+                                    let mut group = row().w_full().h(height);
+                                    for index in start..end {
+                                        group = group.child(item_row(state, index, palette, height, item_width));
+                                    }
+                                    group
+                                })
+                            },
                         ),
                 ),
         );
@@ -1482,6 +1931,233 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_bar_and_ctrl_zoom_share_the_same_folder_view() {
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::Explorer;
+        demo(&mut state);
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (1000.0, 680.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let click = |rt: &mut rune::Runtime<AppState>, name: &str| {
+            let (x, y) = rt.find(name).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        };
+        let (gx, gy) = rt.find("browse-view-Grid").unwrap();
+        assert!(gx > 930.0 && gy > 640.0);
+        click(&mut rt, "browse-view-Grid");
+        assert_eq!(rt.state.settings.explorer_view.layout, ExplorerLayout::Grid);
+        assert_eq!(rt.state.settings.explorer_view.zoom, 115);
+        click(&mut rt, "browse-zoom-out");
+        assert_eq!(rt.state.settings.explorer_view, ExplorerView::default());
+        let ctrl = rune::Mods { ctrl: true, cmd: true, ..Default::default() };
+        let command = |rt: &mut rune::Runtime<AppState>, c| {
+            rt.update(|s, tx| assert!(key(s, &KeyEvent { key: Key::Command(c), mods: ctrl }, tx)));
+            rt.frame(0.016);
+        };
+        command(&mut rt, '+');
+        assert_eq!(rt.state.settings.explorer_view.zoom, 115);
+        assert_eq!(rt.state.settings.explorer_view.layout, ExplorerLayout::Grid);
+        command(&mut rt, '-');
+        assert_eq!(rt.state.settings.explorer_view, ExplorerView::default());
+        click(&mut rt, "browse-zoom-in");
+        assert_eq!(rt.state.settings.explorer_view.layout, ExplorerLayout::Grid);
+        command(&mut rt, '=');
+        assert_eq!(rt.state.settings.explorer_view.zoom, 130);
+        command(&mut rt, '-');
+        assert_eq!(rt.state.settings.explorer_view.zoom, 115);
+        let (x, y) = rt.find("browse-item-0").unwrap();
+        rt.wheel_event(rune::WheelEvent::new(0.0, 36.0).at(x, y).ticks(Some(1.0)).mods(ctrl));
+        rt.frame(0.016);
+        assert_eq!(rt.state.settings.explorer_view.zoom, 130);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -48.0).at(x, y).precise(true).mods(ctrl));
+        rt.frame(0.016);
+        assert_eq!(rt.state.settings.explorer_view.zoom, 115);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -48.0).at(x, y));
+        rt.frame(0.016);
+        assert_eq!(rt.state.settings.explorer_view.zoom, 115);
+        rt.wheel_event(rune::WheelEvent::new(0.0, -48.0).at(x, y).precise(true).mods(ctrl));
+        rt.frame(0.016);
+        assert_eq!(rt.state.settings.explorer_view, ExplorerView::default());
+        let (x, y) = rt.find("browse-item-0").unwrap();
+        rt.wheel_event(rune::WheelEvent::new(0.0, 36.0).at(x, y).ticks(Some(1.0)).mods(ctrl));
+        rt.frame(0.016);
+        assert_eq!(rt.state.settings.explorer_view.layout, ExplorerLayout::Grid);
+        click(&mut rt, "browse-view-List");
+        assert_eq!(rt.state.settings.explorer_view.layout, ExplorerLayout::List);
+        click(&mut rt, "browse-view-Grid");
+        click(&mut rt, "browse-zoom-reset");
+        assert_eq!(rt.state.settings.explorer_view, ExplorerView::default());
+        click(&mut rt, "browse-zoom-out");
+        assert_eq!(rt.state.settings.explorer_view.zoom, 85);
+        command(&mut rt, '0');
+        assert_eq!(rt.state.settings.explorer_view.zoom, 100);
+        assert!(rt.state.explorer.selected.contains(&2));
+        assert_eq!(rt.state.settings.explorer_view.step(-100).zoom, 70);
+        assert_eq!(rt.state.settings.explorer_view.step(100).zoom, 225);
+    }
+
+    #[test]
+    fn new_tabs_open_home_with_empty_history_from_button_and_keyboard() {
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::Explorer;
+        demo(&mut state);
+        state.explorer.tab_mut().back.push("previous".into());
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (1100.0, 690.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (tab_x, tab_y) = rt.find("browse-tab-0").unwrap();
+        let (x, y) = rt.find("browse-new-tab").unwrap();
+        assert!((x - tab_x - 107.0).abs() < 2.0, "new tab should follow the 178px tab");
+        assert!((y - tab_y).abs() < 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.explorer.local.items.len(), 2);
+        assert_eq!(rt.state.explorer.path(), Tab::home(false).path);
+        assert!(rt.state.explorer.tab_mut().back.is_empty());
+        close_tab(&mut rt.state);
+        rt.update(|s, tx| {
+            assert!(key(
+                s,
+                &KeyEvent {
+                    key: Key::Command('t'),
+                    mods: rune::Mods {
+                        cmd: true,
+                        ..Default::default()
+                    }
+                },
+                tx
+            ));
+        });
+        assert_eq!(rt.state.explorer.path(), Tab::home(false).path);
+        assert_eq!(rt.state.explorer.local.items[0].back, ["previous"]);
+    }
+
+    #[test]
+    fn new_tab_button_stays_reachable_with_overflowing_tabs() {
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::Explorer;
+        demo(&mut state);
+        for _ in 0..8 {
+            state.explorer.local.items.push(Tab::home(false));
+        }
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (400.0, 690.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("browse-new-tab").unwrap();
+        assert!(x > 0.0 && x < 400.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.explorer.local.items.len(), 10);
+    }
+
+    #[test]
+    fn reopen_keeps_history_and_recalls_the_folder_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let mut s = AppState::default();
+        s.settings.remember_folder_views = true;
+        browse_hit(&mut s,root.path().to_str().unwrap(),true);
+        let mut rt = rune::Runtime::new(s,crate::ui::view,(1100.0,690.0),rune::Env::new(true,1.0));
+        rt.update(|s,tx| {
+            open_in_tab(s,nested.to_string_lossy().into_owned(),tx);
+            s.explorer.tab_mut().back.push(root.path().to_string_lossy().into_owned());
+            let view = s.settings.explorer_view.switch_to(ExplorerLayout::Grid);
+            set_view(s,view,None,tx);
+            close_tab(s);
+            assert_eq!(s.settings.explorer_view.layout,ExplorerLayout::List);
+            let event = KeyEvent {key:Key::Command('t'),mods:rune::Mods {ctrl:true,cmd:true,shift:true,..Default::default()}};
+            assert!(key(s,&event,tx));
+            assert_eq!(s.explorer.path(),nested.to_string_lossy());
+            assert_eq!(s.settings.explorer_view,view);
+            travel(s,true);
+            assert_eq!(s.explorer.path(),root.path().to_string_lossy());
+            assert_eq!(s.settings.explorer_view.layout,ExplorerLayout::List);
+        });
+    }
+
+    #[test]
+    fn explorer_macro_replays_folder_filter_view_and_sort() {
+        let mut state = AppState::default();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        browse_hit(&mut state, root.to_str().unwrap(), true);
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (1100.0, 690.0), rune::Env::new(true, 1.0));
+        let chord = |shift| KeyEvent {
+            key: Key::Function(1),
+            mods: rune::Mods {
+                ctrl: true,
+                shift,
+                ..Default::default()
+            },
+        };
+        rt.update(|s, tx| {
+            s.explorer.filter = TextEdit::new("Cargo.toml");
+            s.explorer.sort = Sort::Modified;
+            s.explorer.descending = true;
+            let saved = ExplorerView { layout: ExplorerLayout::Grid, zoom: 175 };
+            set_view(s, saved, None, tx);
+            assert!(key(s, &chord(true), tx));
+            let bytes = serde_json::to_vec(&s.settings).unwrap();
+            s.settings = crate::settings::parse_settings(&bytes).unwrap();
+            visit(s, root.join("src").to_string_lossy().into_owned());
+            s.explorer.sort = Sort::Name;
+            s.explorer.descending = false;
+            set_view(s, ExplorerView { layout: ExplorerLayout::List, zoom: 70 }, None, tx);
+            assert!(key(s, &chord(false), tx));
+            assert_eq!(s.explorer.path(), root.to_str().unwrap());
+            assert_eq!(s.explorer.order.len(), 1);
+            assert_eq!(s.explorer.entry(0).name.as_ref(), "Cargo.toml");
+            assert_eq!(s.explorer.sort, Sort::Modified);
+            assert!(s.explorer.descending);
+            assert_eq!(s.settings.explorer_view, saved);
+        });
+    }
+
+    #[test]
+    fn context_menu_targets_the_clicked_row_and_runs_rename() {
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::Explorer;
+        demo(&mut state);
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (1100.0, 690.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("browse-item-4").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        rt.frame(0.016);
+        assert_eq!(rt.state.explorer.selected, BTreeSet::from([4]));
+        rt.resolve_popup(Some("rename")).unwrap();
+        rt.frame(0.016);
+        assert!(rt.find("browse-name").is_some());
+        assert_eq!(rt.state.explorer.name.text, "notes.txt");
+    }
+
+    #[test]
+    fn right_click_actions_respect_target_and_selection() {
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::Explorer;
+        demo(&mut state);
+        let has = |s: &AppState, id: &str| {
+            context_entries(s, *s.explorer.selected.first().unwrap())
+                .iter()
+                .any(|item| item.0 == id)
+        };
+        for id in ["open", "tab", "pin", "scan", "rename", "trash", "copy-path"] {
+            assert!(has(&state, id), "missing {id}");
+        }
+        state.explorer.select(4, false, false);
+        assert!(has(&state, "copy"));
+        state.explorer.select(5, true, false);
+        assert!(has(&state, "trash") && !has(&state, "rename"));
+        state.explorer.select(4, false, false);
+        state.machine_tab = MachineTab::Remote;
+        assert!(has(&state, "download") && has(&state, "copy-path"));
+        for id in ["rename", "trash", "cut", "paste", "show", "external"] {
+            assert!(!has(&state, id));
+        }
+    }
+
+    #[test]
     fn breadcrumb_targets_keep_roots_and_remote_names() {
         assert_eq!(
             breadcrumbs("/var/a\\b/", true),
@@ -1512,6 +2188,7 @@ mod tests {
         runtime.pointer_up(left, top);
         runtime.frame(0.016);
         assert!(runtime.find("browse-address").is_some());
+        assert_eq!(runtime.state.explorer.address.selected(), runtime.state.explorer.path());
         runtime.update(|state, tx| {
             assert!(key(
                 state,
@@ -1578,6 +2255,29 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("browse-item-0").is_some());
         assert!(runtime.find("browse-item-99999").is_none());
+        runtime.update(|s, tx| tx.scroll_to_y(format!("browse-scroll-{}", s.explorer.revision), 3400.0));
+        runtime.frame(0.016);
+        runtime.frame(0.016);
+        assert!(runtime.find("browse-item-101").is_some());
+        runtime.update(|s, tx| set_view(s, s.settings.explorer_view.step(2), None, tx));
+        runtime.frame(0.016);
+        runtime.frame(0.016);
+        assert_eq!(runtime.state.settings.explorer_view.layout, ExplorerLayout::Grid);
+        assert!(runtime.find("browse-item-101").is_some(), "zoom keeps the visible rows in place");
+        runtime.update(|s, tx| set_view(s, s.settings.explorer_view.step(-2), None, tx));
+        runtime.frame(0.016);
+        runtime.frame(0.016);
+        assert_eq!(runtime.state.settings.explorer_view.layout, ExplorerLayout::List);
+        assert!(runtime.find("browse-item-101").is_some(), "zooming back keeps the same files visible");
+        runtime.update(|s, tx| tx.scroll_to_y(format!("browse-scroll-{}", s.explorer.revision), 0.0));
+        runtime.frame(0.016);
+        for (layout, zoom) in [(ExplorerLayout::List, 70), (ExplorerLayout::Grid, 115), (ExplorerLayout::Grid, 175)] {
+            runtime.update(|s, tx| set_view(s, ExplorerView { layout, zoom }, None, tx));
+            runtime.frame(0.016);
+            assert!(runtime.find("browse-item-0").is_some());
+            assert!(runtime.find("browse-item-99999").is_none());
+        }
+        assert!(runtime.state.explorer.columns.get() > 1);
         let started = std::time::Instant::now();
         for index in 0..10 {
             runtime.update(|state, _| state.explorer.select(index, false, false));

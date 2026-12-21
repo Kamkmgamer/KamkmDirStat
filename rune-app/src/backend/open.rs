@@ -22,6 +22,8 @@ use std::io;
 #[cfg(windows)]
 #[path = "open_windows.rs"]
 mod platform;
+#[cfg(windows)]
+pub(crate) use platform::shortcut_folder;
 #[cfg(not(windows))]
 #[path = "open_other.rs"]
 mod platform;

@@ -179,6 +179,7 @@ pub fn exit(s: &mut AppState, tx: &mut rune::Tx) {
 /// the history files and removes the tray icon.
 pub fn shutdown(s: &mut AppState) {
     s.shell.exiting = true;
+    s.explorer.shutdown();
     #[cfg(windows)]
     tray_windows::remove_icon();
     for which in [MachineTab::Local, MachineTab::Remote] {
