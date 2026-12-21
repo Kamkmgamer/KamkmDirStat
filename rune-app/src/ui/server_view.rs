@@ -8,6 +8,10 @@ use crate::ui::state::{AppState, MachineTab};
 use crate::ui::{fs, fs_bold, fs_medium, h_div, icons};
 use rune::{Color, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text, text_input};
 
+mod features;
+
+pub(super) use features::profile_editor;
+
 // -----------------------------------------------------------------------------------------
 // The form
 
@@ -28,6 +32,11 @@ fn label(text_: &str, opt: Option<&str>, p: Palette) -> El {
 }
 
 fn input(edit: &TextEdit, key: &str, a11y: &str, placeholder: &str, p: Palette, get: fn(&mut AppState) -> &mut TextEdit) -> El {
+    plain_input(edit, key, a11y, placeholder, p, get)
+        .on_submit(|s: &mut AppState, _| sv::connect(s))
+}
+
+fn plain_input(edit: &TextEdit, key: &str, a11y: &str, placeholder: &str, p: Palette, get: fn(&mut AppState) -> &mut TextEdit) -> El {
     text_input(edit, fs(12.0))
         .key(key.to_string())
         .label(a11y.to_string())
@@ -36,13 +45,12 @@ fn input(edit: &TextEdit, key: &str, a11y: &str, placeholder: &str, p: Palette, 
         .placeholder(placeholder.to_string(), p.text_faint)
         .color(p.text)
         .on_edit(get)
-        .on_submit(|s: &mut AppState, _| sv::connect(s))
 }
 
-fn method_segment(s: &AppState, p: Palette) -> El {
+fn method_segment(method: AuthMethod, p: Palette, select: fn(&mut AppState, AuthMethod)) -> El {
     let mut seg = row().w_full().padding(2.0).gap(2.0).radius(7.0).fill(p.surface_raised).border(1.0, p.border);
     for m in AuthMethod::ALL {
-        let on = s.server.method == m;
+        let on = method == m;
         seg = seg.child(
             row()
                 .key(format!("ssh-method-{}", m.short_label()))
@@ -57,7 +65,7 @@ fn method_segment(s: &AppState, p: Palette) -> El {
                 .fill(if on { p.surface_overlay } else { Color::TRANSPARENT })
                 .border(1.0, if on { p.border_strong } else { Color::TRANSPARENT })
                 .hover(p.hover)
-                .on_press(move |s: &mut AppState| sv::set_method(s, m))
+                .on_press(move |s: &mut AppState| select(s, m))
                 .child(text(m.short_label()).font(if on { fs_medium(12.0) } else { fs(12.0) }).color(if on { p.text } else { p.text_muted })),
         );
     }
@@ -119,27 +127,45 @@ fn button(key: &str, label_: &str, icon: Option<El>, kind: u8, p: Palette) -> El
 /// The SSH server part of the side panel.
 pub fn panel(s: &AppState, p: Palette) -> El {
     let f = &s.server;
+    let host_input = input(&s.ssh_host_edit, "input-ssh-host", "Host", "SSH alias or hostname", p, |s| {
+        s.server.profiles.clear_selected();
+        &mut s.ssh_host_edit
+    })
+        .on_focus_change(|s: &mut AppState, focused, _| s.server.profiles.host_focused = focused)
+        .on_key_preview(features::complete_host);
     let host = row()
         .w_full()
         .gap(6.0)
         .child(
             el().grow(1.0).min_w(0.0).child(field_box(
                 Some(icons::server(15.0, p.text_faint)),
-                input(&s.ssh_host_edit, "input-ssh-host", "Host", "SSH alias or hostname", p, |s| &mut s.ssh_host_edit),
+                host_input,
                 p,
             )),
         )
-        .child(el().w(62.0).child(field_box(None, input(&f.port_edit, "input-ssh-port", "Port override", "Port", p, |s| &mut s.server.port_edit), p)));
+        .child(el().w(55.0).child(field_box(None, input(&f.port_edit, "input-ssh-port", "Port override", "Port", p, |s| {
+            s.server.profiles.clear_selected();
+            &mut s.server.port_edit
+        }), p)))
+        .child(features::profile_picker(p));
+
+    let mut host_field = col().w_full().gap(6.0).child(label("Host", None, p)).child(host);
+    if let Some(hint) = features::host_hint(s, p) {
+        host_field = host_field.child(hint);
+    }
 
     let server = col()
         .w_full()
         .gap(10.0)
         .child(text("Server").font(fs_bold(12.0)).color(p.text))
-        .child(col().w_full().gap(6.0).child(label("Host", None, p)).child(host))
+        .child(host_field)
         .child(
             col().w_full().gap(6.0).child(label("Username", Some("optional"), p)).child(field_box(
                 Some(icons::pc(15.0, p.text_faint)),
-                input(&s.ssh_user_edit, "input-ssh-user", "Username", "From SSH config", p, |s| &mut s.ssh_user_edit),
+                input(&s.ssh_user_edit, "input-ssh-user", "Username", "From SSH config", p, |s| {
+                    s.server.profiles.clear_selected();
+                    &mut s.ssh_user_edit
+                }),
                 p,
             )),
         );
@@ -148,7 +174,7 @@ pub fn panel(s: &AppState, p: Palette) -> El {
         .w_full()
         .gap(10.0)
         .child(text("Authentication").font(fs_bold(12.0)).color(p.text))
-        .child(col().w_full().gap(6.0).child(label("Method", None, p)).child(method_segment(s, p)));
+        .child(col().w_full().gap(6.0).child(label("Method", None, p)).child(method_segment(f.method, p, sv::set_method)));
     match f.method {
         AuthMethod::Auto => {
             auth = auth.child(

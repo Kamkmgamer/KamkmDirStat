@@ -31,8 +31,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+pub mod profiles;
+
 /// How the user signs in, as the Go form's Method list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum AuthMethod {
     /// "SSH config and agent": the agent's keys and the config's identity files.
     #[default]
@@ -120,6 +123,7 @@ pub struct StatusLine {
 /// `ssh_user_edit`, `ssh_path_edit` and the scan switches in `ssh`).
 #[derive(Default)]
 pub struct ServerUi {
+    pub profiles: profiles::Profiles,
     pub port_edit: TextEdit,
     pub method: AuthMethod,
     pub password_edit: TextEdit,
@@ -257,6 +261,7 @@ pub fn connect(s: &mut AppState) {
     }
     close_machine(s);
     reset_storage(s, None);
+    s.server.profiles.bind_monitor(&c);
     let machine = RemoteMachine::new(c.clone());
     machine.set_sample_hook(history_hook(&s.history));
     machine.start_monitor();
@@ -296,6 +301,7 @@ fn close_machine(s: &mut AppState) {
     s.server.connecting = false;
     s.server.trust = None;
     s.server.monitor_attached = false;
+    s.server.profiles.clear_monitor();
     s.server.scan_active = false;
     s.server.download = None;
     s.remote.scanning = false;
