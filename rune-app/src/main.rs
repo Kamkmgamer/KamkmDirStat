@@ -75,6 +75,26 @@ fn demo_resize(s: &mut AppState) {
     });
 }
 
+/// Include both a long executable path and a command with embedded line breaks.
+fn demo_processes(s: &mut AppState) {
+    demo_scene(s, ViewTab::Activity);
+    s.act.dash.order.retain(|id| *id != "procs");
+    s.act.dash.order.insert(0, "procs");
+    let Some(sample) = s.local.monitor_sample.as_mut() else { return };
+    for process in &mut std::sync::Arc::make_mut(sample).processes {
+        match process.name.as_str() {
+            "rustc.exe" => {
+                process.cmd = r"C:\Users\Developer\.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin\rustc.exe".into();
+            }
+            "chrome.exe" => {
+                process.name = "python3".into();
+                process.cmd = "python3 -c \"import os\nimport time\nprint(os.getcwd())\ntime.sleep(1)\"".into();
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A full minute at 10 Hz, with a burst of load and noisy per-core readings.
 fn demo_fast_activity(s: &mut AppState) {
     demo_scene(s, ViewTab::Activity);
@@ -227,11 +247,7 @@ fn build_app() -> App<AppState> {
                 ui::history_state::demo_store_events(&s.history, "local", chrono::Utc::now().timestamp_millis());
                 demo_scene(s, ViewTab::Events);
             }),
-            ("activity-processes", |s| {
-                demo_scene(s, ViewTab::Activity);
-                s.act.dash.order.retain(|id| *id != "procs");
-                s.act.dash.order.insert(0, "procs");
-            }),
+            ("activity-processes", demo_processes),
             ("activity-layout", |s| {
                 demo_scene(s, ViewTab::Activity);
                 s.layout_editing = true;
@@ -1248,6 +1264,63 @@ mod tests {
             rt.resolve_popup(Some("root@buildbox")).unwrap();
             rt.frame(1.0 / 60.0);
             assert_eq!(rt.state.history_machine.as_deref(), Some("root@buildbox"));
+        }
+    }
+
+    #[test]
+    fn process_previews_stay_in_their_rows_and_preserve_the_original_command() {
+        let mut state = AppState::default();
+        demo_processes(&mut state);
+        state.machine_tab = MachineTab::Local;
+        let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.016);
+        let [x, y, w, h] = rt.presented("proc-8824").unwrap().0;
+        let elements = rt.elements();
+        let cmd = elements.iter().find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("python3 -c"))).unwrap();
+        assert!(!cmd.text.as_ref().unwrap().contains(['\r', '\n']));
+        let [left, top, width, height] = cmd.rect;
+        assert!(left >= x && left + width <= x + w && top >= y && top + height <= y + h);
+        tap(&mut rt, "kill-8824");
+        let detail = rt.state.act.confirm.as_ref().unwrap().detail.as_deref().unwrap();
+        assert!(detail.contains("import os\nimport time"));
+        tap(&mut rt, "monitor-confirm-cancel");
+        assert!(rt.state.act.confirm.is_none());
+    }
+
+    #[test]
+    fn monitor_dialog_wraps_paths_and_scrolls_long_scripts_above_its_buttons() {
+        for (size, long) in [((628.0, 336.0), false), ((390.0, 320.0), true)] {
+            let mut state = AppState::default();
+            demo_processes(&mut state);
+            state.machine_tab = MachineTab::Local;
+            let mut process = state.local.monitor_sample.as_ref().unwrap().processes[0].clone();
+            if long {
+                process.cmd = "python3 -c \"\nimport time\n".to_owned() + &"time.sleep(1)\n".repeat(80) + "\"";
+            }
+            state.ask_end_process(&process, true);
+            let mut rt = Runtime::new(state, ui::view, size, Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.frame(0.016);
+            let rect = |key| rt.presented(key).unwrap().0;
+            let [x, y, w, h] = rect("monitor-confirm");
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1);
+            let [left, top, width, height] = rect("monitor-detail-scroll");
+            let [tx, ty, tw, th] = rect("monitor-detail-text");
+            assert!(tx >= left && tx + tw <= left + width + 1.0);
+            assert!(th >= 40.0, "the long path wraps below the PID line");
+            for button in ["monitor-confirm-cancel", "monitor-confirm-ok"] {
+                let [bx, by, bw, bh] = rect(button);
+                assert!(bx >= x && bx + bw <= x + w && by + bh <= y + h);
+            }
+            if long {
+                assert!(th > height);
+                rt.wheel(left + 8.0, top + 10.0, -120.0);
+                for _ in 0..10 { rt.frame(0.016); }
+                assert!(rt.presented("monitor-detail-text").unwrap().0[1] < ty);
+            } else {
+                assert!(th <= height + 1.0);
+            }
         }
     }
 

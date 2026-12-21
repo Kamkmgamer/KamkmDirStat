@@ -72,7 +72,7 @@ The app's own indexes are kept in `%LOCALAPPDATA%\KamkmDirStat\drives` and leave
 
 ## Activity monitor
 
-Use **Pause charts** to inspect the last minute while sampling continues. Under **Settings → General → Chart smoothing**, choose **Raw**, **Balanced** or **Smooth** for new points. Existing points keep their values.
+Use **Pause charts** to inspect the last minute while sampling continues. Under **Settings → General → Chart smoothing**, choose **Raw**, **Balanced** or **Smooth** for new points. Existing points keep their values. Select a process name to start CPU and memory charts for that process. The panel also totals reported processes with the same name. On a partial process list, those totals cover only the reported entries.
 
 The **Activity** tab (Ctrl+2) shows CPU, memory, GPU and network use. The charts refresh every second by default and always show the last minute. The lines smooth rapid fluctuations, and hovering shows the plotted values. The numeric readouts show the latest readings. Below are per-core CPU use, a memory breakdown (used, cache and free, plus swap), each GPU, each network interface, and the busiest processes by CPU and memory. Filter the process list or sort it by any column. Choose a machine in the panel on the left. The other machine keeps monitoring in the background.
 

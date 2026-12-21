@@ -6,7 +6,7 @@ use crate::theme::{self, Palette};
 use crate::ui::activity_state::MonitorConfirm;
 use crate::ui::state::AppState;
 use crate::ui::{fs, fs_bold, fs_medium, h_div, icons};
-use rune::{Color, El, col, el, row, text, text_input};
+use rune::{Color, El, ScrollSpec, col, el, row, text, text_input};
 
 fn backdrop(child: El, p: Palette) -> El {
     let mut c = if p.dark { Color::BLACK } else { theme::hex_color("#18181e") };
@@ -31,7 +31,7 @@ fn btn(key: &str, label: &str, primary: bool, p: Palette) -> El {
     }
 }
 
-pub fn view(s: &AppState, c: &MonitorConfirm, p: Palette) -> El {
+pub fn view(s: &AppState, c: &MonitorConfirm, p: Palette, (width, height): (f32, f32)) -> El {
     let shield = el().size(34.0, 34.0).center().radius(9.0).fill(p.error_surface).child(icons::shield_alert(19.0, p.error_fg));
     let mut body = col()
         .w_full()
@@ -40,8 +40,8 @@ pub fn view(s: &AppState, c: &MonitorConfirm, p: Palette) -> El {
         .pb(18.0)
         .gap(12.0)
         .child(shield)
-        .child(text(c.title.clone()).font(fs_medium(16.0)).color(p.text).w_full().wrap())
-        .child(text(c.text.clone()).font(fs(13.0)).color(p.text_muted).w_full().wrap());
+        .child(text(c.title.clone()).font(fs_medium(16.0)).color(p.text).w_full().wrap_anywhere())
+        .child(text(c.text.clone()).font(fs(13.0)).color(p.text_muted).w_full().wrap_anywhere());
     if let Some(detail) = &c.detail {
         body = body.child(
             col()
@@ -53,7 +53,11 @@ pub fn view(s: &AppState, c: &MonitorConfirm, p: Palette) -> El {
                 .fill(p.surface_raised)
                 .border(1.0, p.border)
                 .child(text(c.detail_label).font(fs_medium(11.5)).color(p.text_faint))
-                .child(text(detail.clone()).font(fs(12.0)).color(p.text).w_full().wrap()),
+                .child(
+                    col().key("monitor-detail-scroll").w_full().max_h(160.0).scroll(ScrollSpec::default())
+                        .child(text(detail.clone()).key("monitor-detail-text").font(fs(12.0))
+                            .color(p.text).w_full().wrap_anywhere().selectable(true)),
+                ),
         );
     }
     if c.password {
@@ -62,7 +66,7 @@ pub fn view(s: &AppState, c: &MonitorConfirm, p: Palette) -> El {
                 .key("sudo-field")
                 .w_full()
                 .gap(6.0)
-                .child(text(c.password_label.clone()).font(fs_medium(12.0)).color(p.text))
+                .child(text(c.password_label.clone()).font(fs_medium(12.0)).color(p.text).w_full().wrap_anywhere())
                 .child(
                     row().w_full().h(30.0).px(8.0).center_y().radius(6.0).fill(p.input_bg).border(1.0, p.input).child(
                         text_input(&s.act.password, fs(12.5))
@@ -76,21 +80,23 @@ pub fn view(s: &AppState, c: &MonitorConfirm, p: Palette) -> El {
                             .on_submit(|s: &mut AppState, _| s.confirm_monitor_action()),
                     ),
                 )
-                .child(text("Used for this action only; not saved.").font(fs(11.5)).color(p.text_faint)),
+                .child(text("Used for this action only; not saved.").font(fs(11.5)).color(p.text_faint).w_full().wrap()),
         );
     }
     let shadow = Color { r: 0.0, g: 0.0, b: 0.0, a: if p.dark { 0.5 } else { 0.14 } };
     let panel = col()
         .key("monitor-confirm")
         .role("alertdialog")
-        .w(470.0)
+        .w((width - 24.0).clamp(1.0, 470.0))
         .radius(12.0)
         .fill(p.surface_overlay)
         .border(1.0, p.border_strong)
         .shadow(18.0, 48.0, shadow)
         .clip_rounded(12.0)
         .on_press(|_: &mut AppState| {})
-        .child(body)
+        // Keep the action bar visible even on short windows with a password prompt.
+        .child(col().key("monitor-confirm-body").w_full().max_h((height - 80.0).max(1.0))
+            .scroll(ScrollSpec::default()).child(body))
         .child(h_div(p.border))
         .child(
             row()
