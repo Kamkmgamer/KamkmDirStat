@@ -212,6 +212,12 @@ After changing the icon design in `tools/makeicons`, run `go run ./tools/makeico
 
 The Go module contains the optional Linux scanner, its supporting packages and build tools. The website uses `ui/` with simulated data. Run `node site/tools/demo.mjs` to build the browser demo in `site/demo/`.
 
+### Checking UI performance
+
+On Windows, run `powershell -File tools/measure-ui.ps1` from the repository root. It builds an optimized executable with Rune tooling and runs two seconds of frames per view at 1320 × 850. Settings exercises slider drags and page switches. Explorer switches between List and Grid and resizes the items. Activity and History use demo data. The check fails if a CPU frame after the first exceeds 16.67 ms. It measures headless frame work. Actual display timing also depends on the graphics driver, compositor, display and workload.
+
+Use `-SkipBuild` with the same tooling build to repeat the check. Pass `-Fps 120` to exercise the 8.33 ms budget. Add `-Live` to replay continuous scrolling in a separate desktop window over the build directory. This check requires presentation timestamps from a display running at the target refresh rate and exits the temporary instance when the replay ends. For manual profiling, launch the tooling build with `KAMKM_FRAME_TIMINGS=1` and redirect standard error to a file. The optional log includes CPU frame work and, on supported displays, presentation intervals and dropped frames. The app skips redraws while idle, so measure intervals during continuous motion.
+
 ### Installers
 
 The release workflow makes the installers too; to make them by hand:
