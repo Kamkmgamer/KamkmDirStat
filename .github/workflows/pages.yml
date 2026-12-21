@@ -1,7 +1,7 @@
 name: Website
 
-# Publishes the site folder to GitHub Pages when it, or the app's interface its live demo is
-# built from, changes on main. The repository's Pages source must be set to GitHub Actions
+# Publishes the site folder to GitHub Pages when it or the browser demo changes on main.
+# The repository's Pages source must be set to GitHub Actions
 # (Settings > Pages).
 on:
   push:
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # The live demo is the app's own page, put together from ui/ with made-up data.
+      # The browser demo uses ui/ with made-up data.
       - name: Build the demo
         run: node site/tools/demo.mjs
       # The screenshot tools stay in the repository but are not published.

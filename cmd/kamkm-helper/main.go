@@ -124,7 +124,7 @@ func main() {
 			if index == nil {
 				index = w.index()
 			}
-			result, err := index.Search(context.Background(), request.Query, func(names []string) string { return path.Join(names...) })
+			result, err := index.Search(context.Background(), request.Query)
 			if err != nil {
 				send(map[string]string{"type": "error", "error": err.Error()})
 				continue

@@ -1,6 +1,6 @@
 // makeicons draws the app icon and writes it in the forms each platform uses:
 //
-//	winres/icon.ico                       the Windows icon, built into the .exe by go-winres
+//	winres/icon.ico                       the Windows icon, embedded by rune-app/build.rs
 //	packaging/linux/kamkmdirstat.png      the Linux icon named by kamkmdirstat.desktop
 //	packaging/macos/KamkmDirStat.icns     the macOS icon in the app bundle
 //	assets/icon.png                       a large copy for the README

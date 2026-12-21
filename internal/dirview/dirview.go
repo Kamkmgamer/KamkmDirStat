@@ -1,8 +1,6 @@
-// Package dirview defines the report of one scanned folder that the window shows: its
-// largest entries and a treemap of what is beneath it. The app builds it from a scan in
-// memory or in its cache file, and the native server scanner builds it on the server, so
-// the shape and the limits are defined once here. remote_report.py builds the same report
-// in Python and must be kept in step by hand.
+// Package dirview builds the Linux scanner's report of a folder's largest entries
+// and treemap. Keep its format and limits in sync with the Rust desktop app and
+// remote_report.py. The Rust and Go tests share testdata/view.golden.json.
 package dirview
 
 type Crumb struct {
