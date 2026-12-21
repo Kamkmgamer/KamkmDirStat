@@ -106,15 +106,28 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  StartupCommand: String;
+  ExpectedCmd: String;
 begin
   case CurUninstallStep of
     usUninstall:
       RemoveIndexService();
     usPostUninstall:
-      if not UninstallSilent() and (MsgBox(CustomMessage('RemoveUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
       begin
-        DelTree(ExpandConstant('{userappdata}\{#AppName}'), True, True, True);
-        DelTree(ExpandConstant('{localappdata}\{#AppName}'), True, True, True);
+        ExpectedCmd := ExpandConstant('"{app}\{#AppExe}"');
+        if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}', StartupCommand)
+          and ((CompareText(StartupCommand, ExpectedCmd) = 0)
+            or (CompareText(Copy(StartupCommand, 1, Length(ExpectedCmd) + 1), ExpectedCmd + ' ') = 0)) then
+        begin
+          RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
+          RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', '{#AppName}');
+        end;
+        if not UninstallSilent() and (MsgBox(CustomMessage('RemoveUserData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+        begin
+          DelTree(ExpandConstant('{userappdata}\{#AppName}'), True, True, True);
+          DelTree(ExpandConstant('{localappdata}\{#AppName}'), True, True, True);
+        end;
       end;
   end;
 end;

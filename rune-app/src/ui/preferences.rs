@@ -2,12 +2,13 @@
 use super::{
     fs, fs_medium, h_div, icons,
     state::{AppState, ViewTab},
+    storage_state,
 };
 use crate::{
     settings::{Renderer},
     theme::Palette,
 };
-use rune::{El, col, el, row, text};
+use rune::{El, LoginItemStatus, col, el, row, text};
 
 #[derive(Debug, Default, Copy, Clone, PartialEq)]
 pub enum Page {
@@ -19,12 +20,51 @@ pub enum Page {
 #[derive(Default)]
 pub struct Preferences {
     pub page: Page,
+    pub(crate) login: Option<LoginItemStatus>,
+    pub(super) login_busy: bool,
+    error: Option<String>,
     pub running_renderer: Renderer,
 }
 
 pub fn open(s: &mut AppState) {
     s.preferences.page = Page::General;
     s.appearance_open = true;
+    s.preferences.error = None;
+    login(s, None);
+}
+
+fn login(s: &mut AppState, change: Option<bool>) {
+    if s.preferences.login_busy {
+        return;
+    }
+    if cfg!(test) {
+        s.preferences.login = Some(if change.unwrap_or(false) {
+            LoginItemStatus::Enabled
+        } else {
+            LoginItemStatus::Disabled
+        });
+        return;
+    }
+    s.preferences.login_busy = true;
+    storage_state::bg(
+        s,
+        "login-item",
+        move || {
+            let options = rune::LoginItemOptions::new().app_id("KamkmDirStat");
+            match change {
+                None => Ok(rune::login_item::status_with(&options)),
+                Some(enabled) => rune::login_item::set_enabled_with(enabled, &options),
+            }
+        },
+        |s, result| {
+            s.preferences.login_busy = false;
+            s.preferences.error = None;
+            match result {
+                Ok(status) => s.preferences.login = Some(status),
+                Err(e) => s.preferences.error = Some(e.to_string()),
+            }
+        },
+    );
 }
 
 fn control(key: &str, label: &str, active: bool, p: Palette) -> El {
@@ -262,8 +302,76 @@ fn choices<T: Copy + PartialEq + 'static>(
     line
 }
 
+fn open_login_settings(s: &mut AppState) {
+    if s.preferences.login_busy {
+        return;
+    }
+    s.preferences.login_busy = true;
+    storage_state::bg(
+        s,
+        "login-settings",
+        rune::login_item::open_settings,
+        |s, result| {
+            s.preferences.login_busy = false;
+            if let Err(e) = result {
+                s.preferences.error = Some(e.to_string());
+            }
+        },
+    );
+}
+
 fn general(s: &AppState, p: Palette, body: El, _width: f32) -> El {
-    let app = card(p).child(setting(
+    let enabled = s.preferences.login == Some(LoginItemStatus::Enabled);
+    let requires_approval = s.preferences.login == Some(LoginItemStatus::RequiresApproval);
+    let hint = match s.preferences.login {
+        Some(LoginItemStatus::RequiresApproval) => "Allow KamkmDirStat in your system’s startup settings.",
+        Some(LoginItemStatus::NotFound | LoginItemStatus::Unsupported) => "Unavailable for this installation.",
+        _ => "Open KamkmDirStat when you sign in.",
+    };
+    let button = toggle("settings-startup", "Start at login", enabled, p);
+    let button = if s.preferences.login_busy
+        || matches!(
+            s.preferences.login,
+            None | Some(
+                LoginItemStatus::RequiresApproval
+                    | LoginItemStatus::NotFound
+                    | LoginItemStatus::Unsupported
+            )
+        ) {
+        button.disabled(true).focusable(false)
+    } else {
+        button.on_press(move |s: &mut AppState| login(s, Some(!enabled)))
+    };
+    let mut app = card(p).child(setting("Start at login", hint, button, p));
+    if requires_approval {
+        let mut actions = row().gap(8.0).center_y();
+        if cfg!(target_os = "macos") {
+            let open_btn = control("settings-startup-open", "Open Login Items", false, p);
+            actions = actions.child(if s.preferences.login_busy {
+                open_btn.disabled(true).focusable(false)
+            } else {
+                open_btn.on_press(open_login_settings)
+            });
+        }
+        let refresh_btn = control("settings-startup-refresh", "Refresh", false, p);
+        let disable_btn = control("settings-startup-disable", "Remove entry", false, p);
+        actions = actions
+            .child(if s.preferences.login_busy {
+                refresh_btn.disabled(true).focusable(false)
+            } else {
+                refresh_btn.on_press(|s: &mut AppState| login(s, None))
+            })
+            .child(if s.preferences.login_busy {
+                disable_btn.disabled(true).focusable(false)
+            } else {
+                disable_btn.on_press(|s: &mut AppState| login(s, Some(false)))
+            });
+        app = app.child(actions);
+    }
+    if let Some(e) = &s.preferences.error {
+        app = app.child(text(e.clone()).font(fs(12.0)).color(p.error_fg).wrap());
+    }
+    app = app.child(h_div(p.border)).child(setting(
         "Renderer",
         "Takes effect when the app restarts.",
         choices(
