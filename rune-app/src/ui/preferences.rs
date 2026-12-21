@@ -6,7 +6,8 @@ use super::{
     storage_state,
 };
 use crate::{
-    settings::{ChartSmoothing, PerformanceProfile, Renderer},
+    settings::{ChartSmoothing, PerformanceProfile, Renderer, UpdatePolicy},
+    shell::updates,
     theme::Palette,
 };
 use rune::{El, LoginItemStatus, col, el, row, text};
@@ -18,6 +19,7 @@ pub enum Page {
     Appearance,
     Explorer,
     Ssh,
+    Updates,
 }
 
 #[derive(Default)]
@@ -26,7 +28,14 @@ pub struct Preferences {
     pub(crate) login: Option<LoginItemStatus>,
     pub(super) login_busy: bool,
     error: Option<String>,
+    status: String,
+    available: Option<updates::Update>,
+    pub(super) busy: bool,
+    pub(super) installed: Option<std::path::PathBuf>,
+    pub handoff: Option<super::reload::Handoff>,
     pub running_renderer: Renderer,
+    reload_at: Option<std::time::Instant>,
+    restart_error: Option<String>,
 }
 
 pub fn open(s: &mut AppState) {
@@ -74,6 +83,120 @@ fn login(s: &mut AppState, change: Option<bool>) {
             }
         },
     );
+}
+
+pub fn start_updates(s: &mut AppState) {
+    if updates::CURRENT.is_none() {
+        return;
+    }
+    check(s, true);
+    if let Some(handle) = s.handle.clone() {
+        let _ = std::thread::Builder::new().name("release-timer".into()).spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(24 * 3600));
+                handle.update(|s, _| check(s, true));
+            }
+        });
+    }
+}
+
+fn check(s: &mut AppState, scheduled: bool) {
+    if s.preferences.busy || s.preferences.installed.is_some() || (scheduled && s.settings.updates == UpdatePolicy::Off) {
+        return;
+    }
+    s.preferences.busy = true;
+    s.preferences.available = None;
+    s.preferences.status = "Checking for releases…".into();
+    storage_state::bg(s, "release-check", updates::check, move |s, result| {
+        s.preferences.busy = false;
+        match result {
+            Ok(Some(update)) => {
+                let automatic = scheduled && s.settings.updates == UpdatePolicy::Automatic && update.installable();
+                let message = format!("KamkmDirStat {} is available.", update.tag);
+                s.preferences.status = message.clone();
+                s.preferences.available = Some(update);
+                if automatic {
+                    install(s);
+                } else if scheduled && s.settings.updates != UpdatePolicy::Off {
+                    s.show_toast(message, "Open Settings → Updates to review.".into(), false);
+                }
+            }
+            Ok(None) => s.preferences.status = "You’re up to date.".into(),
+            Err(e) => s.preferences.status = format!("Could not check for updates. {e}"),
+        }
+    });
+}
+
+fn install(s: &mut AppState) {
+    let Some(update) = s.preferences.available.clone().filter(|u| u.installable()) else {
+        return;
+    };
+    if s.preferences.busy || s.preferences.installed.is_some() {
+        return;
+    }
+    s.preferences.busy = true;
+    s.preferences.status = format!("Downloading and verifying {}…", update.tag);
+    storage_state::bg(
+        s,
+        "release-install",
+        move || updates::install(&update),
+        |s, result| {
+            s.preferences.busy = false;
+            s.preferences.status = match result {
+                Ok(path) => {
+                    s.preferences.installed = Some(path);
+                    s.preferences.available = None;
+                    s.preferences.reload_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+                    "Update ready. Restarting when your work is clear. Open Updates to postpone.".into()
+                }
+                Err(e) => format!("Update failed. {e}"),
+            };
+            if !s.appearance_open {
+                s.show_toast(s.preferences.status.clone(), String::new(), s.preferences.installed.is_none());
+            }
+        },
+    );
+}
+
+fn restart(s: &mut AppState) {
+    s.preferences.reload_at = None;
+    s.preferences.restart_error = super::reload::restart(s).err();
+    if let Some(error) = s.preferences.restart_error.clone() {
+        s.show_toast("Restart deferred".into(), error, true);
+    }
+}
+
+pub(super) fn poll_update(s: &mut AppState, tx: &mut rune::Tx) {
+    let Some(deadline) = s.preferences.reload_at else { return };
+    if s.shell.hidden {
+        return;
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if !remaining.is_zero() {
+        tx.wake_after(remaining);
+    } else if s.appearance_open || super::reload::blocked(s).is_some() || tx.text_focused() {
+        tx.wake_after(std::time::Duration::from_secs(2));
+    } else {
+        restart(s);
+    }
+}
+
+fn restart_controls(s: &AppState, p: Palette) -> El {
+    let mut buttons = row().center_y().gap(8.0);
+    let blocked = super::reload::blocked(s);
+    if blocked.is_none() && !s.preferences.busy {
+        buttons = buttons.child(control("restart-now", "Restart now", true, p).on_press(restart));
+    }
+    if s.preferences.reload_at.is_some() {
+        buttons = buttons.child(control("restart-later", "Later", false, p).on_press(|s: &mut AppState| {
+            s.preferences.reload_at = None;
+            s.preferences.status = "Update installed. It will be active the next time you open the app.".into();
+        }));
+    }
+    let hint = blocked
+        .or(s.preferences.restart_error.as_deref())
+        .unwrap_or("Your local tabs and filters will reopen automatically.");
+    setting("Restart the app", hint, buttons, p)
 }
 
 fn control(key: &str, label: &str, active: bool, p: Palette) -> El {
@@ -126,6 +249,7 @@ fn navigation(s: &AppState, p: Palette, wide: bool) -> El {
         (Page::Appearance, icons::sun),
         (Page::Explorer, icons::folder),
         (Page::Ssh, icons::server),
+        (Page::Updates, icons::download),
     ] {
         let active = page == s.preferences.page;
         let ink = if active { p.accent_text } else { p.text };
@@ -172,6 +296,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
         Page::Appearance => ("Appearance", "Choose a theme and arrange your Activity dashboard."),
         Page::Explorer => ("Explorer", "Manage thumbnails, saved folders and keyboard shortcuts."),
         Page::Ssh => ("SSH", "Manage saved connections and enable SFTP file transfers."),
+        Page::Updates => ("Updates", "Manage stable releases of KamkmDirStat."),
     };
     let head = row()
         .w_full()
@@ -508,6 +633,9 @@ fn general(s: &AppState, p: Palette, body: El, width: f32) -> El {
         ),
         p,
     ));
+    if s.preferences.running_renderer != s.settings.renderer {
+        app = app.child(h_div(p.border)).child(restart_controls(s, p));
+    }
     app = app.child(h_div(p.border)).child(setting(
         "Frame rate", "Show the frame rate while the window is updating.",
         toggle("show-fps", "Frame rate", s.settings.show_fps, p)
@@ -516,6 +644,14 @@ fn general(s: &AppState, p: Palette, body: El, width: f32) -> El {
                 s.save_prefs();
             }), p));
     let mut behavior = card(p).child(setting(
+        "Restore local session", "Reopen local tabs and filters after you quit. Server credentials are never saved.",
+        toggle("restore-session", "Restore local session", s.settings.restore_session, p)
+            .on_press(|s: &mut AppState| {
+                s.settings.restore_session = !s.settings.restore_session;
+                if !s.settings.restore_session { super::reload::forget_saved_session(); }
+                s.save_prefs();
+            }), p));
+    behavior = behavior.child(h_div(p.border)).child(setting(
         "Keep scan history after quitting",
         "Save paths and sizes for the last eight scans per folder set. Turning this off keeps new scans temporary.",
         toggle("keep-scan-history", "Keep scan history after quitting", s.settings.keep_scan_history, p)
@@ -740,6 +876,67 @@ fn explorer_page(s: &AppState, p: Palette, body: El, width: f32) -> El {
     body.child(saves).child(section("Keyboard shortcuts", p)).child(keys)
 }
 
+fn update_page(s: &AppState, p: Palette, body: El) -> El {
+    let mut options = vec![("Off", UpdatePolicy::Off), ("Notify", UpdatePolicy::Notify)];
+    if updates::supported() {
+        options.push(("Automatic", UpdatePolicy::Automatic));
+    }
+    let hint = if updates::CURRENT.is_none() {
+        "Development build. You can check releases manually. Only tagged builds install updates."
+    } else if updates::supported() {
+        "Check GitHub on launch and daily. Automatic updates verify the download, then restart and restore your local tabs when work is finished."
+    } else {
+        "Check GitHub on launch and daily. Use the platform installer or package manager to upgrade."
+    };
+    let mut actions = row().gap(8.0).center_y();
+    if !s.preferences.busy && s.preferences.installed.is_none() {
+        actions =
+            actions.child(control("check-updates", "Check now", false, p).on_press(|s: &mut AppState| check(s, false)));
+        if s.preferences.available.as_ref().is_some_and(updates::Update::installable) {
+            actions = actions.child(control("install-update", "Install and restart", true, p).on_press(install));
+        }
+    }
+    actions = actions.child(control("releases", "View releases", false, p).on_press(|s: &mut AppState| {
+        if let Err(e) = open::that_detached(updates::RELEASES) {
+            s.preferences.status = e.to_string();
+        }
+    }));
+    let body = if s.preferences.installed.is_some() {
+        body.child(restart_controls(s, p)).child(h_div(p.border))
+    } else {
+        body
+    };
+    body.child(setting(
+        "Stable releases",
+        "",
+        choices("updates", s.settings.updates, &options, p, |s, mode| {
+            s.settings.updates = mode;
+            if mode != UpdatePolicy::Automatic {
+                s.preferences.reload_at = None;
+            }
+        }),
+        p,
+    ))
+    .child(text(hint).font(fs(12.5)).color(p.text_muted).wrap().w_full())
+    .child(h_div(p.border))
+    .child(
+        text(format!(
+            "KamkmDirStat  ·  {}",
+            updates::CURRENT.unwrap_or("Development build")
+        ))
+        .font(fs_medium(13.0))
+        .color(p.text),
+    )
+    .child(actions)
+    .child(
+        text(s.preferences.status.clone())
+            .font(fs(12.5))
+            .color(p.text_muted)
+            .wrap_anywhere()
+            .w_full(),
+    )
+}
+
 fn ssh_page(s: &AppState, p: Palette, body: El) -> El {
     let profiles = &s.server.profiles;
     let profile_card = if let Some(draft) = &profiles.draft {
@@ -811,5 +1008,6 @@ fn page(s: &AppState, p: Palette, width: f32) -> El {
         Page::General => general(s, p, body, width),
         Page::Explorer => explorer_page(s, p, body, width),
         Page::Ssh => ssh_page(s, p, body),
+        Page::Updates => update_page(s, p, card(p)),
     }
 }

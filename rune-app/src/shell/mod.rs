@@ -24,6 +24,7 @@
 mod instance_windows;
 #[cfg(windows)]
 mod tray_windows;
+pub mod updates;
 
 use crate::ui::state::{AppState, MachineTab};
 
@@ -181,6 +182,7 @@ pub fn exit(s: &mut AppState, tx: &mut rune::Tx) {
 /// the history files and removes the tray icon.
 pub fn shutdown(s: &mut AppState) {
     s.shell.exiting = true;
+    crate::ui::reload::save_on_exit(s);
     s.explorer.shutdown();
     s.drive_watch = None;
     #[cfg(windows)]
@@ -200,6 +202,9 @@ pub fn shutdown(s: &mut AppState) {
     crate::ui::drives_state::shutdown(s);
     s.history.close();
     crate::settings::flush_settings();
+    if let Some(pending) = s.preferences.handoff.take() {
+        pending.finish();
+    }
 }
 
 #[cfg(test)]

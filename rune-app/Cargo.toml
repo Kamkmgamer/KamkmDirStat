@@ -24,6 +24,9 @@ open = "5.3"
 dirs = "6.0"
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.11"
+semver = "1"
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default"] }
+self-replace = "1.5"
 tempfile = "3"
 flate2 = "1.1"
 russh = { version = "0.66.1", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
@@ -44,6 +47,9 @@ tokio = { version = "1.54.1", features = ["process"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.170"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

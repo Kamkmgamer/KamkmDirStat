@@ -135,6 +135,14 @@ pub struct ExplorerMacro {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdatePolicy {
+    Off,
+    #[default]
+    Notify,
+    Automatic,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChartSmoothing {
     Raw,
     #[default]
@@ -175,6 +183,8 @@ pub fn refresh_ms(value: u64) -> u64 {
 pub struct Settings {
     #[serde(default)]
     pub chart_smoothing: ChartSmoothing,
+    #[serde(default)]
+    pub restore_session: bool,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
@@ -193,6 +203,8 @@ pub struct Settings {
     pub history_refresh_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_refresh_ms: Option<(u64, u64)>,
+    #[serde(default)]
+    pub updates: UpdatePolicy,
     #[serde(default)]
     pub explorer_view: ExplorerView,
     #[serde(default = "default_true")]
@@ -327,6 +339,7 @@ impl Default for Settings {
         Self {
             renderer: Renderer::default(),
             chart_smoothing: ChartSmoothing::default(),
+            restore_session: false,
             close_to_tray: true,
             show_fps: false,
             keep_scan_history: false,
@@ -335,6 +348,7 @@ impl Default for Settings {
             activity_refresh_ms: default_activity_refresh(),
             history_refresh_ms: default_history_refresh(),
             custom_refresh_ms: None,
+            updates: UpdatePolicy::default(),
             explorer_view: ExplorerView::default(),
             thumbnails: true,
             explorer_macros: BTreeMap::new(),
