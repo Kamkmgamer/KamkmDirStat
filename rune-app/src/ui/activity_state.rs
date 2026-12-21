@@ -561,7 +561,10 @@ impl AppState {
     pub fn restart_elevated(&mut self) {
         self.local.mon.notice("Waiting for Windows to grant administrator access…", NoticeKind::Busy);
         match crate::backend::drives::launch_elevated() {
-            Ok(()) => std::process::exit(0),
+            Ok(()) => {
+                crate::shell::shutdown(self);
+                std::process::exit(0);
+            }
             Err(e) => self.local.mon.notice(e, NoticeKind::Error),
         }
     }

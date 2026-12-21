@@ -412,7 +412,7 @@ fn theme_file_pane(s: &AppState, export: Option<&str>, p: Palette) -> El {
         .child(foot)
 }
 
-fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
+pub(super) fn appearance_body(s: &AppState, p: Palette, width: f32) -> El {
     let editing = matches!(s.theme_pane, ThemePane::Editor { .. });
     let mode_btn = |label: &str, m: AppearanceMode, icon: El| {
         let active = s.settings.mode == m;
@@ -468,9 +468,9 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
         .child(mode_btn("Light", AppearanceMode::Light, icons::sun(15.0, ic(AppearanceMode::Light))))
         .child(mode_btn("Dark", AppearanceMode::Dark, icons::moon(15.0, ic(AppearanceMode::Dark))));
 
-    // Four cards a row: (620 - 2 border - 40 padding - 3 * 10 gap) / 4.
-    const CARD_W: f32 = 137.0;
-    let wire_w = CARD_W - 12.0;
+    let columns = if width >= 600.0 { 4 } else { 3 };
+    let card_w = (width - 42.0 - (columns - 1) as f32 * 10.0) / columns as f32;
+    let wire_w = card_w - 12.0;
     let mut grid = col().w_full().gap(10.0);
     let mut line = row().w_full().gap(10.0);
     let editing_id = match &s.theme_pane {
@@ -478,7 +478,7 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
         _ => None,
     };
     for (idx, tdef) in s.themes.iter().enumerate() {
-        if idx > 0 && idx % 4 == 0 {
+        if idx > 0 && idx % columns == 0 {
             grid = grid.child(line);
             line = row().w_full().gap(10.0);
         }
@@ -507,7 +507,7 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
             .label(tdef.label.clone())
             .checked(active)
             .focusable(true)
-            .w(CARD_W)
+            .w(card_w)
             .pt(5.0)
             .px(5.0)
             .pb(9.0)
@@ -538,28 +538,6 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
         line = line.child(card);
     }
     grid = grid.child(line);
-
-    let close = row()
-        .key("appearance-close")
-        .role("button")
-        .label("Close (Esc)")
-        .focusable(true)
-        .size(30.0, 30.0)
-        .center()
-        .radius(6.0)
-        .hover(p.hover)
-        .on_press(|s: &mut AppState| s.close_appearance())
-        .child(icons::close_x(16.0, p.text_muted));
-
-    let head = row()
-        .w_full()
-        .pl(20.0)
-        .pr(12.0)
-        .py(14.0)
-        .justify_between()
-        .center_y()
-        .child(text("Appearance").font(fs_medium(16.0)).color(p.text))
-        .child(close);
 
     let current_custom = s.is_custom_theme(&s.settings.theme);
     let mut actions = row()
@@ -609,6 +587,7 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
         .px(20.0)
         .pb(18.0)
         .gap(12.0)
+        .child(super::preferences::customize(s, p))
         .child(
             row()
                 .w_full()
@@ -633,34 +612,7 @@ fn appearance_dialog(s: &AppState, p: Palette, win_h: f32) -> El {
         ThemePane::Export(id) => body = body.child(theme_file_pane(s, Some(id), p)),
     }
 
-    let shadow = Color { r: 0.0, g: 0.0, b: 0.0, a: if p.dark { 0.5 } else { 0.14 } };
-    let panel = col()
-        .key("appearance-dialog")
-        .role("dialog")
-        .label("Appearance")
-        .w(620.0)
-        .radius(12.0)
-        .fill(p.surface_overlay)
-        .border(1.0, p.border_strong)
-        .shadow(18.0, 48.0, shadow)
-        .clip_rounded(12.0)
-        .on_press(|_: &mut AppState| {})
-        .child(head)
-        .child(h_div(p.border))
-        .child(body.scroll(ScrollSpec::default()).w_full().max_h((win_h - 40.0 - 59.0).max(200.0)));
-
-    backdrop(panel, p)
-        .on_press(|s: &mut AppState| s.close_appearance())
-        .on_escape(|s: &mut AppState, _| {
-            if s.theme_draft.picker.is_some() {
-                s.theme_draft.picker = None;
-            } else if s.theme_pane != ThemePane::None {
-                s.close_theme_panes();
-                s.after_theme_change();
-            } else {
-                s.close_appearance();
-            }
-        })
+    body
 }
 
 fn confirm_dialog(action: &ConfirmAction, p: Palette) -> El {
@@ -744,12 +696,9 @@ fn confirm_dialog(action: &ConfirmAction, p: Palette) -> El {
         .on_escape(|s: &mut AppState, _| s.confirm = None)
 }
 
-pub fn view_overlays(s: &AppState, p: Palette, win_h: f32) -> Option<El> {
+pub fn view_overlays(s: &AppState, p: Palette) -> Option<El> {
     if let Some(action) = &s.confirm {
         return Some(confirm_dialog(action, p));
-    }
-    if s.appearance_open {
-        return Some(appearance_dialog(s, p, win_h));
     }
     crate::ui::storage_dialogs::view(s, p)
 }

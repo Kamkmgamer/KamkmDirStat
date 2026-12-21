@@ -35,8 +35,8 @@ fn dialog_open(s: &AppState) -> bool {
     s.confirm.is_some() || s.act.confirm.is_some() || s.appearance_open || s.popup_request.is_some()
 }
 
-/// Ctrl+1 to Ctrl+4 switch tabs: Storage, Activity, History, Events. Ctrl+comma opens
-/// Appearance and Ctrl+B shows or hides the connection panel (⌘ on macOS), as in Go.
+/// Ctrl+1 to Ctrl+5 switch tabs: Storage, Activity, History, Events, Explorer. Ctrl+comma opens
+/// Settings and Ctrl+B shows or hides the connection panel (⌘ on macOS).
 pub fn global(s: &mut AppState, ev: &KeyEvent) -> bool {
     if dialog_open(s) {
         return false;
@@ -44,7 +44,7 @@ pub fn global(s: &mut AppState, ev: &KeyEvent) -> bool {
     if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
         match &ev.key {
             Key::Command(',') => {
-                s.appearance_open = true;
+                super::preferences::open(s);
                 return true;
             }
             Key::Command('b') | Key::Command('B') => {

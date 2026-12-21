@@ -95,11 +95,11 @@ impl AppState {
     }
 
     fn current_theme_def(&self) -> ThemeDef {
-        self.themes
-            .iter()
-            .find(|t| t.id == self.settings.theme)
-            .unwrap_or(&self.themes[0])
-            .clone()
+        self.current_theme().clone()
+    }
+
+    fn current_theme(&self) -> &ThemeDef {
+        self.themes.iter().find(|t| t.id == self.settings.theme).unwrap_or(&self.themes[0])
     }
 
     pub fn close_theme_panes(&mut self) {
@@ -110,9 +110,10 @@ impl AppState {
     }
 
     pub fn close_appearance(&mut self) {
+        let draft = self.theme_pane != ThemePane::None;
         self.close_theme_panes();
         self.appearance_open = false;
-        self.after_theme_change();
+        if draft { self.after_theme_change(); }
     }
 
     /// Opens the editor on the current theme: a copy of it, or the theme itself when it is a
@@ -169,11 +170,11 @@ impl AppState {
     }
 
     /// The theme on screen: the editor's draft while it is open, else the chosen theme.
-    pub fn shown_theme(&self) -> ThemeDef {
+    pub(super) fn shown_palette(&self, dark: bool) -> theme::Palette {
         if matches!(self.theme_pane, ThemePane::Editor { .. }) {
-            self.draft_theme()
+            theme::resolve_palette(&self.draft_theme(), dark)
         } else {
-            self.current_theme_def()
+            theme::resolve_palette(self.current_theme(), dark)
         }
     }
 

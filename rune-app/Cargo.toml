@@ -1,6 +1,6 @@
 [package]
 name = "kamkmdirstat-rune"
-version = "0.1.0"
+version = "0.8.0"
 edition = "2024"
 description = "KamkmDirStat ported to Rust + Rune native GPU UI"
 build = "build.rs"

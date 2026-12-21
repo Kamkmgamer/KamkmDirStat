@@ -142,7 +142,7 @@ pub fn tray_icon_shown() -> bool {
 /// The `App::on_close_request` hook: hides the window in the notification area when the tray
 /// icon is there (with the notice the first time), and lets the close go ahead otherwise.
 pub fn on_close_request(s: &mut AppState, _tx: &mut rune::Tx) -> rune::CloseResponse {
-    match close_action(&mut s.shell, tray_icon_shown()) {
+    match close_action(&mut s.shell, s.settings.close_to_tray && tray_icon_shown()) {
         CloseAction::Hide { notice } => {
             if let Some(h) = &s.handle {
                 h.hide();
@@ -193,6 +193,7 @@ pub fn shutdown(s: &mut AppState) {
     crate::ui::server_state::shutdown(s);
     crate::ui::drives_state::shutdown(s);
     s.history.close();
+    crate::settings::flush_settings();
 }
 
 #[cfg(test)]

@@ -22,9 +22,38 @@ pub const SETTINGS_LIMIT: usize = 512 << 10;
 /// The settings file's name.
 pub const SETTINGS_FILE: &str = "settings-rune.json";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Renderer {
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        // Let Rune promote the window to hardware rendering when available.
+        // Respect explicit CPU and GPU choices from previously saved settings.
+        Self::Auto
+    }
+}
+
+impl Renderer {
+    pub fn startup(self) -> rune::CpuFirst {
+        match self {
+            Self::Auto => rune::CpuFirst::Auto,
+            Self::Cpu => rune::CpuFirst::Only,
+            Self::Gpu => rune::CpuFirst::Off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub renderer: Renderer,
     #[serde(default)]
     pub mode: AppearanceMode,
     #[serde(default = "default_theme_id")]
@@ -127,6 +156,8 @@ fn default_history_metric() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            renderer: Renderer::default(),
+            close_to_tray: true,
             mode: AppearanceMode::System,
             theme: default_theme_id(),
             custom_themes: Vec::new(),
@@ -185,9 +216,53 @@ pub fn load_settings() -> Settings {
     load_settings_from(&settings_path())
 }
 
-/// Saves the settings, ignoring failure (see [`try_save_settings`]).
+enum PrefsMessage {
+    Save(Box<Settings>),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<PrefsMessage>>> = std::sync::OnceLock::new();
+
+/// Keep disk flushes off the input thread. A burst of changes needs only the latest snapshot.
 pub fn save_settings(s: &Settings) {
-    let _ = try_save_settings(s);
+    if settings_isolated() { return; }
+    let writer = WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("preferences".into()).spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                let mut latest = None;
+                let mut flush = None;
+                let mut current = msg;
+                let max_wait = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                loop {
+                    match current {
+                        PrefsMessage::Save(s) => latest = Some(s),
+                        PrefsMessage::Flush(ack) => { flush = Some(ack); break; }
+                    }
+                    let remaining = max_wait.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() { break; }
+                    let wait = remaining.min(std::time::Duration::from_millis(60));
+                    let Ok(next) = rx.recv_timeout(wait) else { break };
+                    current = next;
+                }
+                if let Some(settings) = latest {
+                    let _ = try_save_settings(&settings);
+                }
+                if let Some(ack) = flush { let _ = ack.send(()); }
+            }
+        }).ok()?;
+        Some(tx)
+    });
+    if !writer.as_ref().is_some_and(|w| w.send(PrefsMessage::Save(Box::new(s.clone()))).is_ok()) {
+        let _ = try_save_settings(s);
+    }
+}
+
+pub fn flush_settings() {
+    if let Some(Some(writer)) = WRITER.get() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if writer.send(PrefsMessage::Flush(tx)).is_ok() { let _ = rx.recv(); }
+    }
 }
 
 /// Saves the settings and says why it failed, if it did.
@@ -214,7 +289,7 @@ pub fn parse_settings(bytes: &[u8]) -> Option<Settings> {
     if bytes.len() > SETTINGS_LIMIT {
         return None;
     }
-    let Ok(Value::Object(loaded)) = serde_json::from_slice::<Value>(bytes) else { return None };
+    let Ok(Value::Object(mut loaded)) = serde_json::from_slice::<Value>(bytes) else { return None };
     // The fast path: everything is usable.
     if let Ok(s) = serde_json::from_value::<Settings>(Value::Object(loaded.clone())) {
         return Some(s);

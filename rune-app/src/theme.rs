@@ -15,7 +15,7 @@ pub enum AppearanceMode {
     Dark,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeDef {
     pub id: String,
     pub label: String,
@@ -59,6 +59,35 @@ pub struct Palette {
     pub map_bg: Color,
     pub scrollbar: Color,
     pub scrollbar_hover: Color,
+}
+
+impl Palette {
+    pub fn cache_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.dark.hash(&mut h);
+        for c in [
+            self.canvas,
+            self.chrome,
+            self.surface,
+            self.surface_raised,
+            self.hover,
+            self.border,
+            self.text,
+            self.text_muted,
+            self.text_faint,
+            self.accent,
+            self.accent_text,
+            self.accent_surface,
+            self.error_fg,
+            self.chart1,
+            self.chart2,
+            self.warning_fg,
+        ] {
+            [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()].hash(&mut h);
+        }
+        h.finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -415,6 +444,27 @@ pub fn built_in_themes() -> Vec<ThemeDef> {
 }
 
 pub fn resolve_palette(theme: &ThemeDef, dark: bool) -> Palette {
+    // Contrast solving is expensive. Match the actual colours so live edits and
+    // re-imports with an unchanged theme ID take effect on the very next frame.
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<(ThemeDef, Palette)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(i) = cache.iter().rposition(|(t, p)| p.dark == dark && t == theme) {
+            let last = cache.len() - 1;
+            cache.swap(i, last);
+            return cache[last].1;
+        }
+        let palette = compute_palette(theme, dark);
+        if cache.len() == 12 {
+            cache.remove(0);
+        }
+        cache.push((theme.clone(), palette));
+        palette
+    })
+}
+
+fn compute_palette(theme: &ThemeDef, dark: bool) -> Palette {
     let (spec, other) = if dark {
         (&theme.dark, &theme.light)
     } else {

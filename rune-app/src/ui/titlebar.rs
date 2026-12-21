@@ -92,16 +92,19 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_
     let theme_btn = row()
         .key("btn-appearance")
         .role("button")
-        .label("Appearance")
-        .help(if cfg!(target_os = "macos") { "Appearance (⌘,)" } else { "Appearance (Ctrl+,)" })
+        .label("Settings")
+        .help(if cfg!(target_os = "macos") { "Settings (⌘,)" } else { "Settings (Ctrl+,)" })
         .focusable(true)
         .size(30.0, 30.0)
         .center()
         .radius(6.0)
         .fill(if s.appearance_open { p.hover } else { Color::TRANSPARENT })
         .hover(p.hover)
-        .on_press(|s: &mut AppState| s.appearance_open = !s.appearance_open)
-        .child(icons::theme(15.0, p.text_muted));
+        .on_press_tx(|s: &mut AppState, tx| {
+            super::preferences::open(s);
+            tx.instant();
+        })
+        .child(icons::settings(16.0, p.text_muted));
 
     let side_btn = row()
         .key("btn-sidebar")
