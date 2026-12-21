@@ -21,6 +21,7 @@ mod server_tests;
 pub mod shortcuts_storage;
 pub mod monitor_dialog;
 pub mod preferences;
+pub mod reload;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod state;
@@ -65,6 +66,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
     fps::sample(s, t);
     let revealed = reveal::poll(s, t, tx);
     s.update_sample_intervals();
+    preferences::poll_update(s, tx);
     storage_state::poll(s) | explorer::poll(s) | explorer::poll_transfers(s, tx) | explorer::poll_media(s, tx) | s.poll_activity(tx) | s.poll_history(tx) | revealed
 }
 

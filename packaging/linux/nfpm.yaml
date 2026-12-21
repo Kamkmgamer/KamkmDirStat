@@ -44,6 +44,7 @@ overrides:
     depends:
       - libxkbcommon0
       - libwayland-client0
+      - libssl3 | libssl3t64
     recommends:
       # For X11 sessions.
       - libxkbcommon-x11-0
@@ -56,6 +57,7 @@ overrides:
       # Libraries rather than package names, which differ between Fedora and openSUSE.
       - libxkbcommon.so.0()(64bit)
       - libwayland-client.so.0()(64bit)
+      - libssl.so.3()(64bit)
     recommends:
       - libxkbcommon-x11.so.0()(64bit)
       - libvulkan.so.1()(64bit)

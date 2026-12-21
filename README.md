@@ -143,6 +143,8 @@ Every action asks for confirmation. On servers, init, kernel threads and the pro
 
 Select the sliders in the title bar or press **Ctrl+,** (⌘, on macOS).
 
+**General → Restore local session** reopens local folders and filters after quitting. It is off by default. On Windows, turn off **Close to system tray** to quit when you close the window. **Frame rate** displays the most recent active presentation rate on supported renderers. It uses compositor timestamps and leaves the app idle when the view is still.
+
 **General** controls startup at sign-in, the renderer and refresh intervals. Startup is per user and off until enabled. macOS login registration requires a packaged app on macOS 13 or newer. **Balanced** is the default performance profile. The profiles adjust how often Activity and live History refresh. The renderer, background recording and alerts have independent settings.
 
 | Performance profile | Activity | Live History |
@@ -153,7 +155,9 @@ Select the sliders in the title bar or press **Ctrl+,** (⌘, on macOS).
 
 Select a profile to apply both rates immediately. Drag either slider or use the arrow keys to adjust it from **0.1 to 10 seconds** in 0.1-second steps. A combination outside the presets appears as **Custom**. You can switch to a preset and return to Custom later, even after restarting.
 
-**Auto** lets Rune use hardware acceleration where available. Restart the app to apply renderer changes. CPU mode can still use graphics hardware for video. GPU mode requires a compatible adapter. If GPU startup fails, set `RUNE_CPU_FIRST=only` to open the app and change the setting back.
+**Auto** lets Rune use hardware acceleration where available. Use **Restart now** to apply a renderer change and reopen local tabs. CPU mode can still use graphics hardware for video. GPU mode requires a compatible adapter. If GPU startup fails, set `RUNE_CPU_FIRST=only` to open the app and change the setting back.
+
+**Updates** checks the project’s public GitHub releases on launch and daily in tagged builds. The default is **Notify**. Choose **Off** for manual checks or **Automatic** to install newer stable releases in the background on Windows x64 and portable Linux x64 or ARM64. The updater checks the asset size and SHA-256 digest reported by GitHub before replacing the executable. A writable install folder is required. The new executable takes over with a brief restart and restores the active view, local Explorer tabs and filters. Choose **Later** in Updates to postpone. The app defers restarting during scans, active SSH sessions, playback and editing. If you have scan results open, quit when you are done with them. On Windows, use **Exit** in the notification area. For macOS, system-managed Linux packages and locations that require administrator rights, use **View releases** or the package manager. Untagged development builds only check manually and never replace themselves.
 
 ### Appearance
 
@@ -185,7 +189,7 @@ OpenSSH resolves the config through `ssh -G`, including `Host`, `Match`, and `In
 
 ## Build
 
-The Rust desktop app lives in `rune-app/` and uses [Rune](https://github.com/anomalyco/rune) for CPU and GPU rendering. Install a current stable Rust toolchain with [rustup](https://rustup.rs). Pushing a version tag such as `v0.3.0` runs the release workflow, which builds every package and attaches them to a draft release.
+The Rust desktop app lives in `rune-app/` and uses [Rune](https://github.com/anomalyco/rune) for CPU and GPU rendering. Install a current stable Rust toolchain with [rustup](https://rustup.rs). Pushing a version tag such as `v0.3.0` runs the release workflow, which builds every package and attaches them to a draft release. The updater sees a release after you publish it as stable.
 
 First build the native server scanner, which the app embeds; it is written in Go, so install the Go version specified in `go.mod`. Without it the app uses the standard server scan:
 

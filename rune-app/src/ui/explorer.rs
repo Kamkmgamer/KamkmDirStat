@@ -177,6 +177,18 @@ impl Explorer {
         self.media.close();
     }
 
+    pub(super) fn reload_blocked(&self) -> bool {
+        self.busy || transfers::busy(self)
+            || self.loading
+            || self.sorting
+            || self.pane.loading
+            || self.prompt.is_some()
+            || self.editing_address
+            || self.media.showing()
+            || self.cancel_size.is_some()
+            || self.clipboard.as_ref().is_some_and(|(_, moving)| *moving)
+    }
+
     pub(crate) fn close_media(&mut self) {
         self.media.close();
     }

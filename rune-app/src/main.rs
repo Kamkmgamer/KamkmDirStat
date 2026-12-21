@@ -429,7 +429,8 @@ fn main() {
     // A window run (not a --snap or other headless run) is the app's only copy: a second
     // launch shows the first copy's window and ends here.
     let windowed = !rune::is_headless();
-    if windowed && !shell::claim_single_instance(backend::drives::was_restarted()) {
+    let resume = if windowed { ui::reload::receive() } else { None };
+    if windowed && !shell::claim_single_instance(resume.is_some() || backend::drives::was_restarted()) {
         return;
     }
     let app = build_app().on_frame_presented(|frame| ui::fps::record_presented(frame.presented_at()));
@@ -481,6 +482,11 @@ fn main() {
         if windowed && s.machine_tab == ui::state::MachineTab::Local {
             s.active_tab = ViewTab::Explorer;
         }
+        if let Some(session) = resume {
+            session.restore(&mut s);
+        } else if windowed && s.settings.restore_session && s.machine_tab == ui::state::MachineTab::Local {
+            ui::reload::restore_on_start(&mut s);
+        }
         // A look change opens as a circle where the window can picture its old look; headless
         // runs keep changes instant unless KAMKM_REVEAL=1 asks for it.
         s.reveal.enabled = windowed || std::env::var("KAMKM_REVEAL").is_ok_and(|v| v == "1");
@@ -494,6 +500,7 @@ fn main() {
                 ui::explorer::poll(s);
                 if windowed {
                     s.start_drive_watch();
+                    ui::preferences::start_updates(s);
                 }
             });
         })
@@ -569,10 +576,13 @@ mod tests {
         tap(&mut rt, "settings-Explorer");
         assert!(rt.find("view-Tiles").is_none());
         tap(&mut rt, "settings-thumbnails");
+        tap(&mut rt, "settings-Updates");
+        tap(&mut rt, "updates-Off");
         let bytes = serde_json::to_vec(&rt.state.settings).unwrap();
         let saved = settings::parse_settings(&bytes).unwrap();
         assert_eq!(saved.explorer_view, settings::ExplorerView::default());
         assert!(!saved.thumbnails);
+        assert_eq!(saved.updates, settings::UpdatePolicy::Off);
         assert_eq!(saved.activity_refresh_ms, 5000);
         assert_eq!(saved.history_refresh_ms, 10000);
         assert_eq!(saved.renderer, settings::Renderer::Cpu);
