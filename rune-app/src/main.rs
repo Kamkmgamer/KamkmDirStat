@@ -222,6 +222,11 @@ fn build_app() -> App<AppState> {
             }),
             ("activity", |s| demo_scene(s, ViewTab::Activity)),
             ("activity-fast", demo_fast_activity),
+            #[cfg(feature = "profile-instance")]
+            ("player", |s| {
+                snap_overrides(s);
+                ui::explorer::player_fixture(s);
+            }),
             ("activity-mono", |s| {
                 s.settings.theme = "mono".into();
                 s.settings.mode = AppearanceMode::Dark;
@@ -397,6 +402,7 @@ fn build_app() -> App<AppState> {
                 ui::drives_state::set_scope(s, ui::storage_state::FindScope::Drives);
             }),
         ],
+        setup: Some(ui::explorer::setup),
         poll: Some(ui::poll),
         ..AppSpec::new("KamkmDirStat", (1320.0, 850.0), AppState::default, ui::view)
     };
@@ -562,9 +568,11 @@ mod tests {
         assert_eq!((rt.state.settings.activity_refresh_ms, rt.state.settings.history_refresh_ms), (5000, 10000));
         tap(&mut rt, "settings-Explorer");
         assert!(rt.find("view-Tiles").is_none());
+        tap(&mut rt, "settings-thumbnails");
         let bytes = serde_json::to_vec(&rt.state.settings).unwrap();
         let saved = settings::parse_settings(&bytes).unwrap();
         assert_eq!(saved.explorer_view, settings::ExplorerView::default());
+        assert!(!saved.thumbnails);
         assert_eq!(saved.activity_refresh_ms, 5000);
         assert_eq!(saved.history_refresh_ms, 10000);
         assert_eq!(saved.renderer, settings::Renderer::Cpu);

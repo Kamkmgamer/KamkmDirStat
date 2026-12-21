@@ -82,6 +82,7 @@ pub(super) fn poll(s: &mut AppState) {
         || b.sorting
         || b.watch.reading
         || b.prompt.is_some()
+        || b.media.showing()
         || b.preview.is_some()
         || b.editing_address
         || transfers::busy(b)
@@ -129,6 +130,7 @@ fn refresh(s: &mut AppState) {
             if b.sorting
                 || b.revision != revision
                 || b.prompt.is_some()
+                || b.media.showing()
                 || b.preview.is_some()
             {
                 b.watch.dirty[0] = true;
@@ -175,6 +177,7 @@ fn refresh(s: &mut AppState) {
                     b.error = Some(e.to_string());
                 }
             }
+            b.media.clear_thumbnails();
             // Keep the scroll key stable while invalidating row caches and context menus.
             b.generation += 1;
         },

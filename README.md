@@ -32,7 +32,18 @@ Explorer and Storage update automatically when you connect or eject a drive. Tab
 - **Ctrl+C**, **Ctrl+X** and **Ctrl+V** work on local files and folders. Windows shares file selections with the system clipboard. Other platforms use the app clipboard. Drop files from another app onto a local folder, tab or pane to queue a copy. The eject button beside a removable Windows drive asks Windows for safe removal. Windows can refuse if the device is busy.
 - Pause, resume or cancel local transfers in Explorer. Copies preserve ordinary file contents and modification times. They stop if they encounter links, unsupported files or existing destinations. Custom permissions and alternate data streams are outside the copy scope. Moves require the same filesystem. Cancelling leaves completed items in place.
 - **Ctrl+Z** and **Ctrl+Y** undo and redo the last 16 local file operations, one item at a time. This covers copies, moves and renames. Undoing a copy moves the unchanged copy to the system trash. Restore deleted files through the system trash.
+- Double-click or press **Space** on a local image to view it. Left and Right step through pictures, + and − zoom, and 0 fits the image. On Windows and macOS, supported audio and video open in the built-in player. Space toggles playback, Left and Right seek, Up and Down adjust volume, and M mutes. Press **Esc** to return to the folder. Codec support depends on the system. **Open externally** uses the default app. Linux uses the system player for audio and video.
+- SSH listings do not fetch media for thumbnails. Choose **Download copy** to save a temporary local file.
 - The toolbar shows clipboard and file operation results beside the action you used.
+
+### Player
+
+On Windows and macOS, **Q** opens the queue for audio and video in the current folder view. **P** and **N** move between files. **R** cycles between stopping after the queue, repeating the queue and repeating one file. Use **F** for fullscreen. **Esc** closes the open panel, exits fullscreen or returns to the folder.
+
+- **J** and **L** jump ten seconds. **0** through **9** seek to a percentage of the duration. Use **,** and **.** to step through video frames.
+- **[** and **]** adjust playback speed from 0.25× to 3×. **=** returns to 1×. Press **B** at the start and end of a passage to loop it, then once more to clear the loop.
+- **V** opens subtitles and tracks. Load a UTF-8 SRT or WebVTT file and adjust synchronization in 100 ms steps. The playback panel also offers fit and crop modes.
+- With FFprobe and FFmpeg on the system PATH, the tracks panel can read chapters, extract text subtitles and switch audio tracks in compatible local videos. Switching audio prepares a temporary MP4 with the selected audio encoded as AAC. It requires free disk space, an MP4-compatible video stream and a source up to 8 GiB. Closing the player cancels preparation and leaves the original file unchanged.
 
 ### This PC
 

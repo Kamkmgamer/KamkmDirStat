@@ -144,6 +144,8 @@ pub fn tray_icon_shown() -> bool {
 pub fn on_close_request(s: &mut AppState, _tx: &mut rune::Tx) -> rune::CloseResponse {
     match close_action(&mut s.shell, s.settings.close_to_tray && tray_icon_shown()) {
         CloseAction::Hide { notice } => {
+            // A hidden window can stop receiving frames before the next poll.
+            s.explorer.close_media();
             s.update_sample_intervals();
             if let Some(h) = &s.handle {
                 h.hide();
