@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod activity_layout;
+pub mod processes;
 pub mod fps;
 pub mod activity_state;
 pub mod dialogs;
@@ -135,7 +136,7 @@ fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets,
     layout
 }
 
-fn overlays(s: &AppState, p: crate::theme::Palette, mut root: El, _window: (f32, f32)) -> El {
+fn overlays(s: &AppState, p: crate::theme::Palette, mut root: El, window: (f32, f32)) -> El {
     if let Some(overlay) = fps::overlay(s, p) {
         root = root.child(overlay);
     }
@@ -153,7 +154,7 @@ fn overlays(s: &AppState, p: crate::theme::Palette, mut root: El, _window: (f32,
         root = root.child(overlay);
     }
     if let Some(c) = &s.act.confirm {
-        root = root.child(monitor_dialog::view(s, c, p));
+        root = root.child(monitor_dialog::view(s, c, p, window));
     }
     if let Some(d) = server_view::trust_dialog(s, p) {
         root = root.child(d);

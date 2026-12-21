@@ -581,7 +581,9 @@ fn proc_row(sample: &Arc<MonitorSample>, index: usize, priv_: &str, pal: Palette
         .center_y()
         .hover(pal.hover)
         .help(if p.cmd.is_empty() { p.name.clone() } else { p.cmd.clone() })
-        .child(name_col)
+        .child(name_col.key(format!("proc-info-{pid}")).role("button").focusable(true)
+            .help("Show CPU and memory history")
+            .on_press(move |s: &mut AppState| super::processes::select(s, pid)))
         .child(text(format!("{pid}")).font(fs(12.0)).color(pal.text_muted).w(COL_PID).truncate())
         .child(text(if p.user.is_empty() { "–".into() } else { process_line(&p.user) }).font(fs(12.0)).color(pal.text_muted).w(COL_USER).truncate())
         .child(text(format!("{:.1}%", p.cpu_pct)).font(fs(12.0)).color(pal.text).w(COL_CPU))
@@ -685,6 +687,9 @@ fn processes(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette,
     let table = memo("activity-process-table", (version, &s.proc_filter_edit.text, s.proc_sort as u8, s.proc_sort_desc, priv_, palette, width < 680.0), || {
         process_table(s, sample, priv_, p, width)
     });
+    let table = if let Some(detail) = super::processes::panel(s, p) {
+        col().w_full().min_h(0.0).child(detail).child(table.grow(1.0).min_h(0.0))
+    } else { table };
     panel(
         icons::list(15.0, p.text_faint),
         "Processes",

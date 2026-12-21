@@ -371,6 +371,7 @@ impl AppState {
         if self.act.paused_graph.as_ref().is_some_and(|(m, _)| *m == which) {
             self.act.paused_graph = None;
         }
+        super::processes::reset(self, which);
         self.follow_monitor_machine(which);
         let Some(handle) = self.handle.clone() else { return };
         let generation = self.ws(which).mon.generation.clone();
@@ -523,6 +524,12 @@ impl AppState {
             && self.workflow.observe(sample)
         {
             self.show_toast("Workflow reminder".into(), "Optional: capture a screenshot or clip from History > Workflow.".into(), false);
+        }
+        if !st.machine.is_empty() && st.machine != self.ws(which).mon.machine {
+            super::processes::reset(self, which);
+        }
+        if st.seq != self.ws(which).mon.last_seq && let Some(sample) = &st.sample {
+            super::processes::observe(self, which, sample);
         }
         let mut machine_changed = false;
         let smoothing = self.settings.chart_smoothing;
