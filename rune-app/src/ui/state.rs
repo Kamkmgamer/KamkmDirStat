@@ -99,6 +99,7 @@ pub struct MachineWorkspace {
 
 pub struct AppState {
     pub handle: Option<AppHandle<AppState>>,
+    pub(super) navigation: std::cell::RefCell<super::navigation::Navigation>,
     /// Activity tab: layout, monitor confirmations and pointer feedback.
     pub act: crate::ui::activity_state::ActivityUi,
     /// History and Events tabs: loaded data, filters, pop-ups.
@@ -214,6 +215,7 @@ impl AppState {
         let history_metric = crate::ui::history_state::metric_from_key(&settings.history_metric);
         Self {
             act,
+            navigation: Default::default(),
             hist: Default::default(),
             layout_editing: false,
             history_machine: None,

@@ -590,6 +590,31 @@ fn travel(state: &mut AppState, back: bool) {
     }
 }
 
+/// Use the active folder tab's own history before leaving Explorer.
+pub(super) fn side_button(state: &mut AppState, back: bool) -> bool {
+    let b = &mut state.explorer;
+    if b.media.showing() {
+        media::step(state, !back);
+        return true;
+    }
+    if b.prompt.is_some() || b.editing_address {
+        if back {
+            b.prompt = None;
+            b.editing_address = false;
+            b.address = TextEdit::new(b.path());
+        }
+        return true;
+    }
+    if b.target.map(|target| target.0) != Some(state.machine_tab) || b.tabs().items.is_empty() {
+        return false;
+    }
+    if b.tab_mut().travel(back) {
+        load(state, true);
+        return true;
+    }
+    false
+}
+
 fn change_tab(state: &mut AppState, index: usize) {
     let tabs = state.explorer.tabs_mut();
     if index == tabs.items.len() {
@@ -2342,6 +2367,46 @@ mod tests {
             travel(s,true);
             assert_eq!(s.explorer.path(),root.path().to_string_lossy());
             assert_eq!(s.settings.explorer_view.layout,ExplorerLayout::List);
+        });
+    }
+
+    #[test]
+    fn side_buttons_follow_the_active_explorer_tabs_history() {
+        use rune::PointerButton;
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("folder");
+        let nested = folder.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("present.txt"), b"").unwrap();
+        let mut state = AppState::default();
+        browse_hit(&mut state, root.path().to_str().unwrap(), true);
+        visit(&mut state, folder.to_string_lossy().into_owned());
+        visit(&mut state, nested.to_string_lossy().into_owned());
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (1100.0, 690.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let side_click = |rt: &mut rune::Runtime<AppState>, target, button| {
+            let (x, y) = rt.find(target).unwrap();
+            rt.button_down(x, y, button);
+            rt.button_up(x, y, button);
+            rt.frame(0.016);
+        };
+
+        side_click(&mut rt, "browse-item-0", PointerButton::Back);
+        assert_eq!(rt.state.explorer.path(), folder.to_string_lossy());
+        side_click(&mut rt, "browse-filter", PointerButton::Back);
+        assert_eq!(rt.state.explorer.path(), root.path().to_string_lossy());
+        side_click(&mut rt, "browse-item-0", PointerButton::Back);
+        assert_eq!(rt.state.explorer.path(), root.path().to_string_lossy());
+        side_click(&mut rt, "browse-item-0", PointerButton::Forward);
+        assert_eq!(rt.state.explorer.path(), folder.to_string_lossy());
+        side_click(&mut rt, "browse-filter", PointerButton::Forward);
+        assert_eq!(rt.state.explorer.path(), nested.to_string_lossy());
+
+        rt.update(|s, tx| {
+            assert!(crate::ui::shortcuts::on_key_capture(s, &KeyEvent { key: Key::BrowserBack, mods: Default::default() }, tx));
+            assert_eq!(s.explorer.path(), folder.to_string_lossy());
+            assert!(crate::ui::shortcuts::on_key_capture(s, &KeyEvent { key: Key::BrowserForward, mods: Default::default() }, tx));
+            assert_eq!(s.explorer.path(), nested.to_string_lossy());
         });
     }
 

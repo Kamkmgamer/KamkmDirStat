@@ -472,8 +472,7 @@ pub fn take_swallow(s: &mut AppState) -> bool {
     std::mem::take(&mut s.storage_ui.swallow_press)
 }
 
-/// The mouse's back and forward buttons, and Alt with a left or right click, go back and
-/// forward through the opened folders. Called for every press in the Storage view.
+/// Storage-specific Alt+click navigation. The window handles side buttons once.
 pub fn nav_press(s: &mut AppState, button: rune::PointerButton, alt: bool) {
     use rune::PointerButton as B;
     s.storage_ui.swallow_press = false;
@@ -481,8 +480,6 @@ pub fn nav_press(s: &mut AppState, button: rune::PointerButton, alt: bool) {
         return;
     }
     match button {
-        B::Back => go_back(s),
-        B::Forward => go_forward(s),
         B::Primary if alt => {
             s.storage_ui.swallow_press = true;
             go_back(s);

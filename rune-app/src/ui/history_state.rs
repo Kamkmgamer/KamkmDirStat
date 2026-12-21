@@ -619,11 +619,23 @@ impl AppState {
 
     /// Shows another computer's history and events (Go: `selectHistoryMachine`).
     pub fn select_history_machine(&mut self, key: &str) {
-        let key = normalize_machine(key);
-        if self.history_machine.as_deref() == Some(key.as_str()) {
+        self.set_history_source(Some(normalize_machine(key)));
+    }
+
+    /// None follows the machine switcher. An explicit picker selection stays pinned.
+    pub(super) fn set_history_source(&mut self, source: Option<String>) {
+        if self.history_machine == source {
             return;
         }
-        self.history_machine = Some(key.clone());
+        self.history_machine = source;
+        self.refresh_history_source();
+    }
+
+    pub(super) fn refresh_history_source(&mut self) {
+        let key = self.shown_history_machine();
+        if self.history_metric == HistoryMetric::Gpu {
+            self.history_metric = HistoryMetric::Cpu;
+        }
         let h = &mut self.hist;
         h.request += 1;
         h.process_request += 1;

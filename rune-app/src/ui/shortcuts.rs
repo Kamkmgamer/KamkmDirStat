@@ -10,6 +10,9 @@ use rune::{Key, KeyEvent, Tx};
 
 /// The hook for `App::on_key_capture`; true when the key was used.
 pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::BrowserBack | Key::BrowserForward) {
+        return super::navigation::travel(s, ev.key == Key::BrowserBack, tx);
+    }
     if s.active_tab == ViewTab::Explorer && !dialog_open(s) && s.storage_ui.confirm.is_none() && s.server.trust.is_none() && super::explorer::key(s, ev, tx) {
         return true;
     }

@@ -34,6 +34,7 @@ Explorer and Storage update automatically when you connect or eject a drive. Tab
 - **Ctrl+Z** and **Ctrl+Y** undo and redo the last 16 local file operations, one item at a time. This covers copies, moves and renames. Undoing a copy moves the unchanged copy to the system trash. Restore deleted files through the system trash.
 - Double-click or press **Space** on a local image to view it. Left and Right step through pictures, + and − zoom, and 0 fits the image. On Windows and macOS, supported audio and video open in the built-in player. Space toggles playback, Left and Right seek, Up and Down adjust volume, and M mutes. Press **Esc** to return to the folder. Codec support depends on the system. **Open externally** uses the default app. Linux uses the system player for audio and video.
 - SSH listings do not fetch media for thumbnails. Choose **Download copy** to save a temporary local file.
+- Use your mouse’s Back and Forward buttons anywhere in the window to revisit pages, Settings sections and machines. Explorer and Storage follow the active folder history first. In the media viewer, the buttons move to the previous or next item.
 - The toolbar shows clipboard and file operation results beside the action you used.
 
 ### Player
