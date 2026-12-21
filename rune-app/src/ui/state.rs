@@ -126,6 +126,7 @@ pub struct AppState {
 
     // Local drive selection & folder override
     pub drives: Vec<DriveInfo>,
+    pub(crate) drive_watch: Option<std::sync::mpsc::SyncSender<()>>,
     pub local_folder_edit: TextEdit,
 
     // SSH connection form
@@ -195,7 +196,9 @@ impl AppState {
         if !themes.iter().any(|t| t.id == settings.theme) {
             settings.theme = "graphite".into();
         }
-        let drives = drives::list_drives();
+        // The window receives its initial list from the watcher. A slow mapped
+        // drive must not block first paint.
+        let drives = if handle.is_some() && !rune::is_headless() { Vec::new() } else { drives::list_drives() };
         let is_elevated = drives::is_elevated();
         let mut ssh = SshConfig::default();
         ssh.remote_path = "/".to_string();
@@ -226,6 +229,7 @@ impl AppState {
             machine_tab,
             is_elevated,
             drives,
+            drive_watch: None,
             local_folder_edit: TextEdit::default(),
             ssh,
             ssh_host_edit: TextEdit::default(),
@@ -300,14 +304,43 @@ impl AppState {
         storage_state::rerender_maps(self);
     }
 
-    /// Lists the drives again, keeping the ticks of drives still there (Go: `loadDrives`).
-    pub fn refresh_drives(&mut self) {
-        let was: std::collections::HashMap<String, bool> = self.drives.iter().map(|d| (d.path.clone(), d.selected)).collect();
-        self.drives = drives::list_drives();
-        for d in &mut self.drives {
-            if let Some(&sel) = was.get(&d.path) {
-                d.selected = sel;
+    pub fn start_drive_watch(&mut self) {
+        let Some(handle) = self.handle.clone() else { return };
+        if self.drive_watch.is_some() {
+            return;
+        }
+        match drives::watch(move |drives| handle.update(move |s, _| s.apply_drives(drives))) {
+            Ok(watch) => self.drive_watch = Some(watch),
+            Err(e) => {
+                eprintln!("Drive monitoring unavailable: {e}");
+                self.refresh_drives();
             }
+        }
+    }
+
+    pub fn refresh_drives(&mut self) {
+        if let Some(watch) = &self.drive_watch {
+            let _ = watch.try_send(());
+        } else {
+            storage_state::bg(self, "refresh-drives", drives::list_drives, Self::apply_drives);
+        }
+    }
+
+    pub(super) fn apply_drives(&mut self, mut drives: Vec<DriveInfo>) {
+        if self.shell.exiting {
+            return;
+        }
+        let mut removed: std::collections::HashMap<_, _> =
+            self.drives.iter().map(|d| (d.path.as_str(), d.selected)).collect();
+        for drive in &mut drives {
+            if let Some(selected) = removed.remove(drive.path.as_str()) {
+                drive.selected = selected;
+            }
+        }
+        let removed: Vec<_> = removed.into_keys().map(std::path::PathBuf::from).collect();
+        self.drives = drives;
+        if !removed.is_empty() {
+            super::explorer::drives_removed(self, &removed);
         }
     }
 

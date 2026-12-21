@@ -2,6 +2,8 @@
 //! administrator rights and restarting as administrator (`elevate_windows.go`).
 
 use serde::{Deserialize, Serialize};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::time::Duration;
 
 /// What kind of drive it is. Only fixed drives are ticked at first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +80,42 @@ pub fn list_drives() -> Vec<DriveInfo> {
     imp::list()
 }
 
+/// Serialize refreshes on one worker. The sender also serves as the lifetime
+/// of the watcher. Bursts of device notifications need only one pending read.
+pub fn watch(mut publish: impl FnMut(Vec<DriveInfo>) + Send + 'static) -> std::io::Result<SyncSender<()>> {
+    let (request, events) = mpsc::sync_channel(1);
+    std::thread::Builder::new().name("drive-watch".into()).spawn(move || {
+        let mut mounts = imp::mounts();
+        publish(list_drives());
+        let mut retry = false;
+        loop {
+            let delay = Duration::from_secs(if retry { 1 } else { 2 });
+            let requested = match events.recv_timeout(delay) {
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => false,
+                Ok(()) => {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let _ = events.try_recv();
+                    true
+                }
+            };
+            let current = imp::mounts();
+            let changed = current != mounts;
+            if !requested && !changed && !retry {
+                continue;
+            }
+            mounts = current;
+            // Windows can announce a drive letter before its media is readable.
+            retry = cfg!(windows) && (requested || changed);
+            let drives = list_drives();
+            if !drives.is_empty() {
+                publish(drives);
+            }
+        }
+    })?;
+    Ok(request)
+}
+
 /// Total and free bytes of the file system holding `path`, as `statfs` reports them.
 #[cfg(unix)]
 pub(crate) fn fs_space(path: &std::path::Path) -> Option<(u64, u64)> {
@@ -118,6 +156,11 @@ mod imp {
     const DRIVE_CDROM: u32 = 5;
     const DRIVE_RAMDISK: u32 = 6;
 
+    // Cheap fallback for missed broadcasts, including wake from sleep.
+    pub fn mounts() -> u32 {
+        unsafe { GetLogicalDrives() }
+    }
+
     fn from_wide(b: &[u16]) -> String {
         let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
         String::from_utf16_lossy(&b[..end])
@@ -126,7 +169,7 @@ mod imp {
     /// The drives that are ready to scan. Empty card readers and optical drives without a
     /// disc are left out.
     pub fn list() -> Vec<DriveInfo> {
-        let mask = unsafe { GetLogicalDrives() };
+        let mask = mounts();
         let mut drives = Vec::new();
         for i in 0..26u8 {
             if mask & (1 << i) == 0 {
@@ -259,6 +302,10 @@ mod linux {
 mod imp {
     use super::DriveInfo;
 
+    pub fn mounts() -> Option<Vec<u8>> {
+        std::fs::read("/proc/self/mountinfo").ok()
+    }
+
     pub fn list() -> Vec<DriveInfo> {
         let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
             return Vec::new();
@@ -305,6 +352,10 @@ mod mac {
 mod imp {
     use super::DriveInfo;
 
+    pub fn mounts() -> Vec<String> {
+        list().into_iter().map(|d| d.path).collect()
+    }
+
     fn c_str(b: &[libc::c_char]) -> String {
         let bytes: Vec<u8> = b.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -337,6 +388,8 @@ mod imp {
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod imp {
     use super::{DriveInfo, DriveKind};
+
+    pub fn mounts() {}
 
     pub fn list() -> Vec<DriveInfo> {
         vec![DriveInfo::new("/".into(), "System".into(), String::new(), DriveKind::Fixed, 0, 0)]
@@ -436,6 +489,21 @@ pub fn launch_elevated() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watcher_reads_initial_drives_and_coalesces_refresh_requests() {
+        let (tx, rx) = mpsc::channel();
+        let watch = watch(move |drives| { let _ = tx.send(drives); }).unwrap();
+        let first = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(!first.is_empty());
+        for _ in 0..10 {
+            let _ = watch.try_send(());
+        }
+        let refreshed = rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        assert!(refreshed.iter().any(|d| first.iter().any(|prev| prev.path == d.path)));
+        drop(watch);
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(2)), Err(RecvTimeoutError::Disconnected)));
+    }
 
     #[test]
     fn list_finds_the_system_drive() {

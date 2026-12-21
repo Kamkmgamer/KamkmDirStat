@@ -25,6 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetMenuDefaultItem, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
     WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW,
     WS_EX_TOOLWINDOW, WS_OVERLAPPED, ChangeWindowMessageFilterEx,
+    WM_DEVICECHANGE, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED,
 };
 use windows::core::PCWSTR;
 
@@ -257,6 +258,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     let show_msg = SHOW_MSG.load(Ordering::SeqCst);
     let taskbar = TASKBAR_CREATED.load(Ordering::SeqCst);
     match msg {
+        WM_DEVICECHANGE if matches!(wparam.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED) => {
+            with_app(|s, _| {
+                if s.drive_watch.is_some() {
+                    s.refresh_drives();
+                }
+            });
+            LRESULT(1)
+        }
         TRAY_MESSAGE => {
             match lparam.0 as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_app(),
