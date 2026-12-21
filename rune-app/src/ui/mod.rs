@@ -65,7 +65,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
     fps::sample(s, t);
     let revealed = reveal::poll(s, t, tx);
     s.update_sample_intervals();
-    storage_state::poll(s) | explorer::poll(s) | explorer::poll_transfers(s, tx) | s.poll_activity(tx) | s.poll_history(tx) | revealed
+    storage_state::poll(s) | explorer::poll(s) | explorer::poll_transfers(s, tx) | explorer::poll_media(s, tx) | s.poll_activity(tx) | s.poll_history(tx) | revealed
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -89,10 +89,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets, width: f32) -> El {
+    if explorer::player_fullscreen(s) {
+        return col().w_full().h_full().child(explorer::view(s, p, width));
+    }
     let mut main_row = row().w_full().grow(1.0).min_h(0.0);
     let compact_panel = s.settings.sidebar_open && s.machine_tab == state::MachineTab::Local
         && !matches!(s.active_tab, ViewTab::Storage | ViewTab::Explorer);
-    let sidebar = s.settings.sidebar_open && !compact_panel;
+    let sidebar = s.settings.sidebar_open && !compact_panel && !explorer::player_active(s);
     let panel_width = if width < 1000.0 { 244.0 } else { 296.0 };
     let content_width = if sidebar { width - panel_width - 1.0 } else { width };
     if sidebar {
@@ -114,7 +117,7 @@ fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets,
             .child(titlebar::view(s, p, insets, width, compact_panel))
             .child(h_div(p.border))
             .child(main_row);
-    if matches!(s.active_tab, ViewTab::Explorer | ViewTab::Storage) {
+    if matches!(s.active_tab, ViewTab::Explorer | ViewTab::Storage) && !explorer::player_active(s) {
         let browsing = s.active_tab == ViewTab::Explorer;
         let mut bar = row().key("statusbar").w_full().h(if browsing { 32.0 } else { 26.0 })
             .px(12.0).gap(8.0).center_y().fill(p.chrome)

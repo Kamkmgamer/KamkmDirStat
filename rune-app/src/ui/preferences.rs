@@ -170,7 +170,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
     let (title, subtitle) = match s.preferences.page {
         Page::General => ("General", "Choose how the app starts, renders and refreshes live data."),
         Page::Appearance => ("Appearance", "Choose a theme and arrange your Activity dashboard."),
-        Page::Explorer => ("Explorer", "Manage saved folders and keyboard shortcuts."),
+        Page::Explorer => ("Explorer", "Manage thumbnails, saved folders and keyboard shortcuts."),
         Page::Ssh => ("SSH", "Manage saved connections and enable SFTP file transfers."),
     };
     let head = row()
@@ -593,7 +593,16 @@ fn keycap(keys: &str, p: Palette) -> El {
 }
 
 fn explorer_page(s: &AppState, p: Palette, body: El, width: f32) -> El {
-    let mut body = body;
+    let thumbs = s.settings.thumbnails;
+    let mut body = body.child(card(p).child(setting(
+        "Media thumbnails",
+        "Preview local photos and video frames.",
+        toggle("settings-thumbnails", "Media thumbnails", thumbs, p).on_press(move |s: &mut AppState| {
+            explorer::set_thumbnails(s, !thumbs);
+            s.save_prefs();
+        }),
+        p,
+    )));
     let ctrl = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
     body = body.child(card(p).child(setting(
         "Remember folder views",

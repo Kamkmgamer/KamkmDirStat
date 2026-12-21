@@ -18,6 +18,7 @@ use std::{
     sync::Arc,
 };
 
+mod media;
 mod split;
 mod rename;
 mod watch;
@@ -27,6 +28,7 @@ mod actions;
 pub(super) fn poll_transfers(s: &mut AppState, tx: &mut Tx) -> bool {
     transfers::poll(s, tx) | actions::poll(&mut s.explorer, tx)
 }
+pub use media::{poll_media, setup};
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Tab {
@@ -152,6 +154,7 @@ pub struct Explorer {
     table_width: Cell<f32>,
     scroll: std::rc::Rc<Cell<rune::ScrollPos>>,
     wheel_steps: f32,
+    media: media::Media,
 }
 
 impl Explorer {
@@ -171,6 +174,11 @@ impl Explorer {
     pub(crate) fn shutdown(&mut self) {
         transfers::shutdown(self);
         self.watch = Default::default();
+        self.media.close();
+    }
+
+    pub(crate) fn close_media(&mut self) {
+        self.media.close();
     }
 
     fn tabs(&self) -> &Tabs {
@@ -204,6 +212,7 @@ impl Explorer {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.preview = None;
+        self.media.close();
         self.preview_seq += 1;
     }
 
@@ -388,6 +397,7 @@ fn load(state: &mut AppState, reset: bool) {
     let browser = &mut state.explorer;
     let path = browser.path().to_owned();
     browser.clear_selection();
+    browser.media.clear_thumbnails();
     browser.watch = Default::default();
     browser.generation += 1;
     let generation = browser.generation;
@@ -656,6 +666,12 @@ fn zoom_wheel(state: &mut AppState, event: rune::WheelEvent, tx: &mut Tx) -> boo
     true
 }
 
+pub fn set_thumbnails(state: &mut AppState, on: bool) {
+    state.settings.thumbnails = on;
+    state.explorer.media.clear_thumbnails();
+    state.explorer.revision += 1;
+}
+
 pub fn can_save_macro(state: &AppState) -> bool {
     let b = &state.explorer;
     state.active_tab == ViewTab::Explorer
@@ -740,6 +756,9 @@ fn activate(state: &mut AppState, index: usize) {
     if state.machine_tab == MachineTab::Remote {
         return storage::toast(state, "Use Download copy to save a temporary local copy.");
     }
+    if media::open(state, index) {
+        return;
+    }
     #[cfg(windows)]
     if open::file_ext(&path) == "lnk" {
         let generation = state.explorer.generation;
@@ -786,6 +805,10 @@ fn preview(state: &mut AppState) {
     let path = browser.full(index);
     if state.machine_tab == MachineTab::Remote {
         browser.preview = Some(path);
+        return;
+    }
+    if media::supports(browser.entry(index)) {
+        media::open(state, index);
         return;
     }
     let seq = browser.preview_seq;
@@ -1038,6 +1061,10 @@ fn edit_address(state: &mut AppState, tx: &mut Tx) {
 }
 
 pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.explorer.media.showing() {
+        // Never run hidden listing actions (e.g. Delete) behind the player.
+        return media::window_key(state, event, tx);
+    }
     let browser = &mut state.explorer;
     if browser.tabs().items.is_empty() || browser.target.map(|target| target.0) != Some(state.machine_tab) {
         return false;
@@ -1500,7 +1527,7 @@ fn address_bar(state: &AppState, palette: Palette, width: f32) -> El {
 fn drop_target(control: El, destination: PathBuf) -> El {
     control.on_drop_files(move |s: &mut AppState, files, _| {
         if s.active_tab == ViewTab::Explorer && s.machine_tab == MachineTab::Local
-            && !s.explorer.busy && s.explorer.prompt.is_none()
+            && !s.explorer.media.showing() && !s.explorer.busy && s.explorer.prompt.is_none()
             && !s.appearance_open && s.storage_ui.confirm.is_none()
         {
             transfers::enqueue(s, files.to_vec(), destination.clone(), false, None);
@@ -1645,6 +1672,9 @@ fn navigation(state: &AppState, palette: Palette, width: f32) -> El {
 }
 
 pub(super) fn view_controls(state: &AppState, p: Palette) -> El {
+    if state.explorer.media.showing() {
+        return el();
+    }
     let view = state.settings.explorer_view;
     let zoom = |label, key, icon: fn(f32, rune::Color) -> El, step| {
         let next = view.step(step);
@@ -1732,6 +1762,9 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
         } else if !local {
             items.push(("download", "Download copy".into()));
         } else {
+            if media::supports(entry) {
+                items.push(("external", "Open in default app".into()));
+            }
             if open::CAN_OPEN_WITH {
                 items.push(("with", "Open with…".into()));
             }
@@ -1871,12 +1904,12 @@ fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table
         .color(palette.text);
     if grid {
         return line
-        .child(if item.dir { icons::directory((height - 42.0).min(70.0)) } else { icons::document((height - 42.0).min(70.0), palette.text_muted) })
+            .child(media::icon(state, index, palette, table_width - 18.0, height - 42.0))
             .child(name.max_w((table_width - 16.0).max(20.0)));
     }
     let size = height - 6.0;
     line = line
-        .child(if item.dir { icons::directory(size) } else { icons::document(size, palette.text_muted) })
+        .child(media::icon(state, index, palette, size, size))
         .child(name.grow(1.0));
     let cell = |value: &str, width| text(value.to_owned()).w(width).truncate().font(fs((12.5 * (mode.zoom as f32 / 100.0).sqrt()).clamp(11.5, 14.0))).color(palette.text_muted);
     let meta = browser.row_meta(browser.order[index]);
@@ -1887,6 +1920,27 @@ fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table
         line = line.child(cell(&meta.kind, 132.0));
     }
     line.child(cell(&meta.size, 100.0))
+}
+
+#[cfg(feature = "profile-instance")]
+pub(crate) fn player_fixture(s: &mut AppState) {
+    if let Ok(path) = std::env::var("KAMKM_MEDIA_FIXTURE") {
+        let handle = s.handle.take();
+        browse_hit(s, &path, false);
+        s.handle = handle;
+        let name = Path::new(&path).file_name().and_then(|f| f.to_str());
+        if let Some(i) = (0..s.explorer.order.len()).find(|&i| Some(s.explorer.entry(i).name.as_ref()) == name) {
+            media::open(s, i);
+        }
+    }
+}
+
+pub(super) fn player_active(s: &AppState) -> bool {
+    s.active_tab == ViewTab::Explorer && s.explorer.media.player().is_some()
+}
+
+pub(super) fn player_fullscreen(s: &AppState) -> bool {
+    player_active(s) && s.explorer.media.immersive
 }
 
 pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
@@ -1900,6 +1954,9 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
     let mut body = col().grow(1.0).min_w(0.0).min_h(0.0).h_full();
     if browser.tabs().items.is_empty() || browser.target.map(|target| target.0) != Some(state.machine_tab) {
         return body;
+    }
+    if let Some(viewer) = media::viewer(state, palette, width) {
+        return body.child(viewer);
     }
     body = body
         .child(navigation(state, palette, width))
@@ -2012,6 +2069,13 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
                                 (generation, revision, line, columns, mode_key, width_key, palette_key, thumbs_key).hash(&mut h);
                                 for index in start..end {
                                     browser.selected.contains(&index).hash(&mut h);
+                                    if thumbs_key {
+                                        let entry_id = browser.order[index];
+                                        browser
+                                            .media
+                                            .video_thumb_ready(&browser.entries[entry_id], entry_id)
+                                            .hash(&mut h);
+                                    }
                                 }
                                 memo(format!("browse-line-{line}"), h.finish(), || {
                                     let mut group = row().w_full().h(height);
