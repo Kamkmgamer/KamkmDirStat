@@ -47,6 +47,93 @@ impl Renderer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ExplorerLayout {
+    List,
+    Grid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "StoredView")]
+pub struct ExplorerView {
+    pub layout: ExplorerLayout,
+    pub zoom: u16,
+}
+
+impl Default for ExplorerView {
+    fn default() -> Self {
+        Self { layout: ExplorerLayout::List, zoom: 100 }
+    }
+}
+
+impl ExplorerView {
+    const SIZES: [u16; 9] = [70, 85, 100, 115, 130, 150, 175, 200, 225];
+    const FIRST_GRID: usize = 3;
+
+    fn at(index: usize) -> Self {
+        let layout = if index < Self::FIRST_GRID { ExplorerLayout::List } else { ExplorerLayout::Grid };
+        Self { layout, zoom: Self::SIZES[index] }
+    }
+
+    pub fn switch_to(self, layout: ExplorerLayout) -> Self {
+        if layout == self.layout {
+            return self;
+        }
+        match layout {
+            ExplorerLayout::List => Self::default(),
+            ExplorerLayout::Grid => Self::at(Self::FIRST_GRID),
+        }
+    }
+
+    pub fn step(self, delta: i32) -> Self {
+        let current = Self::SIZES.iter().position(|&size| size == self.zoom).unwrap_or(2);
+        let next = current.saturating_add_signed(delta as isize).min(Self::SIZES.len() - 1);
+        if next == current {
+            return self;
+        }
+        Self::at(next)
+    }
+}
+
+// The same conversion applies to saved macros and the last open folder view.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredView {
+    Sized { layout: ExplorerLayout, zoom: u16 },
+    Legacy(String),
+}
+
+impl TryFrom<StoredView> for ExplorerView {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredView) -> Result<Self, Self::Error> {
+        use ExplorerLayout::*;
+        let (layout, zoom) = match stored {
+            StoredView::Sized { layout, zoom } => (layout, zoom),
+            StoredView::Legacy(name) => match name.as_str() {
+                "Details" => (List, 100),
+                "Compact" => (List, 70),
+                "Tiles" => (Grid, 100),
+                "Gallery" => (Grid, 175),
+                _ => return Err("unknown Explorer view"),
+            },
+        };
+        // Earlier versions allowed any size in either layout. Preserve the
+        // chosen layout at its closest supported size, including in macros.
+        let index = (0..Self::SIZES.len()).min_by_key(|&i| Self::SIZES[i].abs_diff(zoom)).unwrap();
+        Ok(Self::at(index).switch_to(layout))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplorerMacro {
+    pub path: String,
+    pub filter: String,
+    pub sort: crate::backend::explorer::Sort,
+    pub descending: bool,
+    pub view: ExplorerView,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChartSmoothing {
     Raw,
@@ -95,6 +182,10 @@ pub struct Settings {
     #[serde(default)]
     pub keep_scan_history: bool,
     #[serde(default)]
+    pub remember_folder_views: bool,
+    #[serde(default)]
+    pub folder_views: BTreeMap<String, ExplorerView>,
+    #[serde(default)]
     pub renderer: Renderer,
     #[serde(default = "default_activity_refresh")]
     pub activity_refresh_ms: u64,
@@ -102,6 +193,12 @@ pub struct Settings {
     pub history_refresh_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_refresh_ms: Option<(u64, u64)>,
+    #[serde(default)]
+    pub explorer_view: ExplorerView,
+    #[serde(default = "default_true")]
+    pub thumbnails: bool,
+    #[serde(default)]
+    pub explorer_macros: BTreeMap<u8, ExplorerMacro>,
     #[serde(default)]
     pub mode: AppearanceMode,
     #[serde(default = "default_theme_id")]
@@ -233,9 +330,14 @@ impl Default for Settings {
             close_to_tray: true,
             show_fps: false,
             keep_scan_history: false,
+            remember_folder_views: false,
+            folder_views: BTreeMap::new(),
             activity_refresh_ms: default_activity_refresh(),
             history_refresh_ms: default_history_refresh(),
             custom_refresh_ms: None,
+            explorer_view: ExplorerView::default(),
+            thumbnails: true,
+            explorer_macros: BTreeMap::new(),
             mode: AppearanceMode::System,
             theme: default_theme_id(),
             custom_themes: Vec::new(),
@@ -490,6 +592,48 @@ mod tests {
     }
 
     #[test]
+    fn zoom_crosses_the_layout_boundary_in_both_directions() {
+        let list = ExplorerView::default();
+        let grid = list.step(1);
+        assert_eq!(grid, ExplorerView { layout: ExplorerLayout::Grid, zoom: 115 });
+        assert_eq!(grid.step(-1), list);
+        assert_eq!(list.step(-2).step(8), grid.step(5));
+        assert_eq!(grid.step(5).step(-8), list.step(-2));
+        assert_eq!(list.step(i32::MAX).zoom, 225);
+        assert_eq!(grid.step(i32::MIN).zoom, 70);
+        for (old, expected) in [
+            (r#"{"layout":"List","zoom":150}"#, list),
+            (r#"{"layout":"Grid","zoom":85}"#, grid),
+        ] {
+            assert_eq!(serde_json::from_str::<ExplorerView>(old).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_folder_views_migrate_in_settings_and_macros() {
+        for (name, layout, zoom) in [
+            ("Compact", ExplorerLayout::List, 70),
+            ("Details", ExplorerLayout::List, 100),
+            ("Tiles", ExplorerLayout::Grid, 115),
+            ("Gallery", ExplorerLayout::Grid, 175),
+        ] {
+            let old = serde_json::json!({
+                "explorerView": name,
+                "explorerMacros": { "1": {
+                    "path": "sample", "filter": "", "sort": "Name", "descending": false, "view": name
+                }}
+            });
+            let settings = parse_settings(&serde_json::to_vec(&old).unwrap()).unwrap();
+            let expected = ExplorerView { layout, zoom };
+            assert_eq!(settings.explorer_view, expected);
+            assert_eq!(settings.explorer_macros[&1].view, expected);
+            let restored = parse_settings(&serde_json::to_vec(&settings).unwrap()).unwrap();
+            assert_eq!(restored.explorer_view, expected);
+            assert_eq!(restored.explorer_macros[&1].view, expected);
+        }
+    }
+
+    #[test]
     fn profiles_keep_existing_custom_intervals_across_restarts() {
         use PerformanceProfile::*;
         let mut s = parse_settings(br#"{"renderer":"Cpu","activityRefresh":1,"historyRefresh":2,"thumbnails":false}"#).unwrap();
@@ -503,6 +647,7 @@ mod tests {
         s.set_performance_profile(None);
         assert_eq!((s.activity_refresh_ms, s.history_refresh_ms), (1000, 2000));
         assert_eq!(s.renderer, Renderer::Cpu);
+        assert!(!s.thumbnails);
     }
 
     #[test]

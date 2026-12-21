@@ -47,7 +47,7 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Sort {
     #[default]
     Name,
