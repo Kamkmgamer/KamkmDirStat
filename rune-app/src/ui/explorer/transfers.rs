@@ -871,6 +871,9 @@ fn refresh(state: &mut AppState) {
         && state.explorer.target == Some((MachineTab::Local, true))
     {
         load(state, false);
+        if let Some(path) = state.explorer.pane.path.clone() {
+            super::split::open(state, path);
+        }
     }
 }
 
