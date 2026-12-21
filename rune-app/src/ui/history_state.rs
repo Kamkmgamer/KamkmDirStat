@@ -29,6 +29,7 @@ pub struct HistoryData {
     pub from_ms: i64,
     pub to_ms: i64,
     pub points: Vec<Point>,
+    pub has_gpu: bool,
     pub events: Vec<StoredEvent>,
     /// The oldest sample kept (Unix seconds), 0 when there are none.
     pub oldest: f64,
@@ -289,7 +290,7 @@ pub fn metric_value(m: HistoryMetric, p: &Point) -> Option<f64> {
     match m {
         HistoryMetric::Cpu => Some(p.cpu),
         HistoryMetric::Memory => Some(p.memory),
-        HistoryMetric::Gpu => p.gpu,
+        HistoryMetric::Gpu => p.gpu.filter(|v| v.is_finite()),
         HistoryMetric::Network => Some(p.rx),
     }
 }
@@ -299,7 +300,10 @@ pub fn metric_label(m: HistoryMetric, p: &Point) -> String {
     match m {
         HistoryMetric::Cpu => pct0(Some(p.cpu)),
         HistoryMetric::Memory => pct0(Some(p.memory)),
-        HistoryMetric::Gpu => pct0(p.gpu),
+        HistoryMetric::Gpu => match metric_value(m, p) {
+            Some(value) => pct0(Some(value)),
+            None => "Unavailable".into(),
+        },
         HistoryMetric::Network => format!("↓{} ↑{}", format_rate(p.rx), format_rate(p.tx)),
     }
 }
@@ -343,11 +347,10 @@ pub fn smooth(points: &[Point], get: impl Fn(&Point) -> Option<f64>, radius: f64
             if d > radius {
                 break;
             }
-            if let Some(u) = get(&points[j as usize]).filter(|u| u.is_finite()) {
-                let w = 1.0 - d / (radius + 1e-9);
-                sum += u * w;
-                weight += w;
-            }
+            let Some(u) = get(&points[j as usize]).filter(|u| u.is_finite()) else { break };
+            let w = 1.0 - d / (radius + 1e-9);
+            sum += u * w;
+            weight += w;
             j -= 1;
         }
         let mut j = i + 1;
@@ -356,11 +359,10 @@ pub fn smooth(points: &[Point], get: impl Fn(&Point) -> Option<f64>, radius: f64
             if d > radius {
                 break;
             }
-            if let Some(u) = get(&points[j]).filter(|u| u.is_finite()) {
-                let w = 1.0 - d / (radius + 1e-9);
-                sum += u * w;
-                weight += w;
-            }
+            let Some(u) = get(&points[j]).filter(|u| u.is_finite()) else { break };
+            let w = 1.0 - d / (radius + 1e-9);
+            sum += u * w;
+            weight += w;
             j += 1;
         }
         out[i] = Some(if weight > 0.0 { sum / weight } else { v });
@@ -469,14 +471,12 @@ pub fn readout_text(data: &HistoryData, ms: i64, alerts: &[SystemEvent]) -> Stri
         return format!("{when} · No resource sample");
     };
     let p = &data.points[i];
-    let gpu = if p.gpu.is_some() { pct0(p.gpu) } else { "no GPU data".into() };
-    let mut s = format!(
-        "{when} · CPU {} · Memory {} · GPU {gpu} · In {} · Out {}",
-        pct0(Some(p.cpu)),
-        pct0(Some(p.memory)),
-        format_rate(p.rx),
-        format_rate(p.tx)
-    );
+    let mut s = format!("{when} · CPU {} · Memory {}", pct0(Some(p.cpu)), pct0(Some(p.memory)));
+    if data.has_gpu {
+        let gpu = metric_value(HistoryMetric::Gpu, p).map_or_else(|| "unavailable".into(), |v| pct0(Some(v)));
+        s.push_str(&format!(" · GPU {gpu}"));
+    }
+    s.push_str(&format!(" · In {} · Out {}", format_rate(p.rx), format_rate(p.tx)));
     for e in alerts {
         s.push_str(" · ");
         s.push_str(&e.title);
@@ -689,8 +689,12 @@ impl AppState {
                 h.loading = false;
                 match result {
                     Ok(r) => {
+                        let has_gpu = r.points.iter().any(|p| metric_value(HistoryMetric::Gpu, p).is_some());
+                        if !has_gpu && s.history_metric == HistoryMetric::Gpu {
+                            s.history_metric = HistoryMetric::Cpu;
+                        }
                         let data = fit_domain(
-                            HistoryData { from_ms: from, to_ms: to, points: r.points, events: r.events, oldest: r.oldest },
+                            HistoryData { from_ms: from, to_ms: to, points: r.points, has_gpu, events: r.events, oldest: r.oldest },
                             custom,
                         );
                         if h.cursor.is_some_and(|c| c < data.from_ms || c > data.to_ms) {
@@ -816,6 +820,9 @@ impl AppState {
     }
 
     pub fn set_history_metric(&mut self, m: HistoryMetric) {
+        if m == HistoryMetric::Gpu && !self.hist.data.as_ref().is_some_and(|d| d.has_gpu) {
+            return;
+        }
         self.history_metric = m;
         self.settings.history_metric = metric_key(m).to_string();
         self.save_prefs();
@@ -981,6 +988,15 @@ impl AppState {
         if self.monitored_machines().iter().any(|m| m == key) { format!("{name} · monitoring") } else { name }
     }
 
+    /// A current monitoring explanation belongs only to the computer whose history is shown.
+    pub(super) fn live_gpu_note(&self, machine: &str) -> Option<&str> {
+        [&self.local, &self.remote].into_iter()
+            .filter(|ws| ws.monitor_running && ws.mon.machine == machine)
+            .filter_map(|ws| ws.monitor_sample.as_deref())
+            .find(|sample| !sample.gpu_note.trim().is_empty() && crate::backend::monitor::gpu_average(sample).is_none())
+            .map(|sample| sample.gpu_note.as_str())
+    }
+
     /// Looks for new alerts to pop up (Go: `announceMonitorEvents`).
     pub fn poll_event_popups(&mut self) {
         let store = self.history.clone();
@@ -1018,6 +1034,7 @@ impl AppState {
         let Some(data) = self.hist.data.as_mut() else { return false };
         if data.points.last().is_some_and(|p| p.time >= point.time) { return false; }
         data.to_ms = data.to_ms.max(at);
+        data.has_gpu |= metric_value(HistoryMetric::Gpu, &point).is_some();
         self.hist.chart_revision = self.hist.chart_revision.wrapping_add(1);
         data.points.push(point);
         true
@@ -1178,6 +1195,14 @@ mod tests {
         let s = smooth(&pts, |p| Some(p.cpu), 5.0, 15.0);
         assert!(s[0].unwrap() > 0.0 && s[1].unwrap() < 100.0);
         assert_eq!(s[2], Some(0.0));
+    }
+
+    #[test]
+    fn gpu_smoothing_leaves_gaps_between_known_readings() {
+        let mut pts = vec![pt(10.0, 0.0), pt(11.0, 0.0), pt(12.0, 0.0)];
+        pts[0].gpu = Some(0.0);
+        pts[2].gpu = Some(80.0);
+        assert_eq!(smooth(&pts, |p| p.gpu, 5.0, 15.0), [Some(0.0), None, Some(80.0)]);
     }
 
     #[test]
