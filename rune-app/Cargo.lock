@@ -2195,6 +2195,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sysinfo",
+ "tempfile",
  "tokio",
  "trash",
  "windows 0.61.3",

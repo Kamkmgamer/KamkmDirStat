@@ -16,6 +16,10 @@ On Linux and macOS the local choice is called **This computer** and **This Mac**
 
 ### This PC
 
+After a local scan, open **Storage → Insights**. **Scan timeline** compares files by path and size across up to eight scans of the same folders. A rename appears as a removal and an addition. Changes that preserve the file size are invisible to this comparison. The default history lasts until you quit. Enable **Settings → General → Keep scan history after quitting** to retain paths and sizes for future scans on this computer. Turning the setting off leaves previous saved scans intact.
+
+**Exact duplicates** reads candidate files and verifies their contents byte for byte. The estimate accounts for hard links and reports logical bytes. Review the files before deciding what to keep. This check leaves files in place.
+
 Choose **This PC**, then under **Open** choose the disk usage scan, the live activity monitor, or both. Tick one, some or all drives, or enter one folder to scan instead. Fixed drives are ticked at first; removable, network and optical drives are not. Nothing leaves the computer. Scanning or monitoring this PC happens beside anything already running on a server.
 
 Local sizes are file sizes, as in Explorer. Junctions, symbolic links and volumes mounted in a folder are not followed, so nothing is counted twice through them.
