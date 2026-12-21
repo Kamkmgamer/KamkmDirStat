@@ -19,6 +19,7 @@ pub enum Page {
     Appearance,
     Explorer,
     Ssh,
+    Shortcuts,
     Updates,
 }
 
@@ -249,6 +250,7 @@ fn navigation(s: &AppState, p: Palette, wide: bool) -> El {
         (Page::Appearance, icons::sun),
         (Page::Explorer, icons::folder),
         (Page::Ssh, icons::server),
+        (Page::Shortcuts, icons::layout),
         (Page::Updates, icons::download),
     ] {
         let active = page == s.preferences.page;
@@ -274,6 +276,7 @@ fn navigation(s: &AppState, p: Palette, wide: bool) -> El {
                     if draft {
                         s.after_theme_change();
                     }
+                    s.commands.recording = None;
                     s.preferences.page = page;
                     tx.instant();
                 }
@@ -296,6 +299,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
         Page::Appearance => ("Appearance", "Choose a theme and arrange your Activity dashboard."),
         Page::Explorer => ("Explorer", "Manage thumbnails, saved folders and keyboard shortcuts."),
         Page::Ssh => ("SSH", "Manage saved connections and enable SFTP file transfers."),
+        Page::Shortcuts => ("Shortcuts", "Choose a command and press a new shortcut. Press Escape to cancel."),
         Page::Updates => ("Updates", "Manage stable releases of KamkmDirStat."),
     };
     let head = row()
@@ -1008,6 +1012,7 @@ fn page(s: &AppState, p: Palette, width: f32) -> El {
         Page::General => general(s, p, body, width),
         Page::Explorer => explorer_page(s, p, body, width),
         Page::Ssh => ssh_page(s, p, body),
+        Page::Shortcuts => super::commands::bindings(s, p, card(p)),
         Page::Updates => update_page(s, p, card(p)),
     }
 }

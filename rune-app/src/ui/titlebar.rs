@@ -33,7 +33,7 @@ fn nav_tab(label: &str, tab: ViewTab, active: bool, shortcut: &str, icon: El, p:
         .key(key)
         .role("tab")
         .label(label)
-        .help(format!("{label} ({shortcut})"))
+        .help(shortcut.to_owned())
         .on_key(move |s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             if ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.shift {
                 return false;
@@ -67,26 +67,23 @@ fn nav_tab(label: &str, tab: ViewTab, active: bool, shortcut: &str, icon: El, p:
         )
 }
 
-/// "Ctrl+1", or "⌘1" on macOS.
-fn shortcut(n: char) -> String {
-    if cfg!(target_os = "macos") { format!("⌘{n}") } else { format!("Ctrl+{n}") }
-}
 
 pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_panel: bool) -> El {
     let available = width - insets.leading - insets.trailing - if compact_panel { 258.0 } else { 0.0 };
-    let compact = available < if s.workflow.running { 730.0 } else { 690.0 };
+    let compact = available < if s.workflow.running { 762.0 } else { 722.0 };
     let mut tabs = row().gap(2.0).center_y();
     for (tab, label) in TABS {
         let active = s.active_tab == tab;
         let ink = if active { p.accent_text } else { p.text_muted };
-        let (number, icon) = match tab {
-            ViewTab::Explorer => ('5', icons::folder(15.0, ink)),
-            ViewTab::Activity => ('2', icons::pulse(15.0, ink)),
-            ViewTab::Storage => ('1', icons::drive(15.0, ink)),
-            ViewTab::History => ('3', icons::history(15.0, ink)),
-            ViewTab::Events => ('4', icons::alert(15.0, ink)),
+        let icon = match tab {
+            ViewTab::Explorer => icons::folder(15.0, ink),
+            ViewTab::Activity => icons::pulse(15.0, ink),
+            ViewTab::Storage => icons::drive(15.0, ink),
+            ViewTab::History => icons::history(15.0, ink),
+            ViewTab::Events => icons::alert(15.0, ink),
         };
-        tabs = tabs.child(nav_tab(label, tab, active, &shortcut(number), icon, p, compact));
+        let hint = super::commands::hint(s, &label.to_ascii_lowercase());
+        tabs = tabs.child(nav_tab(label, tab, active, &hint, icon, p, compact));
     }
 
     let theme_btn = row()
@@ -168,6 +165,9 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_
                 .gap(2.0)
                 .pr(if insets.trailing > 0.0 { 6.0 } else { 10.0 })
                 .center_y()
+                .child(super::tool("Find a command", icons::search(16.0, p.text_muted), p)
+                    .key("commands-open").help(super::commands::hint(s, "palette"))
+                    .on_press_tx(super::commands::open))
                 .child(theme_btn)
                 .child(side_btn),
         );

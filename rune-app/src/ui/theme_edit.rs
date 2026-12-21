@@ -110,6 +110,7 @@ impl AppState {
     }
 
     pub fn close_appearance(&mut self) {
+        self.commands.recording = None;
         let draft = self.theme_pane != ThemePane::None;
         self.close_theme_panes();
         self.appearance_open = false;

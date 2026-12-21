@@ -418,6 +418,9 @@ fn build_app() -> App<AppState> {
         .on_close_request(shell::on_close_request)
         .on_quit(|s, _| shell::shutdown(s))
         .on_key_capture(|s, ev, tx| {
+            if let Some(used) = ui::commands::capture(s, ev, tx) {
+                return used;
+            }
             ui::server_view::on_key_capture(s, ev, tx) || ui::shortcuts::on_key_capture(s, ev, tx) || ui::shortcuts_storage::on_key_capture(s, ev, tx)
         })
 }

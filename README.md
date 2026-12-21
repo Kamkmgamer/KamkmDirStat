@@ -143,6 +143,8 @@ Every action asks for confirmation. On servers, init, kernel threads and the pro
 
 Select the sliders in the title bar or press **Ctrl+,** (⌘, on macOS).
 
+Press **Ctrl+K** to find an app command. Type part of its name, use the arrow keys to choose a result and press **Enter**. Change app shortcuts in **Settings → Shortcuts**. Clipboard, editing and Explorer shortcuts are reserved.
+
 **General → Restore local session** reopens local folders and filters after quitting. It is off by default. On Windows, turn off **Close to system tray** to quit when you close the window. **Frame rate** displays the most recent active presentation rate on supported renderers. It uses compositor timestamps and leaves the app idle when the view is still.
 
 **General** controls startup at sign-in, the renderer and refresh intervals. Startup is per user and off until enabled. macOS login registration requires a packaged app on macOS 13 or newer. **Balanced** is the default performance profile. The profiles adjust how often Activity and live History refresh. The renderer, background recording and alerts have independent settings.

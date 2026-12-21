@@ -118,6 +118,9 @@ pub fn receive() -> Option<Session> {
 }
 
 pub(super) fn blocked(s: &AppState) -> Option<&'static str> {
+    if s.commands.open {
+        return Some("Close the command palette to continue.");
+    }
     if s.shell.hidden || s.shell.exiting {
         return Some("The window is in the background.");
     }

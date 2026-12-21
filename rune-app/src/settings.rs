@@ -188,6 +188,8 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
+    pub keybindings: BTreeMap<String, String>,
+    #[serde(default)]
     pub show_fps: bool,
     #[serde(default)]
     pub keep_scan_history: bool,
@@ -341,6 +343,7 @@ impl Default for Settings {
             chart_smoothing: ChartSmoothing::default(),
             restore_session: false,
             close_to_tray: true,
+            keybindings: BTreeMap::new(),
             show_fps: false,
             keep_scan_history: false,
             remember_folder_views: false,

@@ -193,6 +193,10 @@ impl Explorer {
         self.media.close();
     }
 
+    pub(crate) fn media_showing(&self) -> bool {
+        self.media.showing()
+    }
+
     fn tabs(&self) -> &Tabs {
         if matches!(self.target, Some((MachineTab::Remote, _))) {
             &self.remote
@@ -1540,7 +1544,7 @@ fn drop_target(control: El, destination: PathBuf) -> El {
     control.on_drop_files(move |s: &mut AppState, files, _| {
         if s.active_tab == ViewTab::Explorer && s.machine_tab == MachineTab::Local
             && !s.explorer.media.showing() && !s.explorer.busy && s.explorer.prompt.is_none()
-            && !s.appearance_open && s.storage_ui.confirm.is_none()
+            && !s.commands.open && !s.appearance_open && s.storage_ui.confirm.is_none()
         {
             transfers::enqueue(s, files.to_vec(), destination.clone(), false, None);
         }
