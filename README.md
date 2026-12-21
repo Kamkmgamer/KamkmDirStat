@@ -30,6 +30,8 @@ Without administrator rights, for folders rather than whole drives, and for othe
 
 ### SSH server
 
+Use **Settings → SSH** to manage saved connection details and scan preferences. In the connection form, type a profile name or hostname and press **Tab** to accept the suggestion, or pick a profile from the dropdown. Choose **Connect** to use it. Activity shows the saved profile name. Hover over it to see the address. If no profile can be identified, Activity shows the address directly. Profiles exclude passwords, passphrases and private key paths.
+
 Choose **SSH server**. Enter an SSH config alias or hostname and an absolute remote path. Leave the username and port blank to use the values from your SSH config. The default authentication mode uses keys loaded in the SSH agent and unencrypted `IdentityFile` keys from your config. You can also choose password or a specific private key with its passphrase.
 
 Connecting does not stop this PC's monitor and does not discard its scan. Each machine keeps its own monitor, its own history, its own scan and its own folder; switching tabs brings the other one back as it was.

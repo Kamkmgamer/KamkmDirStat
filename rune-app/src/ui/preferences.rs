@@ -1,6 +1,7 @@
 //! The settings pages share the existing theme editor and modal keyboard handling.
 use super::{
     fs, fs_medium, h_div, icons,
+    server_state::profiles,
     state::{AppState, ViewTab},
     storage_state,
 };
@@ -15,6 +16,7 @@ pub enum Page {
     General,
     #[default]
     Appearance,
+    Ssh,
 }
 
 #[derive(Default)]
@@ -31,6 +33,12 @@ pub fn open(s: &mut AppState) {
     s.appearance_open = true;
     s.preferences.error = None;
     login(s, None);
+}
+
+pub(super) fn open_ssh(s: &mut AppState) {
+    s.preferences.page = Page::Ssh;
+    s.appearance_open = true;
+    profiles::cancel(s);
 }
 
 fn login(s: &mut AppState, change: Option<bool>) {
@@ -115,10 +123,11 @@ fn navigation(s: &AppState, p: Palette, wide: bool) -> El {
     for (page, icon) in [
         (Page::General, icons::settings as fn(f32, rune::Color) -> El),
         (Page::Appearance, icons::sun),
+        (Page::Ssh, icons::server),
     ] {
         let active = page == s.preferences.page;
         let ink = if active { p.accent_text } else { p.text };
-        let name = format!("{page:?}");
+        let name = if page == Page::Ssh { "SSH".to_owned() } else { format!("{page:?}") };
         let mut item = row()
             .key(format!("settings-{name}"))
             .role("button")
@@ -159,6 +168,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
     let (title, subtitle) = match s.preferences.page {
         Page::General => ("General", "Choose how the app starts, renders and refreshes live data."),
         Page::Appearance => ("Appearance", "Choose a theme and arrange your Activity dashboard."),
+        Page::Ssh => ("SSH", "Manage saved connections."),
     };
     let head = row()
         .w_full()
@@ -172,6 +182,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
             super::tool("Back to app (Esc)", icons::back(18.0, p.text), p)
                 .key("appearance-close")
                 .on_press_tx(|s: &mut AppState, tx| {
+                    profiles::cancel(s);
                     s.close_appearance();
                     tx.instant();
                 }),
@@ -231,6 +242,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32, left: f32) -> El {
                 s.close_theme_panes();
                 s.after_theme_change();
             } else {
+                profiles::cancel(s);
                 s.close_appearance();
             }
             tx.instant();
@@ -566,6 +578,51 @@ pub fn customize(s: &AppState, p: Palette) -> El {
     )
 }
 
+fn ssh_page(s: &AppState, p: Palette, body: El) -> El {
+    let profiles = &s.server.profiles;
+    let profile_card = if let Some(draft) = &profiles.draft {
+        card(p).child(super::server_view::profile_editor(s, draft, p))
+    } else {
+        let mut list = card(p);
+        match profiles.saved() {
+            Ok(saved) => {
+                list = list.child(row().w_full().center_y().justify_between()
+                    .child(section("Saved profiles", p))
+                    .child(control("ssh-profile-add", "Add profile", true, p).on_press_tx(|s: &mut AppState, tx| {
+                        profiles::begin(s, None);
+                        tx.focus("ssh-profile-name", true);
+                    })));
+                if saved.is_empty() {
+                    list = list.child(text("No saved profiles yet.").font(fs(12.5)).color(p.text_muted));
+                }
+                for profile in saved {
+                    let name = profile.name.clone();
+                    let details = format!("{} · {}", profile.name, profile.endpoint());
+                    list = list.child(h_div(p.border)).child(
+                        row().w_full().gap(12.0).center_y()
+                            .child(text(details).font(fs(13.0)).color(p.text).grow(1.0).min_w(0.0).truncate())
+                            .child(control(&format!("ssh-profile-edit-{name}"), "Edit", false, p)
+                                .label(format!("Edit {name}"))
+                                .on_press_tx(move |s: &mut AppState, tx| {
+                                    profiles::begin(s, Some(&name));
+                                    tx.focus("ssh-profile-name", true);
+                                })),
+                    );
+                }
+            }
+            Err(error) => {
+                list = list.child(section("Saved profiles", p)).child(
+                    text(format!("Could not load SSH profiles. {error}"))
+                        .role("status").font(fs(12.5)).color(p.error_fg).w_full().wrap(),
+                );
+            }
+        }
+        list
+    };
+
+    body.child(profile_card)
+}
+
 fn page(s: &AppState, p: Palette, width: f32) -> El {
     let body = col().w_full().gap(16.0);
     match s.preferences.page {
@@ -574,5 +631,6 @@ fn page(s: &AppState, p: Palette, width: f32) -> El {
             .border(1.0, p.border)
             .radius(10.0),
         Page::General => general(s, p, body, width),
+        Page::Ssh => ssh_page(s, p, body),
     }
 }

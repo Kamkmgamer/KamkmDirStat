@@ -767,10 +767,29 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
         })
     });
 
-    let mut heading = col().grow(1.0).min_w(0.0).gap(2.0).child(text(title).font(fs_bold(16.0)).color(p.text).truncate()).child(
-        text(sub).key("act-sub").font(fs(12.0)).color(p.text_muted).truncate(),
-    );
-    if hello.is_some() || local {
+    let mut identity = row().w_full().min_w(0.0).center_y().gap(9.0);
+    let name = if local {
+        let badge = row().key("act-source").gap(5.0).center_y().px(7.0).h(21.0).radius(6.0)
+            .fill(if ws.monitor_running { p.accent_surface } else { p.surface_raised })
+            .child(el().size(6.0, 6.0).radius(3.0).fill(if ws.monitor_running { p.success } else { p.text_faint }))
+            .child(text(if ws.monitor_running { "This PC · Live" } else { "This PC · Stopped" })
+                .font(fs_medium(11.5)).color(if ws.monitor_running { p.accent_text } else { p.text_muted }));
+        identity = identity.child(badge);
+        title.as_str()
+    } else if s.server.connecting || (!s.server.connected && mon.machine.is_empty()) {
+        title.as_str()
+    } else {
+        s.server.profiles.monitor_name(mon.machine.as_str()).unwrap_or(&title)
+    };
+    let help = if !local && hello.is_some() {
+        let (role, detail) = privilege_info(hello);
+        format!("{title}\n{role} · {detail}")
+    } else {
+        title.clone()
+    };
+    identity = identity.child(text(name.to_owned()).key("act-title").help(help)
+        .font(fs_bold(16.0)).color(p.text).min_w(0.0).truncate());
+    if local && content_width >= 540.0 {
         // What this account may do on the machine shown, in plain words.
         let (label, detail) = if hello.is_some() {
             privilege_info(hello)
@@ -783,8 +802,10 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
                 ..Default::default()
             }))
         };
-        heading = heading.child(text(label).help(detail).key("act-privilege").font(fs(11.5)).color(p.text_muted).truncate());
+        identity = identity.child(text(label).help(detail).key("act-privilege").font(fs(11.5)).color(p.text_muted).truncate());
     }
+    let heading = col().grow(1.0).min_w(0.0).gap(4.0).child(identity)
+        .child(text(sub).key("act-sub").font(fs(12.0)).color(p.text_muted).truncate());
     let head = row().w_full().px(16.0).pt(14.0).pb(6.0).gap(10.0).center_y().child(heading).child(actions);
 
     let mut content = col().w_full().px(16.0).py(10.0).gap(12.0);
