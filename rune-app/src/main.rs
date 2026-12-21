@@ -75,6 +75,26 @@ fn demo_resize(s: &mut AppState) {
     });
 }
 
+/// A full minute at 10 Hz, with a burst of load and noisy per-core readings.
+fn demo_fast_activity(s: &mut AppState) {
+    demo_scene(s, ViewTab::Activity);
+    let Some(sample) = s.local.monitor_sample.as_mut() else { return };
+    let sample = std::sync::Arc::make_mut(sample);
+    let end = sample.timestamp_ms;
+    s.local.monitor_ring = Default::default();
+    for tick in 0..=600 {
+        sample.timestamp_ms = end - (600 - tick) * 100;
+        for (core, value) in sample.per_core.iter_mut().enumerate() {
+            let phase = tick as f32 * 0.04 + core as f32 * 0.5;
+            let load = if (240..310).contains(&tick) { 65.0 } else { 20.0 };
+            let noise = ((tick * 71 + core as i64 * 17) % 97) as f32 - 48.0;
+            *value = (load + 15.0 * phase.sin() + noise).clamp(0.0, 100.0);
+        }
+        sample.cpu_pct = sample.per_core.iter().sum::<f32>() / sample.per_core.len() as f32;
+        ui::activity_state::push_ring(&mut s.local.monitor_ring, sample);
+    }
+}
+
 /// Asks to force-end another account's process on a Linux server where sudo needs a password.
 fn demo_confirm(s: &mut AppState) {
     if let Some(h) = s.local.mon.hello.as_mut() {
@@ -181,6 +201,7 @@ fn build_app() -> App<AppState> {
                 ui::explorer::demo(state);
             }),
             ("activity", |s| demo_scene(s, ViewTab::Activity)),
+            ("activity-fast", demo_fast_activity),
             ("activity-mono", |s| {
                 s.settings.theme = "mono".into();
                 s.settings.mode = AppearanceMode::Dark;
@@ -389,7 +410,42 @@ fn main() {
     if windowed && !shell::claim_single_instance(backend::drives::was_restarted()) {
         return;
     }
-    let app = build_app();
+    let app = build_app().on_frame_presented(|frame| ui::fps::record_presented(frame.presented_at()));
+    // Opt-in timings for profiling a real desktop window. Presentation callbacks
+    // are available only when the compositor can report actual scanout times.
+    #[cfg(feature = "profile-instance")]
+    let app = if windowed && std::env::var_os("KAMKM_FRAME_TIMINGS").is_some() {
+        let mut previous = None;
+        // Avoid blocking the render thread on a slow console or redirected pipe.
+        let (frames, log) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in log { eprintln!("{line}"); }
+        });
+        let encoded = frames.clone();
+        app.on_frame_encoded(move |f| {
+            if let (Some(update), Some(encode)) = (f.update_ms(), f.encode_ms()) {
+                let present = f
+                    .present_returned()
+                    .map(|p| p.saturating_duration_since(f.at()).as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                let cache = f.cache_counts().unwrap_or_default();
+                let _ = encoded.send(format!(
+                    "frame {} cpu_ms {:.3} update_ms {:.3} encode_ms {:.3} present_ms {:.3} memo {}/{} paint {}/{} refresh_hz {:?}",
+                    f.seq(), update + encode, update, encode, present, cache.memo_hits,
+                    cache.memo_misses, cache.paint_hits, cache.paint_misses, f.refresh_hz()
+                ));
+            }
+        }).on_frame_presented(move |p| {
+            ui::fps::record_presented(p.presented_at());
+            if let Some(at) = p.presented_at() {
+                if let Some(last) = previous.replace(at) {
+                    let _ = frames.send(format!("frame {} present_gap_ms {:.3}", p.seq(), at.saturating_duration_since(last).as_secs_f64() * 1000.0));
+                }
+            } else {
+                let _ = frames.send(format!("frame {} dropped", p.seq()));
+            }
+        })
+    } else { app };
     let handle = app.handle();
     if windowed {
         shell::start(handle.clone());
@@ -446,6 +502,28 @@ mod tests {
     }
 
     #[test]
+    fn performance_profiles_switch_live_and_restore_custom_rates() {
+        use settings::PerformanceProfile::*;
+        let mut rt = storage_runtime();
+        tap(&mut rt, "btn-appearance");
+        assert_eq!(rt.state.settings.performance_profile(), Some(Balanced));
+        assert!(rt.find("profile-Custom").is_none());
+        tap(&mut rt, "profile-Performance");
+        assert_eq!(rt.state.settings.performance_profile(), Some(Performance));
+        tap(&mut rt, "history-2 s");
+        assert_eq!(rt.state.settings.performance_profile(), None);
+        tap(&mut rt, "profile-Power saver");
+        assert_eq!(rt.state.settings.performance_profile(), Some(PowerSaver));
+        tap(&mut rt, "profile-Balanced");
+        assert_eq!(rt.state.settings.performance_profile(), Some(Balanced));
+        tap(&mut rt, "profile-Custom");
+        let s = &rt.state.settings;
+        assert_eq!((s.activity_refresh_ms, s.history_refresh_ms), (100, 2000));
+        assert_eq!(s.renderer, settings::Renderer::Auto);
+        assert!(rt.find("restart-now").is_none());
+    }
+
+    #[test]
     fn settings_controls_change_preferences_and_switch_pages() {
         let mut rt = storage_runtime();
         tap(&mut rt, "btn-appearance");
@@ -457,8 +535,16 @@ mod tests {
         assert_eq!(rt.state.settings.renderer.startup(), rune::CpuFirst::Off);
         tap(&mut rt, "renderer-CPU");
         assert_eq!(rt.state.settings.renderer.startup(), rune::CpuFirst::Only);
+        tap(&mut rt, "activity-0.1 s");
+        tap(&mut rt, "history-0.1 s");
+        assert_eq!((rt.state.settings.activity_refresh_ms, rt.state.settings.history_refresh_ms), (100,100));
+        tap(&mut rt, "activity-5 s");
+        tap(&mut rt, "history-10 s");
+        assert_eq!((rt.state.settings.activity_refresh_ms, rt.state.settings.history_refresh_ms), (5000, 10000));
         let bytes = serde_json::to_vec(&rt.state.settings).unwrap();
         let saved = settings::parse_settings(&bytes).unwrap();
+        assert_eq!(saved.activity_refresh_ms, 5000);
+        assert_eq!(saved.history_refresh_ms, 10000);
         assert_eq!(saved.renderer, settings::Renderer::Cpu);
     }
 

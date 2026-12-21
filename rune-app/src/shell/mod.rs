@@ -144,6 +144,7 @@ pub fn tray_icon_shown() -> bool {
 pub fn on_close_request(s: &mut AppState, _tx: &mut rune::Tx) -> rune::CloseResponse {
     match close_action(&mut s.shell, s.settings.close_to_tray && tray_icon_shown()) {
         CloseAction::Hide { notice } => {
+            s.update_sample_intervals();
             if let Some(h) = &s.handle {
                 h.hide();
             }
@@ -160,6 +161,7 @@ pub fn on_close_request(s: &mut AppState, _tx: &mut rune::Tx) -> rune::CloseResp
 /// Brings the window back and to the front (tray icon, Open, a second launch).
 pub fn show_window(s: &mut AppState) {
     shown(&mut s.shell);
+    s.update_sample_intervals();
     if let Some(h) = &s.handle {
         h.show();
         h.focus();

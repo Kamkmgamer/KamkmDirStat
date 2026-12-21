@@ -514,9 +514,19 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     {
         let (stop, cancel, actions, abort) = (stop.clone(), ctx.cancel.clone(), ctx.actions.clone(), abort.clone());
+        let sample_ms = ctx.sample_ms.clone();
         let mut writer = writer;
         let _ = std::thread::Builder::new().name("monitor-write".into()).spawn(move || {
+            let mut sent = 1000;
             while !stop.load(Ordering::SeqCst) && !cancel.is_cancelled() {
+                let ms = sample_ms.load(Ordering::Relaxed);
+                if ms != sent {
+                    if writeln!(writer, "{{\"type\":\"interval\",\"ms\":{ms}}}").and_then(|_| writer.flush()).is_err() {
+                        abort();
+                        return;
+                    }
+                    sent = ms;
+                }
                 if let Some(a) = actions.recv_timeout(tick) {
                     let line = encode_request(&a);
                     drop(a);

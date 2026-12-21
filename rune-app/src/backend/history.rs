@@ -23,7 +23,7 @@
 // Parts of this API are wired into the UI in a later round.
 #![allow(dead_code)]
 
-use crate::backend::monitor::MonitorSample;
+use crate::backend::monitor::{MonitorSample, gpu_average};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -750,22 +750,21 @@ impl HistoryStore {
         let _ = self.run_loaded(&machine, &mut guard, |h| h.record(&sample));
     }
 
-    fn sample_from_monitor(&self, machine: &str, s: &MonitorSample) -> HistorySample {
+    pub(crate) fn live_point(s: &MonitorSample) -> Point {
         let memory = if s.mem_total > 0 { 100.0 * s.mem_used as f64 / s.mem_total as f64 } else { 0.0 };
-        let gpu = if s.gpus.is_empty() {
-            None
-        } else {
-            Some(s.gpus.iter().map(|g| g.util_pct as f64).sum::<f64>() / s.gpus.len() as f64)
-        };
-        let point = Point {
+        Point {
             time: ms_to_secs(s.timestamp_ms),
             cpu: s.cpu_pct as f64,
             memory,
-            gpu,
+            gpu: gpu_average(s).map(f64::from),
             rx: s.net_rx_bps,
             tx: s.net_tx_bps,
             ..Default::default()
-        };
+        }
+    }
+
+    fn sample_from_monitor(&self, machine: &str, s: &MonitorSample) -> HistorySample {
+        let point = Self::live_point(s);
         // Paths are looked up only for this computer's real processes, once per process.
         let resolve = machine == LOCAL && self.dir.is_some();
         let mut inner = if resolve { Some(lock(&self.inner)) } else { None };
@@ -1082,17 +1081,26 @@ mod tests {
     fn point_from_monitor_sample() {
         let store = HistoryStore::memory();
         let mut s = monitor_sample(now_ms() - 1000, 20.0);
-        s.gpus = vec![GpuSample { util_pct: 40.0, ..Default::default() }, GpuSample { util_pct: 60.0, ..Default::default() }];
+        s.gpus = vec![
+            GpuSample::new("NVIDIA", "Adapter A", Some(40.0), None, None, None, None),
+            GpuSample::new("AMD", "Adapter B", Some(60.0), None, None, None, None),
+            GpuSample::new("Intel", "Adapter C", None, Some(1024.0), None, None, None),
+        ];
         store.record(LOCAL, &s);
         let pts = store.points_for(LOCAL, 60);
         assert_eq!(pts.len(), 1);
         let p = &pts[0];
         assert_eq!((p.cpu_pct, p.mem_pct, p.net_rx_bps, p.net_tx_bps), (20.0, 40.0, 10.0, 2.0));
-        assert_eq!(p.gpu, Some(50.0), "GPU use is the average of the adapters, as in Go");
-        store.record(LOCAL, &monitor_sample(now_ms(), 5.0));
+        assert_eq!(p.gpu, Some(50.0), "GPU use averages the adapters reporting utilization");
+        s.timestamp_ms += 500;
+        s.gpus[0].util = Some(0.0);
+        s.gpus[1].util = None;
+        store.record(LOCAL, &s);
+        s.timestamp_ms += 500;
+        s.gpus[0].util = None;
+        store.record(LOCAL, &s);
         let gpu = store.points(LOCAL, Metric::Gpu, TimeRange::last(60), 0);
-        assert_eq!(gpu.len(), 2);
-        assert_eq!(gpu[1].value, None, "GPU should be absent when no adapter reports use");
+        assert_eq!(gpu.iter().map(|p| p.value).collect::<Vec<_>>(), [Some(50.0), Some(0.0), None]);
     }
 
     /// Go's TestHistoryPerMachine: each computer keeps its own history and file, a server's

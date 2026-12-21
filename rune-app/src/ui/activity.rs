@@ -6,25 +6,28 @@
 //! In edit mode (the layout button) sections are dragged to move, resized from any edge or
 //! corner, hidden and shown again; see `activity_layout` for how the others adjust.
 
-use crate::backend::monitor::{MonitorSample, ProcessSample, SPARK_LEN};
-use crate::format::{format_bytes, format_count, format_duration, format_rate};
+use crate::backend::monitor::{MonitorHistoryRing, MonitorSample, SPARK_LEN, SPARK_WINDOW_MS, gpu_average};
+use crate::format::{format_bytes, format_count, format_duration, format_rate, process_line};
 use crate::theme::{Palette, with_alpha};
 use crate::ui::activity_layout::{
     self as dl, DASH_GAP, DASH_MAX_ROWS, DASH_ROW, DashState, Engine, NARROW_WIDTH, Pos, Rect, Sizes, Sz,
 };
 use crate::ui::activity_state::{
-    NoticeKind, can_end, can_free_cache, end_reason, gpu_average, on_windows, press_sort, privilege_info, privilege_of,
-    sorted_processes,
+    NoticeKind, can_end, can_free_cache, end_reason, on_windows, press_sort, privilege_info, privilege_of,
+    sorted_process_indices,
 };
 use crate::ui::icons;
 use crate::ui::state::{AppState, MachineTab, ProcSortCol};
 use crate::ui::{fs, fs_bold, fs_medium, h_div};
 use rune::{
     Color, Cursor, Drag, El, GrowthSpec, Key, LineCap, Phase, ScrollSpec, Shape, ShapeGradient, Tx, canvas, col, el, row,
-    text, text_input,
+    memo, text, text_input,
 };
 use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn svg_icon(d: &str, size: f32, width: f32, color: Color) -> El {
     canvas(Shape::new().view_box(16.0, 16.0).stroke_svg(d, width, LineCap::Round, color)).size(size, size)
@@ -43,10 +46,101 @@ fn pct0_opt(v: Option<f32>) -> String {
 
 // ---- Small pieces ----
 
+fn timed_end(times: &VecDeque<i64>) -> Option<i64> {
+    let end = *times.back()?;
+    let first = *times.front()?;
+    (end > 0 && first > 0).then_some(end)
+}
+
+// Anchor the first reading of each half second to the clock. Only the live
+// endpoint moves within a bucket. Sliding or resizing the chart cannot regroup
+// old samples, even when the sampling rate changes partway through a minute.
+const TRACE_STEP_MS: i64 = 500;
+
+fn trace_point(times: &VecDeque<i64>, i: usize) -> bool {
+    i == 0 || i + 1 == times.len() || times[i] / TRACE_STEP_MS != times[i - 1] / TRACE_STEP_MS
+}
+
+/// Maps a series onto the last minute, clipping the oldest segment at the left edge.
+fn spark_points(times: &VecDeque<i64>, vals: &VecDeque<f32>, w: f32, y: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
+    if vals.len() < 2 {
+        return Vec::new();
+    }
+    let Some(end) = timed_end(times) else {
+        let step = w / (SPARK_LEN - 1) as f32;
+        let off = SPARK_LEN.saturating_sub(vals.len());
+        return vals.iter().enumerate().map(|(i, &v)| [(off + i) as f32 * step, y(v)]).collect();
+    };
+    let start = end - SPARK_WINDOW_MS;
+    let time_off = times.len().saturating_sub(vals.len());
+    let x_at = |t: i64| (((t - start) as f64 / SPARK_WINDOW_MS as f64).clamp(0.0, 1.0) as f32) * w;
+    let mut points = Vec::with_capacity(vals.len().min((SPARK_WINDOW_MS / TRACE_STEP_MS) as usize + 3));
+    let mut prev: Option<(i64, f32)> = None;
+    for (i, &v) in vals.iter().enumerate() {
+        let t = times[time_off + i];
+        if t < start {
+            prev = Some((t, v));
+            continue;
+        }
+        if i > 0 && !trace_point(times, time_off + i) {
+            continue;
+        }
+        if points.is_empty()
+            && let Some((pt, pv)) = prev
+            && t > start
+            && t > pt
+            && t - pt <= 15_000
+        {
+            let f = ((start - pt) as f64 / (t - pt) as f64).clamp(0.0, 1.0) as f32;
+            points.push([0.0, y(pv + (v - pv) * f)]);
+        }
+        points.push([x_at(t), y(v)]);
+    }
+    points
+}
+
+/// Resolves a hovered age (`0..=60_000` ms from the right edge) to `(times_index, x_px, age_ms)`.
+fn hover_sample(times: &VecDeque<i64>, len: usize, age_ms: i64, w: f32) -> Option<(usize, f32, i64)> {
+    if len == 0 {
+        return None;
+    }
+    let age_ms = age_ms.clamp(0, SPARK_WINDOW_MS);
+    let Some(end) = timed_end(times) else {
+        let frac = 1.0 - age_ms as f32 / SPARK_WINDOW_MS as f32;
+        let slot = (frac * (SPARK_LEN - 1) as f32).round() as usize;
+        let off = SPARK_LEN.saturating_sub(len);
+        if slot < off {
+            return None;
+        }
+        let idx = (slot - off).min(len - 1);
+        let hx = slot as f32 * w / (SPARK_LEN - 1) as f32;
+        let age = ((SPARK_LEN - 1 - slot) as i64) * 1000;
+        return Some((idx, hx, age));
+    };
+    let start = end - SPARK_WINDOW_MS;
+    let off = times.len().saturating_sub(len);
+    let mut visible = (off..times.len()).filter(|&i| times[i] >= start && (i == off || trace_point(times, i)));
+    let first_visible = visible.next()?;
+    let target = end - age_ms;
+    if target < times[first_visible] - 500 {
+        return None;
+    }
+    let idx = std::iter::once(first_visible).chain(visible).min_by_key(|&i| target.abs_diff(times[i]))?;
+    let t = times[idx];
+    let hx = (((t - start) as f64 / SPARK_WINDOW_MS as f64).clamp(0.0, 1.0) as f32) * w;
+    Some((idx, hx, end.saturating_sub(t)))
+}
+
 /// A line over the last minute, newest on the right, with a faint midline. One series gets a
 /// shaded area under it.
-#[allow(clippy::too_many_arguments)]
-fn spark(series: &[(&[f32], Color)], max: f32, w: f32, h: f32, border: Color, hover: Option<usize>, faint: Color, surface: Color) -> El {
+fn spark(
+    times: &VecDeque<i64>,
+    series: &[(&VecDeque<f32>, Color)],
+    max: f32,
+    w: f32,
+    h: f32,
+    border: Color,
+) -> El {
     let w = w.max(8.0);
     let h = h.max(8.0);
     let mut shape = Shape::new().view_box(w, h);
@@ -56,15 +150,13 @@ fn spark(series: &[(&[f32], Color)], max: f32, w: f32, h: f32, border: Color, ho
         shape = shape.line([x, mid], [(x + 2.0).min(w), mid], 1.0, LineCap::Butt, border);
         x += 5.0;
     }
-    let step = w / (SPARK_LEN - 1) as f32;
-    let y = |v: f32| h - 1.5 - (v / max.max(1e-6)).clamp(0.0, 1.0) * (h - 6.0);
+    let y = |v| spark_y(v, max, h);
     let single = series.len() == 1;
     for (vals, color) in series {
-        if vals.len() < 2 {
+        let line = spark_points(times, vals, w, y);
+        if line.len() < 2 {
             continue;
         }
-        let off = SPARK_LEN.saturating_sub(vals.len());
-        let line: Vec<[f32; 2]> = vals.iter().enumerate().map(|(i, v)| [(off + i) as f32 * step, y(*v)]).collect();
         if single {
             let mut area = Vec::with_capacity(line.len() + 2);
             area.push([line[0][0], h]);
@@ -74,18 +166,11 @@ fn spark(series: &[(&[f32], Color)], max: f32, w: f32, h: f32, border: Color, ho
         }
         shape = shape.stroke(line, 1.5, *color);
     }
-    if let Some(i) = hover {
-        let hx = i as f32 * step;
-        shape = shape.line([hx + 0.5, 0.0], [hx + 0.5, h], 1.0, LineCap::Butt, faint);
-        for (vals, color) in series {
-            let off = SPARK_LEN.saturating_sub(vals.len());
-            if i >= off && i - off < vals.len() {
-                let vy = y(vals[i - off]);
-                shape = shape.rounded_rect([hx - 4.5, vy - 4.5, 9.0, 9.0], 4.5, surface).rounded_rect([hx - 3.5, vy - 3.5, 7.0, 7.0], 3.5, *color);
-            }
-        }
-    }
     canvas(shape).size(w, h)
+}
+
+fn spark_y(value: f32, max: f32, h: f32) -> f32 {
+    h - 1.5 - (value / max.max(1e-6)).clamp(0.0, 1.0) * (h - 6.0)
 }
 
 fn kv(label: &str, value: String, p: Palette) -> El {
@@ -187,18 +272,19 @@ fn panel(icon: El, title: &str, sub: Option<String>, right: Option<El>, body: El
 
 // ---- Tiles ----
 
-struct TileSpec<'a> {
+struct TileSpec<'a, F> {
     id: &'static str,
     icon: El,
     title: &'static str,
     big: El,
     sub: String,
-    series: Vec<(&'a [f32], Color)>,
+    times: &'a VecDeque<i64>,
+    series: &'a [(&'a VecDeque<f32>, Color)],
     max: f32,
-    fmt: Box<dyn Fn(&[Option<f32>]) -> String + 'a>,
+    fmt: F,
 }
 
-fn tile(s: &AppState, t: TileSpec, r: Rect, p: Palette) -> El {
+fn tile(t: TileSpec<'_, impl Fn(&[Option<f32>]) -> String>, r: Rect, p: Palette, graphs: Graphs<'_>, hover: SparkHover) -> El {
     let id = t.id;
     let head = row()
         .w_full()
@@ -212,52 +298,63 @@ fn tile(s: &AppState, t: TileSpec, r: Rect, p: Palette) -> El {
         .child(t.big)
         .child(text(t.sub.clone()).font(fs(11.5)).color(p.text_muted).grow(1.0).min_w(0.0).truncate().help(t.sub));
     let (sw, sh) = (r.w - 2.0, (r.h - 48.0).max(16.0));
-    let hover = s.act.spark_hover.filter(|(k, _)| *k == id).map(|(_, i)| i);
-    let chart = spark(&t.series, t.max, sw, sh, p.border, hover, p.text_faint, p.surface);
+    let chart = memo("spark-base", (graphs.version, sw.to_bits(), sh.to_bits(), graphs.palette), || {
+        spark(t.times, t.series, t.max, sw, sh, p.border)
+    });
     let mut spark_box = el()
         .key(format!("spark-{id}"))
         .w(sw)
         .h(sh)
         .child(chart)
-        .on_pointer_move_local(move |s: &mut AppState, e, _| {
-            let step = e.w.max(1.0) / (SPARK_LEN - 1) as f32;
-            let i = ((e.x / step).round() as i64).clamp(0, SPARK_LEN as i64 - 1) as usize;
-            s.act.spark_hover = Some((id, i));
+        .on_pointer_move_local(move |s: &mut AppState, e, tx| {
+            let frac = (e.x / e.w.max(1.0)).clamp(0.0, 1.0);
+            let raw_age = ((1.0 - frac) * SPARK_WINDOW_MS as f32).round() as i64;
+            let age_ms = ((raw_age + 25) / 50 * 50).clamp(0, SPARK_WINDOW_MS);
+            if s.act.spark_hover == Some((id, age_ms)) {
+                tx.live_only();
+            } else {
+                s.act.spark_hover = Some((id, age_ms));
+            }
         })
         .on_hover_change(move |s: &mut AppState, inside, _| {
             if !inside && s.act.spark_hover.is_some_and(|(k, _)| k == id) {
                 s.act.spark_hover = None;
             }
         });
-    if let Some(i) = hover {
-        let n = t.series.first().map(|(v, _)| v.len()).unwrap_or(0);
-        let off = SPARK_LEN.saturating_sub(n);
-        if i >= off {
-            let vals: Vec<Option<f32>> = t
-                .series
-                .iter()
-                .map(|(v, _)| {
-                    let o = SPARK_LEN.saturating_sub(v.len());
-                    (i >= o).then(|| v.get(i - o).copied()).flatten()
-                })
-                .collect();
-            let ago = SPARK_LEN - 1 - i;
-            let label = format!("{} · {}", (t.fmt)(&vals), if ago > 0 { format!("{ago} s ago") } else { "now".into() });
-            let est = label.chars().count() as f32 * 6.2 + 16.0;
-            let x = (i as f32 * sw / (SPARK_LEN - 1) as f32 - est / 2.0).clamp(2.0, (sw - est - 2.0).max(2.0));
-            spark_box = spark_box.child(
-                row()
-                    .key(format!("spark-tip-{id}"))
-                    .absolute(x, 2.0)
-                    .h(22.0)
-                    .px(8.0)
-                    .center_y()
-                    .radius(5.0)
-                    .fill(p.surface_overlay)
-                    .border(1.0, p.border_strong)
-                    .child(text(label).font(fs(11.0)).color(p.text)),
-            );
+    if let Some((idx, hx, age)) = hover {
+        let (w, h) = (sw.max(8.0), sh.max(8.0));
+        let mut shape = Shape::new().view_box(w, h)
+            .line([hx + 0.5, 0.0], [hx + 0.5, h], 1.0, LineCap::Butt, p.text_faint);
+        let mut vals = [None; 2];
+        for ((series, color), value) in t.series.iter().zip(&mut vals) {
+            let off = t.times.len().saturating_sub(series.len());
+            *value = idx.checked_sub(off).and_then(|i| series.get(i).copied());
+            if let Some(v) = *value {
+                let vy = spark_y(v, t.max, h);
+                shape = shape
+                    .rounded_rect([hx - 4.5, vy - 4.5, 9.0, 9.0], 4.5, p.surface)
+                    .rounded_rect([hx - 3.5, vy - 3.5, 7.0, 7.0], 3.5, *color);
+            }
         }
+        spark_box = spark_box.child(canvas(shape).size(w, h).absolute(0.0, 0.0));
+        let when = if graphs.paused {
+            if age <= 0 { "at pause".into() } else { format!("{:.1} s before pause", age as f64 / 1000.0) }
+        } else if age <= 0 { "now".into() } else { format!("{:.1} s ago", age as f64 / 1000.0) };
+        let label = format!("{} · {when}", (t.fmt)(&vals));
+        let est = label.chars().count() as f32 * 6.2 + 16.0;
+        let x = (hx - est / 2.0).clamp(2.0, (sw - est - 2.0).max(2.0));
+        spark_box = spark_box.child(
+            row()
+                .key(format!("spark-tip-{id}"))
+                .absolute(x, 2.0)
+                .h(22.0)
+                .px(8.0)
+                .center_y()
+                .radius(5.0)
+                .fill(p.surface_overlay)
+                .border(1.0, p.border_strong)
+                .child(text(label).font(fs(11.0)).color(p.text)),
+        );
     }
     col()
         .w_full()
@@ -307,7 +404,10 @@ fn heat_shade(v: f32) -> f32 {
     0.08 + 0.92 * v.clamp(0.0, 1.0).sqrt()
 }
 
-fn cores_view(ring: &[std::collections::VecDeque<f32>], w: f32, h: f32, p: Palette) -> El {
+fn cores_view(graphs: Graphs<'_>, latest: &[f32], w: f32, h: f32, p: Palette) -> El {
+    let times = &graphs.ring.times;
+    let ring = &graphs.ring.per_core;
+    let version = (graphs.version, w.to_bits(), h.to_bits(), graphs.palette);
     let n = ring.len();
     if n == 0 || w < 40.0 || h < 20.0 {
         return el();
@@ -325,9 +425,12 @@ fn cores_view(ring: &[std::collections::VecDeque<f32>], w: f32, h: f32, p: Palet
                 if i >= n {
                     break;
                 }
-                let vals: Vec<f32> = ring[i].iter().copied().collect();
-                let now = vals.last().copied().unwrap_or(0.0);
+                let vals = &ring[i];
+                let now = latest.get(i).copied().unwrap_or(0.0);
                 let top = if ch >= 52.0 { 22.0 } else { 18.0 };
+                let spark = memo(format!("core-spark-{i}"), version, || {
+                    spark(times, &[(vals, p.chart1)], 100.0, cw - 2.0, ch - top - 2.0, p.border)
+                });
                 r = r.child(
                     col()
                         .key(format!("core-{i}"))
@@ -346,7 +449,7 @@ fn cores_view(ring: &[std::collections::VecDeque<f32>], w: f32, h: f32, p: Palet
                                 .child(text(format!("{prefix}{i}")).font(fs_medium(11.0)).color(p.text_muted))
                                 .child(text(pct0(now)).font(fs_bold(11.0)).color(if now >= 90.0 { p.warning_fg } else { p.text })),
                         )
-                        .child(spark(&[(&vals, p.chart1)], 100.0, cw - 2.0, ch - top - 2.0, p.border, None, p.text_faint, p.surface)),
+                        .child(spark),
                 );
                 i += 1;
             }
@@ -354,17 +457,42 @@ fn cores_view(ring: &[std::collections::VecDeque<f32>], w: f32, h: f32, p: Palet
         }
         return grid;
     }
+    memo("core-heat", version, || core_heat(times, ring, w, h, p))
+}
+
+fn core_heat(times: &VecDeque<i64>, ring: &[VecDeque<f32>], w: f32, h: f32, p: Palette) -> El {
     // A heat map: one thin row per core, the last minute across, brighter when busier.
+    let n = ring.len();
     let (left, top, bottom) = (58.0, 30.0, 20.0);
     let rowh = ((h - top - bottom) / n as f32).clamp(0.5, 10.0);
     let (mx, mw, mh) = (left, w - left, n as f32 * rowh);
     let mut shape = Shape::new().view_box(w, top + mh + bottom);
     let cell = mw / SPARK_LEN as f32;
+    let end = timed_end(times);
     for (i, q) in ring.iter().enumerate() {
-        let off = SPARK_LEN.saturating_sub(q.len());
-        for t in 0..SPARK_LEN {
-            let c = if t < off { p.surface_raised } else { mix(p.surface_raised, p.chart1, heat_shade(q[t - off] / 100.0)) };
-            shape = shape.rect([mx + t as f32 * cell, top + i as f32 * rowh, cell + 0.5, rowh + 0.25], c);
+        if let Some(end) = end {
+            let mut bins = [None::<f32>; SPARK_LEN];
+            let time_off = times.len().saturating_sub(q.len());
+            for (k, &v) in q.iter().enumerate() {
+                let age_seconds = end / 1000 - times[time_off + k] / 1000;
+                if (0..SPARK_LEN as i64).contains(&age_seconds) {
+                    let col = SPARK_LEN - 1 - age_seconds as usize;
+                    bins[col] = Some(bins[col].map_or(v, |prev| prev.max(v)));
+                }
+            }
+            for (t, v) in bins.into_iter().enumerate() {
+                let c = match v {
+                    None => p.surface_raised,
+                    Some(v) => mix(p.surface_raised, p.chart1, heat_shade(v / 100.0)),
+                };
+                shape = shape.rect([mx + t as f32 * cell, top + i as f32 * rowh, cell + 0.5, rowh + 0.25], c);
+            }
+        } else {
+            let off = SPARK_LEN.saturating_sub(q.len());
+            for t in 0..SPARK_LEN {
+                let c = if t < off { p.surface_raised } else { mix(p.surface_raised, p.chart1, heat_shade(q[t - off] / 100.0)) };
+                shape = shape.rect([mx + t as f32 * cell, top + i as f32 * rowh, cell + 0.5, rowh + 0.25], c);
+            }
         }
     }
     // The colour key.
@@ -377,13 +505,13 @@ fn cores_view(ring: &[std::collections::VecDeque<f32>], w: f32, h: f32, p: Palet
     while (every as f32) * rowh < 16.0 {
         every *= 2;
     }
-    let mut layer = el().key("core-heat").size(w, top + mh + bottom).child(canvas(shape).size(w, top + mh + bottom));
+    let mut layer = el().size(w, top + mh + bottom).child(canvas(shape).size(w, top + mh + bottom));
     let label = |t: String, x: f32, y: f32, c: Color| text(t).font(fs_medium(10.5)).color(c).absolute(x, y);
     layer = layer
         .child(label(format!("{n} logical processors"), 0.0, top / 2.0 - 9.0, p.text_muted))
         .child(label("0%".into(), kx - 22.0, top / 2.0 - 9.0, p.text_faint))
         .child(label("100%".into(), kx + 86.0, top / 2.0 - 9.0, p.text_faint))
-        .child(label("1 min ago".into(), mx, top + mh + 3.0, p.text_faint))
+        .child(label("Earlier".into(), mx, top + mh + 3.0, p.text_faint))
         .child(label("now".into(), mx + mw - 22.0, top + mh + 3.0, p.text_faint));
     let mut i = 0;
     while i < n {
@@ -427,20 +555,22 @@ fn sort_header(s: &AppState, label: &str, col_id: ProcSortCol, w: Option<f32>, p
     t
 }
 
-fn proc_row(p: &ProcessSample, priv_: &str, pal: Palette) -> El {
+fn proc_row(sample: &Arc<MonitorSample>, index: usize, priv_: &str, pal: Palette) -> El {
+    let p = &sample.processes[index];
     let ok = can_end(p, priv_);
     let pid = p.pid;
-    let name = if p.cmd.is_empty() { p.name.clone() } else { p.cmd.clone() };
-    let mut name_col = col().grow(1.0).min_w(0.0).gap(1.0).child(text(p.name.clone()).font(fs(12.5)).color(pal.text).truncate());
+    let mut name_col = col().grow(1.0).min_w(0.0).h_full().justify_center().gap(1.0).clip_rounded(0.0)
+        .child(text(process_line(&p.name)).font(fs(12.5)).color(pal.text).w_full().truncate());
     if !p.cmd.is_empty() {
-        name_col = name_col.child(text(p.cmd.clone()).font(fs(10.5)).color(pal.text_faint).truncate());
+        name_col = name_col.child(text(process_line(&p.cmd)).font(fs(10.5)).color(pal.text_faint).w_full().truncate());
     }
-    let (pe, pf) = (p.clone(), p.clone());
     let mut end = small_btn(format!("end-{pid}"), "End", ok, false, pal).help(end_reason(p, priv_, false));
     let mut kill = small_btn(format!("kill-{pid}"), "Force end", ok, true, pal).help(end_reason(p, priv_, true));
     if ok {
-        end = end.on_press(move |s: &mut AppState| s.ask_end_process(&pe, false));
-        kill = kill.on_press(move |s: &mut AppState| s.ask_end_process(&pf, true));
+        let end_sample = Arc::clone(sample);
+        let kill_sample = Arc::clone(sample);
+        end = end.on_press(move |s: &mut AppState| s.ask_end_process(&end_sample.processes[index], false));
+        kill = kill.on_press(move |s: &mut AppState| s.ask_end_process(&kill_sample.processes[index], true));
     }
     row()
         .key(format!("proc-{pid}"))
@@ -450,37 +580,17 @@ fn proc_row(p: &ProcessSample, priv_: &str, pal: Palette) -> El {
         .gap(10.0)
         .center_y()
         .hover(pal.hover)
-        .help(name)
+        .help(if p.cmd.is_empty() { p.name.clone() } else { p.cmd.clone() })
         .child(name_col)
-        .child(text(format!("{pid}")).font(fs(12.0)).color(pal.text_muted).w(COL_PID))
-        .child(text(if p.user.is_empty() { "–".into() } else { p.user.clone() }).font(fs(12.0)).color(pal.text_muted).w(COL_USER).truncate())
+        .child(text(format!("{pid}")).font(fs(12.0)).color(pal.text_muted).w(COL_PID).truncate())
+        .child(text(if p.user.is_empty() { "–".into() } else { process_line(&p.user) }).font(fs(12.0)).color(pal.text_muted).w(COL_USER).truncate())
         .child(text(format!("{:.1}%", p.cpu_pct)).font(fs(12.0)).color(pal.text).w(COL_CPU))
         .child(text(format_bytes(p.mem_bytes)).font(fs(12.0)).color(pal.text).w(COL_MEM))
         .child(row().w(COL_ACT).gap(6.0).center_y().child(end).child(kill))
 }
 
-fn processes(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette) -> El {
-    let list: Vec<ProcessSample> = sorted_processes(sample, &s.proc_filter_edit.text, s.proc_sort, s.proc_sort_desc).into_iter().cloned().collect();
-    let filter_box = row()
-        .w(230.0)
-        .h(28.0)
-        .px(8.0)
-        .gap(7.0)
-        .center_y()
-        .radius(6.0)
-        .fill(p.input_bg)
-        .border(1.0, p.input)
-        .child(icons::search(14.0, p.text_faint))
-        .child(
-            text_input(&s.proc_filter_edit, fs(12.0))
-                .key("input-proc-filter")
-                .label("Filter processes")
-                .single_line()
-                .w_full()
-                .placeholder("Filter by name, user or PID", p.text_faint)
-                .color(p.text)
-                .on_edit(|s: &mut AppState| &mut s.proc_filter_edit),
-        );
+fn process_table(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette, width: f32) -> El {
+    let list = sorted_process_indices(sample, &s.proc_filter_edit.text, s.proc_sort, s.proc_sort_desc);
     let head = row()
         .w_full()
         .h(32.0)
@@ -506,9 +616,17 @@ fn processes(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette) -> E
         )
     } else {
         let rows = Rc::new(list);
-        let keys = rows.clone();
+        let keys = Rc::clone(&rows);
+        let key_sample = Arc::clone(sample);
+        let row_sample = Arc::clone(sample);
         let privs = priv_.to_string();
-        let version: u64 = rows.iter().fold(rows.len() as u64, |h, r| h.wrapping_mul(31).wrapping_add(r.pid as u64 ^ r.start_time));
+        // New metrics may leave row identity and ordering intact.
+        let mut order = std::collections::hash_map::DefaultHasher::new();
+        for &i in rows.iter() {
+            let process = &sample.processes[i];
+            (process.pid, process.start_time).hash(&mut order);
+        }
+        let version = order.finish();
         col().key(PROC_SCROLL).scroll(ScrollSpec::default()).w_full().grow(1.0).min_h(0.0).child(
             col()
                 .key("proc-rows")
@@ -518,24 +636,61 @@ fn processes(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette) -> E
                 // that was on top down the list, away from the busiest processes.
                 .no_scroll_anchor()
                 .virtual_rows_version(version)
+                .virtual_overscan(0.5, 0.2)
                 .virtual_rows(
                     rows.len(),
                     41.0,
-                    move |_: &AppState, i| Cow::Owned(format!("p{}:{}", keys[i].pid, keys[i].start_time)),
-                    move |s: &AppState, i| {
-                        let pal = s.current_palette();
-                        col().w_full().child(proc_row(&rows[i], &privs, pal)).child(h_div(pal.border))
+                    move |_: &AppState, i| {
+                        let process = &key_sample.processes[keys[i]];
+                        Cow::Owned(format!("p{}:{}", process.pid, process.start_time))
+                    },
+                    move |_: &AppState, i| {
+                        col().w_full().child(proc_row(&row_sample, rows[i], &privs, p)).child(h_div(p.border))
                     },
                 ),
         )
     };
-    let count = format!("Top {} of {}", format_count(sample.processes.len()), format_count(sample.total_process_count.max(sample.processes.len())));
+    // Keep headers and actions aligned on narrow, user-resized cards.
+    let table = col().child(head).child(h_div(p.border)).child(body);
+    if width < 680.0 {
+        col().w_full().scroll_x().child(table.w(680.0).h_full())
+    } else {
+        table.w_full()
+    }
+}
+
+fn processes(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette, width: f32, version: Snapshot, palette: u64) -> El {
+    let filter_box = memo("activity-process-filter", (&s.proc_filter_edit, width.to_bits(), palette), || {
+        row()
+            .w((width - 156.0).clamp(90.0, 230.0))
+            .h(28.0)
+            .px(8.0)
+            .gap(7.0)
+            .center_y()
+            .radius(6.0)
+            .fill(p.input_bg)
+            .border(1.0, p.input)
+            .child(icons::search(14.0, p.text_faint))
+            .child(
+                text_input(&s.proc_filter_edit, fs(12.0))
+                    .key("input-proc-filter")
+                    .label("Filter processes")
+                    .single_line()
+                    .w_full()
+                    .placeholder("Filter by name, user or PID", p.text_faint)
+                    .color(p.text)
+                    .on_edit(|s: &mut AppState| &mut s.proc_filter_edit),
+            )
+    });
+    let table = memo("activity-process-table", (version, &s.proc_filter_edit.text, s.proc_sort as u8, s.proc_sort_desc, priv_, palette, width < 680.0), || {
+        process_table(s, sample, priv_, p, width)
+    });
     panel(
         icons::list(15.0, p.text_faint),
         "Processes",
-        Some(count),
+        (width >= 420.0).then(|| format!("Top {} of {}", format_count(sample.processes.len()), format_count(sample.total_process_count.max(sample.processes.len())))),
         Some(filter_box),
-        col().w_full().child(head).child(h_div(p.border)).child(body),
+        table,
         p,
     )
 }
@@ -570,9 +725,7 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
             if m.uptime_secs > 0 {
                 parts.push(format!("up {}", format_duration(m.uptime_secs)));
             }
-            if !m.load_avg.is_empty() {
-                parts.push(format!("load {}", m.load_avg.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(" ")));
-            }
+
             let updated = if m.timestamp_ms > 0 { crate::ui::history_state::time_label(m.timestamp_ms) } else { String::new() };
             if !ws.monitor_running && !mon.sub.is_empty() {
                 parts.push(mon.sub.clone());
@@ -585,20 +738,16 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
         None => "Not monitoring.".into(),
     };
 
-    let mut actions = row().gap(2.0).center_y();
+    let mut actions = row().gap(5.0).center_y();
+    if ws.monitor_sample.is_some() {
+        actions = actions.child(chart_controls(s, p, content_width < 665.0));
+    }
     let elevated_known = hello.map(|h| h.privilege != "none").unwrap_or(s.is_elevated);
     if cfg!(windows) && local && !elevated_known && (hello.is_none() || on_windows(hello)) {
         actions = actions.child(
             icon_btn("btn-act-elevate", "Restart as administrator", icons::shield(15.0, p.text_muted), p)
                 .help("Restart as administrator to end any process and free the cache. Current results are not kept.")
                 .on_press(|s: &mut AppState| s.restart_elevated()),
-        );
-    }
-    if ws.monitor_sample.is_some() && !s.layout_editing {
-        actions = actions.child(
-            icon_btn("btn-layout", "Customize layout", icons::layout(15.0, p.text_muted), p)
-                .help("Customize: move, resize or hide sections")
-                .on_press(|s: &mut AppState| s.layout_editing = true),
         );
     }
     actions = actions.child(if ws.monitor_running {
@@ -711,6 +860,7 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
     if s.layout_editing {
         content = content.child(layout_bar(s, p));
     }
+
     content = content.child(dashboard(s, &sample, privilege_of(hello), p, content_width));
 
     col()
@@ -723,52 +873,141 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
         .child(content.scroll(ScrollSpec::default()).key("act-scroll").grow(1.0).min_h(0.0))
 }
 
+fn chart_controls(s: &AppState, p: Palette, compact: bool) -> El {
+    let paused = s.act.paused_graph.as_ref().is_some_and(|(machine, _)| *machine == s.machine_tab);
+    let action = |key, label, icon| {
+        let btn = icon_btn(key, label, icon, p);
+        if compact { btn } else {
+            btn.w_fit().px(10.0).gap(6.0).border(1.0, p.border).fill(p.surface)
+                .child(text(label.to_owned()).font(fs_medium(12.0)).color(p.text))
+        }
+    };
+    let pause = if paused { svg_icon("M4 2.5 13 8 4 13.5Z", 15.0, 1.5, p.accent_text) }
+        else { icons::pause(15.0, p.text_muted) };
+    row().center_y().gap(6.0)
+        .child(action("chart-pause", if paused { "Resume charts" } else { "Pause charts" }, pause)
+            .checked(paused)
+            .help(if paused { "Return to the live last minute" } else { "Freeze the last minute of charts. Readings and history stay live." })
+            .on_press(|s: &mut AppState| s.toggle_activity_charts()))
+        .child(action("chart-history", "History", icons::history(15.0, p.text_muted))
+            .help("Explore recorded readings and change the time range")
+            .on_press(|s: &mut AppState| s.set_tab(crate::ui::state::ViewTab::History)))
+}
+
 /// Builds one section's content for its rectangle.
-fn card(s: &AppState, id: &'static str, sample: &MonitorSample, priv_: &str, r: Rect, p: Palette) -> El {
+type Snapshot = (u8, u64, usize);
+type SparkHover = Option<(usize, f32, i64)>;
+
+#[derive(Clone, Copy)]
+struct Graphs<'a> {
+    ring: &'a MonitorHistoryRing,
+    version: (u8, u64),
+    paused: bool,
+    palette: u64,
+}
+
+fn activity_palette_key(p: Palette) -> u64 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for c in [p.surface, p.surface_raised, p.surface_overlay, p.hover, p.border, p.border_strong,
+        p.input, p.input_bg, p.text, p.text_muted, p.text_faint, p.accent, p.accent_hover,
+        p.accent_fg, p.accent_text, p.accent_surface, p.warning_fg, p.error, p.error_fg,
+        p.error_surface, p.chart1, p.chart2] {
+        [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()].hash(&mut hash);
+    }
+    hash.finish()
+}
+
+impl<'a> Graphs<'a> {
+    fn new(s: &'a AppState, palette: u64) -> Self {
+        let ws = s.active_ws();
+        let (ring, revision, paused) = match &s.act.paused_graph {
+            Some((machine, ring)) if *machine == s.machine_tab => (ring, s.act.paused_graph_revision, true),
+            _ => (&ws.monitor_ring, ws.mon.display_revision, false),
+        };
+        Self { ring, version: (s.machine_tab as u8, revision), paused, palette }
+    }
+
+    fn hover(self, id: &str, pointer: Option<(&str, i64)>, width: f32) -> SparkHover {
+        let (_, age) = pointer.filter(|(tile, _)| *tile == id)?;
+        let series = match id {
+            "tile-cpu" => &self.ring.cpu,
+            "tile-mem" => &self.ring.mem,
+            "tile-gpu" => &self.ring.gpu,
+            "tile-net" => &self.ring.net_rx,
+            _ => return None,
+        };
+        hover_sample(&self.ring.times, series.len(), age, width - 2.0)
+    }
+}
+
+fn card(s: &AppState, id: &'static str, sample: &Arc<MonitorSample>, priv_: &str, r: Rect, p: Palette, graphs: Graphs<'_>) -> El {
     let ws = s.active_ws();
-    let ring = &ws.monitor_ring;
+    let version = (s.machine_tab as u8, ws.mon.display_revision, Arc::as_ptr(sample) as usize);
+    if id == "procs" {
+        return processes(s, sample, priv_, p, r.w, version, graphs.palette);
+    }
     let hello = ws.mon.hello.as_ref();
+    let hover = graphs.hover(id, s.act.spark_hover, r.w);
+    let hover_version = hover.map(|(i, _, age)| (i, age, graphs.paused));
+    let dims = (r.w.to_bits(), r.h.to_bits());
+    let metadata = hello.map(|h| (h.platform.as_str(), h.cpu_model.as_str()));
+    let graph_version = matches!(id, "tile-cpu" | "tile-mem" | "tile-gpu" | "tile-net" | "cpu").then_some(graphs.version);
+    memo(id, (version, dims, metadata, priv_, graphs.palette, graph_version, hover_version), || {
+        card_content(id, sample, priv_, r, p, hello, graphs, hover)
+    })
+}
+
+fn card_content(
+    id: &'static str,
+    sample: &MonitorSample,
+    priv_: &str,
+    r: Rect,
+    p: Palette,
+    hello: Option<&crate::backend::monitor::MonitorHello>,
+    graphs: Graphs<'_>,
+    hover: SparkHover,
+) -> El {
+    let ring = graphs.ring;
     let win = on_windows(hello);
     let mem_pct = if sample.mem_total > 0 { 100.0 * sample.mem_used as f32 / sample.mem_total as f32 } else { 0.0 };
-    let cpu: Vec<f32> = ring.cpu.iter().copied().collect();
-    let mem: Vec<f32> = ring.mem.iter().copied().collect();
-    let gpu: Vec<f32> = ring.gpu.iter().copied().collect();
-    let rx: Vec<f32> = ring.net_rx.iter().copied().collect();
-    let tx: Vec<f32> = ring.net_tx.iter().copied().collect();
     match id {
         "tile-cpu" => {
             let load = sample.load_avg.first().map(|l| format!(" · load {l:.2}")).unwrap_or_default();
             let unit = if win || hello.is_none() && cfg!(windows) { "logical processors" } else { "cores" };
             tile(
-                s,
                 TileSpec {
                     id,
                     icon: icons::cpu(15.0, p.text_faint),
                     title: "CPU",
                     big: text(pct0(sample.cpu_pct)).font(fs_bold(18.0)).color(p.text),
                     sub: format!("{} {unit}{load}", sample.per_core.len()),
-                    series: vec![(&cpu, p.chart1)],
+                    times: &ring.times,
+                    series: &[(&ring.cpu, p.chart1)],
                     max: 100.0,
-                    fmt: Box::new(|v| pct0_opt(v[0])),
+                    fmt: |v: &[Option<f32>]| pct0_opt(v[0]),
                 },
                 r,
                 p,
+                graphs,
+                hover,
             )
         }
         "tile-mem" => tile(
-            s,
             TileSpec {
                 id,
                 icon: icons::mem(15.0, p.text_faint),
                 title: "Memory",
                 big: text(pct0(mem_pct)).font(fs_bold(18.0)).color(p.text),
                 sub: format!("{} of {} in use", format_bytes(sample.mem_used), format_bytes(sample.mem_total)),
-                series: vec![(&mem, p.chart1)],
+                times: &ring.times,
+                series: &[(&ring.mem, p.chart1)],
                 max: 100.0,
-                fmt: Box::new(|v| pct0_opt(v[0])),
+                fmt: |v: &[Option<f32>]| pct0_opt(v[0]),
             },
             r,
             p,
+            graphs,
+            hover,
         ),
         "tile-gpu" => {
             let g = gpu_average(sample);
@@ -783,23 +1022,25 @@ fn card(s: &AppState, id: &'static str, sample: &MonitorSample, priv_: &str, r: 
             };
             let any_util = gpus.iter().any(|x| x.util.is_some());
             tile(
-                s,
                 TileSpec {
                     id,
                     icon: icons::gpu(15.0, p.text_faint),
                     title: "GPU",
                     big: text(if gpus.is_empty() { "None".into() } else { pct0_opt(g) }).font(fs_bold(18.0)).color(p.text),
                     sub,
-                    series: vec![(&gpu, p.chart1)],
+                    times: &ring.times,
+                    series: &[(&ring.gpu, p.chart1)],
                     max: 100.0,
-                    fmt: Box::new(move |v| if any_util { pct0_opt(v[0]) } else { "No data".into() }),
+                    fmt: |v: &[Option<f32>]| if any_util { pct0_opt(v[0]) } else { "No data".into() },
                 },
                 r,
                 p,
+                graphs,
+                hover,
             )
         }
         "tile-net" => {
-            let net_max = rx.iter().chain(tx.iter()).copied().fold(1024.0f32, f32::max);
+            let net_max = ring.net_rx.iter().chain(ring.net_tx.iter()).copied().fold(1024.0f32, f32::max);
             let big = row()
                 .min_w(0.0)
                 .gap(8.0)
@@ -807,21 +1048,23 @@ fn card(s: &AppState, id: &'static str, sample: &MonitorSample, priv_: &str, r: 
                 .child(row().gap(2.0).center_y().help("Download (in)").child(text("↓").font(fs_bold(13.0)).color(p.chart1)).child(text(format_rate(sample.net_rx_bps)).font(fs_bold(12.5)).color(p.text)))
                 .child(row().gap(2.0).center_y().help("Upload (out)").child(text("↑").font(fs_bold(13.0)).color(p.chart2)).child(text(format_rate(sample.net_tx_bps)).font(fs_bold(12.5)).color(p.text)));
             tile(
-                s,
                 TileSpec {
                     id,
                     icon: icons::net(15.0, p.text_faint),
                     title: "Network",
                     big,
                     sub: format!("{} interfaces", sample.interfaces.len()),
-                    series: vec![(&rx, p.chart1), (&tx, p.chart2)],
+                    times: &ring.times,
+                    series: &[(&ring.net_rx, p.chart1), (&ring.net_tx, p.chart2)],
                     max: net_max,
-                    fmt: Box::new(|v| {
+                    fmt: |v: &[Option<f32>]| {
                         format!("In {} · Out {}", format_rate(v[0].unwrap_or(0.0) as f64), format_rate(v.get(1).copied().flatten().unwrap_or(0.0) as f64))
-                    }),
+                    },
                 },
                 r,
                 p,
+                graphs,
+                hover,
             )
         }
         "cpu" => {
@@ -838,7 +1081,8 @@ fn card(s: &AppState, id: &'static str, sample: &MonitorSample, priv_: &str, r: 
             }
             kvs.push(kv("Uptime", if sample.uptime_secs > 0 { format_duration(sample.uptime_secs) } else { "–".into() }, p));
             let (cw, ch) = (r.w - 28.0, r.h - 41.0 - 28.0 - 34.0 - 14.0);
-            let body = col().w_full().padding(14.0).gap(14.0).child(kv_row(kvs)).child(cores_view(&ring.per_core, cw, ch, p));
+            let body = col().w_full().padding(14.0).gap(14.0).child(kv_row(kvs))
+                .child(cores_view(graphs, &sample.per_core, cw, ch, p));
             let model = hello.map(|h| h.cpu_model.clone()).filter(|m| !m.is_empty()).unwrap_or_else(|| sample.cpu_brand.clone());
             panel(icons::cpu(15.0, p.text_faint), "Processor", Some(model), None, body.clip_rounded(0.0), p)
         }
@@ -955,7 +1199,7 @@ fn card(s: &AppState, id: &'static str, sample: &MonitorSample, priv_: &str, r: 
             }
             panel(icons::net(15.0, p.text_faint), "Network interfaces", None, None, body.scroll(ScrollSpec::default()), p)
         }
-        _ => processes(s, sample, priv_, p),
+        _ => el(),
     }
 }
 
@@ -1001,6 +1245,7 @@ fn engine(s: &AppState) -> Engine {
 }
 
 /// The sections shown, in order.
+#[cfg(test)]
 pub fn visible_cards(s: &AppState) -> Vec<&'static str> {
     s.act.dash.visible(no_gpu(s))
 }
@@ -1353,29 +1598,27 @@ fn resize_handles(id: &'static str, r: Rect, p: Palette) -> Vec<El> {
 }
 
 /// Lays the sections out on the grid; while editing each gets its tools and resize edges.
-fn dashboard(s: &AppState, sample: &MonitorSample, priv_: &str, p: Palette, content_width: f32) -> El {
+fn dashboard(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette, content_width: f32) -> El {
     let g = no_gpu(s);
     let width = if s.act.dash_rect[2] > 40.0 { dash_width(s) } else { (content_width - 32.0).max(1.0) };
-    let ids = visible_cards(s);
-    let (rects, height) = dl::place(&s.act.dash, &ids, g, width);
+    let placement = s.act.placement(g, width);
+    let graphs = Graphs::new(s, activity_palette_key(p));
     let dragging = s.act.drag.as_ref().filter(|d| d.started).map(|d| d.id);
     let resizing = s.act.resize.as_ref().map(|r| r.id);
     let mut dash = el()
         .key("dash")
         .w_full()
-        .h(height)
+        .h(placement.height)
         .on_layout(|s: &mut AppState, r| s.act.dash_rect = r);
     let mut floating: Option<El> = None;
-    for id in &ids {
-        let id = *id;
-        let Some(r) = rects.get(id).copied() else { continue };
+    for &(id, r) in &placement.cards {
         if Some(id) == dragging {
             // The empty place where the section will land.
             dash = dash.child(
                 el().key(format!("card-slot-{id}")).absolute(r.x, r.y).size(r.w, r.h).radius(9.0).border(1.5, p.border_strong).border_dash(5.0, 4.0).fill(with_alpha(p.accent, 0.05)),
             );
         }
-        let content = card(s, id, sample, priv_, r, p);
+        let content = card(s, id, sample, priv_, r, p, graphs);
         let mut cell = el().key(format!("card-{id}")).size(r.w, r.h).child(content);
         if s.layout_editing {
             // A layer over the content: the section moves when dragged anywhere on it.
@@ -1528,5 +1771,96 @@ mod tests {
         assert_eq!(cols * rows >= 8, true);
         assert!(w / h > 1.0, "{cols}x{rows} {w}x{h}");
         assert!(core_layout(100.0, 64, 30.0).is_none());
+    }
+
+    #[test]
+    fn fast_traces_smooth_noise_and_keep_completed_segments_when_scrolling() {
+        use crate::backend::monitor::MonitorHistoryRing;
+        use crate::ui::activity_state::push_ring;
+
+        let base = 1_700_000_000_000;
+        let mut ring = MonitorHistoryRing::default();
+        let sample = |ms: i64, value: f32| MonitorSample {
+            timestamp_ms: base + ms,
+            cpu_pct: value,
+            per_core: vec![value],
+            ..Default::default()
+        };
+        for i in 0..=600 {
+            let value = if (350..380).contains(&i) || i % 2 == 1 { 100.0 } else { 0.0 };
+            push_ring(&mut ring, &sample(i * 100, value));
+        }
+        let before = spark_points(&ring.times, &ring.cpu, 600.0, |v| v);
+        assert_eq!(ring.cpu, ring.per_core[0]);
+        assert!(before.iter().filter(|p| (50.0..340.0).contains(&p[0])).all(|p| (45.0..55.0).contains(&p[1])));
+        assert!(before.iter().any(|p| p[1] > 95.0), "a sustained load must remain visible");
+
+        // A jittered tick moves the window by 137 ms. Changing the width at
+        // the same time must not change the readings chosen for old segments.
+        push_ring(&mut ring, &sample(60_137, 100.0));
+        let after = spark_points(&ring.times, &ring.cpu, 300.0, |v| v);
+        for &[x, y] in &before[1..before.len() - 1] {
+            let expected = (x - 1.37) / 2.0;
+            assert!(after.iter().any(|p| (p[0] - expected).abs() < 0.001 && p[1] == y), "{x}, {y}");
+        }
+        let (i, x, _) = hover_sample(&ring.times, ring.cpu.len(), 30_287, 300.0).unwrap();
+        assert!(after.contains(&[x, ring.cpu[i]]), "the hover marker lies on the trace");
+
+        push_ring(&mut ring, &sample(70_137, 0.0));
+        assert_eq!(ring.cpu.back(), Some(&0.0), "do not smooth across long gaps");
+    }
+
+    #[test]
+    fn activity_charts_always_span_one_minute_across_refresh_rates() {
+        use crate::backend::monitor::MonitorHistoryRing;
+
+        // 10 Hz (0.1 s) over 65 seconds retains the full 60-second window (not just 6 seconds).
+        let mut fast = MonitorHistoryRing::default();
+        let base = 1_700_000_000_000i64;
+        for i in 0..650 {
+            fast.push(&MonitorSample {
+                timestamp_ms: base + i * 100,
+                cpu_pct: (i % 100) as f32,
+                per_core: vec![(i % 100) as f32; 4],
+                ..Default::default()
+            });
+        }
+        let span = fast.times.back().unwrap() - fast.times.front().unwrap();
+        assert!((60_000..=60_200).contains(&span), "expected ~60s retained at 0.1s, got {span} ms");
+        assert!(fast.cpu.len() >= 600 && fast.cpu.len() <= 605, "len={}", fast.cpu.len());
+        let fast_pts = spark_points(&fast.times, &fast.cpu, 600.0, |v| v);
+        assert!((fast_pts[0][0] - 0.0).abs() < 1e-3, "left edge should align at 0: {:?}", fast_pts[0]);
+        assert!((fast_pts.last().unwrap()[0] - 600.0).abs() < 1e-3, "right edge should align at w");
+        assert!(fast_pts.len() <= 240, "dense 10 Hz curve should decimate for 60 FPS: {}", fast_pts.len());
+
+        // 6 seconds of 0.1 s samples occupy only the rightmost 10% of the 60-second chart,
+        // matching 6 seconds of 1 s samples (update speed does not change chart travel speed).
+        let mut six_sec_fast = MonitorHistoryRing::default();
+        for i in 0..=60 {
+            six_sec_fast.push(&MonitorSample {
+                timestamp_ms: base + i * 100,
+                cpu_pct: 50.0,
+                ..Default::default()
+            });
+        }
+        let mut six_sec_1s = MonitorHistoryRing::default();
+        for i in 0..=6 {
+            six_sec_1s.push(&MonitorSample {
+                timestamp_ms: base + i * 1000,
+                cpu_pct: 50.0,
+                ..Default::default()
+            });
+        }
+        let p_fast = spark_points(&six_sec_fast.times, &six_sec_fast.cpu, 600.0, |v| v);
+        let p_1s = spark_points(&six_sec_1s.times, &six_sec_1s.cpu, 600.0, |v| v);
+        assert!((p_fast[0][0] - 540.0).abs() < 0.5, "6s of 0.1s data should start at 90% width: {}", p_fast[0][0]);
+        assert!((p_1s[0][0] - 540.0).abs() < 0.5, "6s of 1s data should start at 90% width: {}", p_1s[0][0]);
+
+        // Hover at the midpoint always resolves ~30 seconds ago regardless of sampling rate.
+        let (_, hx, age) = hover_sample(&fast.times, fast.cpu.len(), 30_000, 600.0).unwrap();
+        assert!((hx - 300.0).abs() < 2.0, "hx={hx}");
+        assert!((age - 30_000).abs() <= 100, "age={age}");
+        // Hovering in the empty left area before the first recorded sample shows nothing.
+        assert!(hover_sample(&six_sec_fast.times, six_sec_fast.cpu.len(), 30_000, 600.0).is_none());
     }
 }

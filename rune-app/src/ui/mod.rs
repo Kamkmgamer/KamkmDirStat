@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod activity_layout;
+pub mod fps;
 pub mod activity_state;
 pub mod dialogs;
 pub mod explorer;
@@ -60,8 +61,10 @@ pub fn v_div(c: Color) -> El {
 /// The app's `AppSpec::poll` hook: starts a search when the search box's text changed, and
 /// steps a look change's circle.
 pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
+    fps::sample(s, t);
     let revealed = reveal::poll(s, t, tx);
-    storage_state::poll(s) | explorer::poll(s) | revealed
+    s.update_sample_intervals();
+    storage_state::poll(s) | explorer::poll(s) | s.poll_activity(tx) | s.poll_history(tx) | revealed
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -133,6 +136,9 @@ fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets,
 }
 
 fn overlays(s: &AppState, p: crate::theme::Palette, mut root: El, _window: (f32, f32)) -> El {
+    if let Some(overlay) = fps::overlay(s, p) {
+        root = root.child(overlay);
+    }
     // The Storage toast (deletes, Clean up, opening files, drive search) shows on every tab, as
     // the Go page's one toast does; the Storage view draws it itself.
     if s.active_tab != ViewTab::Storage {

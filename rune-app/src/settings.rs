@@ -47,13 +47,59 @@ impl Renderer {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChartSmoothing {
+    Raw,
+    #[default]
+    Balanced,
+    Smooth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerformanceProfile {
+    PowerSaver,
+    Balanced,
+    Performance,
+}
+
+impl PerformanceProfile {
+    pub const ALL: [Self; 3] = [Self::PowerSaver, Self::Balanced, Self::Performance];
+
+    /// Activity and live History refresh intervals in milliseconds.
+    pub const fn intervals(self) -> (u64, u64) {
+        match self {
+            Self::PowerSaver => (5000, 10000),
+            Self::Balanced => (1000, 5000),
+            Self::Performance => (100, 100),
+        }
+    }
+}
+
+fn default_history_refresh() -> u64 { PerformanceProfile::Balanced.intervals().1 }
+fn default_activity_refresh() -> u64 { PerformanceProfile::Balanced.intervals().0 }
+
+/// Milliseconds, rounded to one tenth of a second.
+pub fn refresh_ms(value: u64) -> u64 {
+    (value.clamp(100, 10_000) + 50) / 100 * 100
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
+    #[serde(default)]
+    pub chart_smoothing: ChartSmoothing,
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
+    pub show_fps: bool,
+    #[serde(default)]
     pub renderer: Renderer,
+    #[serde(default = "default_activity_refresh")]
+    pub activity_refresh_ms: u64,
+    #[serde(default = "default_history_refresh")]
+    pub history_refresh_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_refresh_ms: Option<(u64, u64)>,
     #[serde(default)]
     pub mode: AppearanceMode,
     #[serde(default = "default_theme_id")]
@@ -153,11 +199,40 @@ fn default_history_metric() -> String {
     "cpu".to_string()
 }
 
+impl Settings {
+    // Derive the selection from the live values so older files and manual
+    // adjustments never leave a stale profile name in the UI.
+    pub fn performance_profile(&self) -> Option<PerformanceProfile> {
+        PerformanceProfile::ALL.into_iter().find(|p| {
+            p.intervals() == (self.activity_refresh_ms, self.history_refresh_ms)
+        })
+    }
+
+    pub fn has_custom_refresh(&self) -> bool {
+        self.custom_refresh_ms.is_some() || self.performance_profile().is_none()
+    }
+
+    pub fn set_performance_profile(&mut self, profile: Option<PerformanceProfile>) {
+        if self.performance_profile().is_none() {
+            self.custom_refresh_ms = Some((self.activity_refresh_ms, self.history_refresh_ms));
+        }
+        if let Some((activity, history)) = profile.map(PerformanceProfile::intervals).or(self.custom_refresh_ms) {
+            self.activity_refresh_ms = refresh_ms(activity);
+            self.history_refresh_ms = refresh_ms(history);
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             renderer: Renderer::default(),
+            chart_smoothing: ChartSmoothing::default(),
             close_to_tray: true,
+            show_fps: false,
+            activity_refresh_ms: default_activity_refresh(),
+            history_refresh_ms: default_history_refresh(),
+            custom_refresh_ms: None,
             mode: AppearanceMode::System,
             theme: default_theme_id(),
             custom_themes: Vec::new(),
@@ -290,6 +365,12 @@ pub fn parse_settings(bytes: &[u8]) -> Option<Settings> {
         return None;
     }
     let Ok(Value::Object(mut loaded)) = serde_json::from_slice::<Value>(bytes) else { return None };
+    for (old, key) in [("activityRefresh", "activityRefreshMs"), ("historyRefresh", "historyRefreshMs")] {
+        let seconds = loaded.remove(old).and_then(|v| v.as_u64());
+        if let Some(ms) = loaded.get(key).and_then(Value::as_u64).or_else(|| seconds.map(|v| v.saturating_mul(1000))) {
+            loaded.insert(key.into(), refresh_ms(ms).into());
+        }
+    }
     // The fast path: everything is usable.
     if let Ok(s) = serde_json::from_value::<Settings>(Value::Object(loaded.clone())) {
         return Some(s);
@@ -403,6 +484,30 @@ mod tests {
                 let _ = fs::remove_dir_all(parent);
             }
         }
+    }
+
+    #[test]
+    fn profiles_keep_existing_custom_intervals_across_restarts() {
+        use PerformanceProfile::*;
+        let mut s = parse_settings(br#"{"renderer":"Cpu","activityRefresh":1,"historyRefresh":2,"thumbnails":false}"#).unwrap();
+        assert_eq!(s.performance_profile(), None);
+        for (profile, rates) in [(Performance, (100, 100)), (Balanced, (1000, 5000)), (PowerSaver, (5000, 10000))] {
+            s.set_performance_profile(Some(profile));
+            s = parse_settings(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert_eq!(s.performance_profile(), Some(profile));
+            assert_eq!((s.activity_refresh_ms, s.history_refresh_ms), rates);
+        }
+        s.set_performance_profile(None);
+        assert_eq!((s.activity_refresh_ms, s.history_refresh_ms), (1000, 2000));
+        assert_eq!(s.renderer, Renderer::Cpu);
+    }
+
+    #[test]
+    fn refresh_intervals_migrate_seconds_and_limit_invalid_values() {
+        let old = parse_settings(br#"{"activityRefresh":2,"historyRefresh":30}"#).unwrap();
+        assert_eq!((old.activity_refresh_ms, old.history_refresh_ms), (2000, 10000));
+        let s = parse_settings(br#"{"activityRefreshMs":1,"historyRefreshMs":1032}"#).unwrap();
+        assert_eq!((s.activity_refresh_ms, s.history_refresh_ms), (100, 1000));
     }
 
     #[test]

@@ -131,10 +131,44 @@ def network():
 
 
 class GPUs:
+    NVIDIA_INTERVAL = 2.0
+
     def __init__(self):
         self.nvidia = shutil.which('nvidia-smi')
         self.failures = 0
         self.retry = 0.0
+        self._lock = threading.Lock()
+        self._nvidia_gpus = []
+        self._nvidia_next = 0.0
+        self._nvidia_busy = False
+        if self.nvidia:
+            self._schedule_nvidia(time.monotonic())
+
+    def _schedule_nvidia(self, now):
+        with self._lock:
+            if self._nvidia_busy or now < self.retry or now < self._nvidia_next:
+                return
+            self._nvidia_busy = True
+        threading.Thread(target=self._poll_nvidia, daemon=True).start()
+
+    def _poll_nvidia(self):
+        try:
+            gpus = self.nvidia_sample()
+            with self._lock:
+                self._nvidia_gpus = gpus
+                self.failures = 0
+                self._nvidia_next = time.monotonic() + self.NVIDIA_INTERVAL
+        except (OSError, subprocess.TimeoutExpired):
+            with self._lock:
+                self.failures += 1
+                if self.failures >= 3:
+                    self._nvidia_gpus = []
+                    self.retry = time.monotonic() + 30
+                else:
+                    self._nvidia_next = time.monotonic() + self.NVIDIA_INTERVAL
+        finally:
+            with self._lock:
+                self._nvidia_busy = False
 
     def nvidia_sample(self):
         fields = 'index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw'
@@ -192,16 +226,12 @@ class GPUs:
         return gpus
 
     def sample(self):
-        if self.nvidia and time.monotonic() >= self.retry:
-            try:
-                gpus = self.nvidia_sample()
-                self.failures = 0
-                if gpus:
-                    return gpus, ''
-            except (OSError, subprocess.TimeoutExpired):
-                self.failures += 1
-                if self.failures >= 3:
-                    self.retry = time.monotonic() + 30
+        if self.nvidia:
+            self._schedule_nvidia(time.monotonic())
+            with self._lock:
+                gpus = list(self._nvidia_gpus)
+            if gpus:
+                return gpus, ''
         gpus = self.sysfs_sample()
         if gpus:
             return gpus, ''
@@ -402,6 +432,7 @@ def run():
     net_before, procs_before = network(), {}
     last = time.monotonic()
     _, _, _, procs_before = process_table({}, 0, 1, 0, me)
+    interval = INTERVAL
     deadline = last + FIRST_INTERVAL
     while True:
         while True:
@@ -415,11 +446,14 @@ def run():
             if request is None or request.get('type') == 'close':
                 jobs.put(None)
                 return
-            if isinstance(request, dict):
+            if request.get('type') == 'interval' and isinstance(request.get('ms'), int):
+                interval = max(100, min(1000, request['ms'])) / 1000
+                deadline = last + interval
+            elif isinstance(request, dict):
                 jobs.put(request)
         now = time.monotonic()
         elapsed, last = now - last, now
-        deadline = now + INTERVAL
+        deadline = now + interval
         cpu_now, cores_now = cpu_times()
         net_now = network()
         mem = memory()
