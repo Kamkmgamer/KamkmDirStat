@@ -13,6 +13,7 @@ pub mod history_view;
 pub mod workflow;
 pub mod icons;
 pub mod menus;
+mod navigation;
 pub mod results;
 pub mod reveal;
 pub mod server_state;
@@ -72,6 +73,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
 }
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    navigation::observe(s);
     s.last_system_dark.set(cx.system_dark());
     reveal::observe(s, cx);
     let p = s.palette(cx.system_dark());
@@ -89,6 +91,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         workspace(s, p, insets, width)
     };
     overlays(s, p, el().w_full().h_full().fill(p.canvas).child(layout), window)
+        .on_button(navigation::button)
 }
 
 fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets, width: f32) -> El {

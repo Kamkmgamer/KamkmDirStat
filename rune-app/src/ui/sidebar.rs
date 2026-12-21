@@ -5,9 +5,21 @@ use crate::format::format_bytes;
 use crate::theme::Palette;
 use crate::ui::icons;
 use crate::ui::storage_state;
-use crate::ui::state::{AppState, MachineTab};
+use crate::ui::state::{AppState, MachineTab, ViewTab};
 use crate::ui::{fs, fs_bold, fs_medium, h_div};
 use rune::{Color, El, ScrollSpec, col, el, row, text, text_input};
+
+pub(super) fn select_machine(s: &mut AppState, tab: MachineTab) {
+    if s.machine_tab == tab {
+        return;
+    }
+    s.machine_tab = tab;
+    if s.history_machine.is_none() && matches!(s.active_tab, ViewTab::History | ViewTab::Events) {
+        s.refresh_history_source();
+    }
+    s.settings.last_target = if tab == MachineTab::Remote { "remote" } else { "local" }.into();
+    s.save_prefs();
+}
 
 pub(super) fn machine_segment(s: &AppState, p: Palette) -> El {
     let local_active = s.machine_tab == MachineTab::Local;
@@ -25,12 +37,7 @@ pub(super) fn machine_segment(s: &AppState, p: Palette) -> El {
             .fill(if active { p.surface_overlay } else { Color::TRANSPARENT })
             .border(1.0, if active { p.border_strong } else { Color::TRANSPARENT })
             .hover(p.hover)
-            .on_press(move |s: &mut AppState| {
-                s.machine_tab = tab;
-                // The tab is remembered, as Go's `target`; nothing about the server is.
-                s.settings.last_target = if tab == MachineTab::Remote { "remote" } else { "local" }.into();
-                s.save_prefs();
-            })
+            .on_press(move |s: &mut AppState| select_machine(s, tab))
             .child(icon)
             .child(
                 text(label)
@@ -376,7 +383,7 @@ fn remote_panel(s: &AppState, p: Palette) -> El {
 }
 
 pub fn view(s: &AppState, p: Palette) -> El {
-    if s.active_tab == super::state::ViewTab::Explorer && s.machine_tab == MachineTab::Local {
+    if s.active_tab == ViewTab::Explorer && s.machine_tab == MachineTab::Local {
         return col().h_full().padding(16.0).gap(16.0).fill(p.chrome)
             .child(machine_segment(s, p)).child(super::explorer::places(s, p));
     }
