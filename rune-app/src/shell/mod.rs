@@ -180,6 +180,7 @@ pub fn exit(s: &mut AppState, tx: &mut rune::Tx) {
 pub fn shutdown(s: &mut AppState) {
     s.shell.exiting = true;
     s.explorer.shutdown();
+    s.drive_watch = None;
     #[cfg(windows)]
     tray_windows::remove_icon();
     for which in [MachineTab::Local, MachineTab::Remote] {

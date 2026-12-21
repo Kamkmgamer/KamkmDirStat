@@ -486,6 +486,9 @@ fn main() {
                 s.start_local_monitor();
                 s.start_history_updates();
                 ui::explorer::poll(s);
+                if windowed {
+                    s.start_drive_watch();
+                }
             });
         })
         .run();

@@ -275,6 +275,65 @@ impl Explorer {
     }
 }
 
+fn normalize_local_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    #[cfg(windows)]
+    let normalized = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .to_lowercase();
+    #[cfg(target_os = "macos")]
+    let normalized = raw.to_lowercase();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let normalized = raw.into_owned();
+    PathBuf::from(normalized)
+}
+
+/// Remove stale local navigation targets without disturbing other tabs or SSH.
+pub(super) fn drives_removed(state: &mut AppState, roots: &[PathBuf]) {
+    let normalized_roots: Vec<PathBuf> = roots.iter().map(|r| normalize_local_path(r)).collect();
+    let removed = |path: &Path| {
+        let p = normalize_local_path(path);
+        normalized_roots.iter().any(|root| p.starts_with(root))
+    };
+    if matches!(state.storage_ui.confirm.as_ref().map(|c| &c.action),
+        Some(storage::PendingAction::RecycleLive(paths)) if paths.iter().any(|p| removed(Path::new(p))))
+    {
+        state.storage_ui.confirm = None;
+    }
+    let b = &mut state.explorer;
+    b.local.closed.retain_mut(|t| {
+        if removed(Path::new(&t.path)) {
+            return false;
+        }
+        t.back.retain(|path| !removed(Path::new(path)));
+        t.forward.retain(|path| !removed(Path::new(path)));
+        true
+    });
+    let mut active_removed = false;
+    for (index, tab) in b.local.items.iter_mut().enumerate() {
+        tab.back.retain(|path| !removed(Path::new(path)));
+        tab.forward.retain(|path| !removed(Path::new(path)));
+        if removed(Path::new(&tab.path)) {
+            tab.path = Tab::home(false).path;
+            active_removed |= index == b.local.active;
+        }
+    }
+    if b.clipboard.as_ref().is_some_and(|(paths, _)| paths.iter().any(|path| removed(path))) {
+        b.clipboard = None;
+    }
+    if active_removed && matches!(b.target, Some((MachineTab::Local, _))) {
+        if state.machine_tab == MachineTab::Local {
+            load(state, true);
+            storage::toast(state, "Drive disconnected. Opened Home.");
+        } else {
+            b.target = None;
+            b.generation += 1;
+            b.clear_selection();
+        }
+    }
+}
+
 pub fn disconnect(state: &mut AppState) {
     let browser = &mut state.explorer;
     browser.remote = Tabs::default();
@@ -1277,7 +1336,23 @@ fn places_inner(state: &AppState, palette: Palette) -> El {
         };
         let title = format!("{label} ({})", drive.path.trim_end_matches('\\'));
         let place = link(&drive.path, &title, icons::drive(17.0, palette.text_muted));
+        if cfg!(windows) && drive.kind == crate::backend::drives::DriveKind::Removable {
+            let root = PathBuf::from(&drive.path);
+            let eject = tool("Safely eject drive", icons::up(15.0, palette.text_muted), palette)
+                .on_press(move |s: &mut AppState| {
+                    if cfg!(test) || rune::is_headless() { return; }
+                    let root = root.clone();
+                    storage::bg(s, "eject-drive", move || crate::backend::desktop::eject(&root), |s, result| {
+                        match result {
+                            Ok(()) => { storage::toast(s, "Drive ejected."); s.refresh_drives(); }
+                            Err(e) => storage::toast_error(s, e),
+                        }
+                    });
+                });
+            list = list.child(row().w_full().center_y().child(el().grow(1.0).min_w(0.0).child(place)).child(eject));
+        } else {
             list = list.child(place);
+        }
     }
     if !state.settings.favorites.is_empty() {
         list = list.child(h_div(palette.border));
@@ -1995,6 +2070,54 @@ mod tests {
         assert!(rt.state.explorer.selected.contains(&2));
         assert_eq!(rt.state.settings.explorer_view.step(-100).zoom, 70);
         assert_eq!(rt.state.settings.explorer_view.step(100).zoom, 225);
+    }
+
+    #[test]
+    fn drive_changes_keep_scan_choices_and_clear_only_disconnected_tabs() {
+        use crate::backend::drives::{DriveKind, demo_drives};
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::Explorer;
+        demo(&mut state);
+        let mut fixed = demo_drives().remove(0);
+        let mut usb = fixed.clone();
+        usb.kind = DriveKind::Removable;
+        usb.selected = false;
+        usb.path = if cfg!(windows) { "Z:\\" } else { "/media/USB" }.into();
+        fixed.selected = false;
+        state.drives = vec![fixed.clone()];
+        fixed.selected = true;
+        state.apply_drives(vec![fixed.clone(), usb.clone()]);
+        assert!(!state.drives[0].selected);
+        assert!(!state.drives[1].selected);
+        assert!(state.explorer.selected.contains(&2));
+
+        let folder = Path::new(&usb.path).join("photos").to_string_lossy().into_owned();
+        let other = format!("{}other", fixed.path);
+        let b = &mut state.explorer;
+        b.local.items[0].path = folder.clone();
+        b.local.items[0].back = vec![other.clone(), usb.path.clone()];
+        b.local.items.push(Tab { path: other.clone(), forward: vec![folder.clone()], ..Default::default() });
+        b.local.items.push(Tab { path: folder.clone(), ..Default::default() });
+        b.remote.items.push(Tab { path: folder.clone(), ..Default::default() });
+        let before = b.generation;
+        clipboard(&mut state, true);
+        ask_recycle(&mut state);
+        assert!(state.storage_ui.confirm.is_some());
+        state.apply_drives(vec![fixed.clone()]);
+        assert_eq!(state.drives.len(), 1);
+        assert!(!state.drives[0].selected);
+        let b = &state.explorer;
+        assert_eq!(b.path(), Tab::home(false).path);
+        assert_eq!(b.local.items[0].back, [other.clone()]);
+        assert_eq!(b.local.items[1].path, other);
+        assert!(b.local.items[1].forward.is_empty());
+        assert_eq!(b.local.items[2].path, Tab::home(false).path);
+        assert_eq!(b.remote.items[0].path, folder);
+        assert!(b.generation > before);
+        assert!(b.selected.is_empty());
+        assert!(b.clipboard.is_none());
+        assert!(state.storage_ui.confirm.is_none());
+        assert!(state.storage_ui.toast.is_some());
     }
 
     #[test]

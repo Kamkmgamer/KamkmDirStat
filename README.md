@@ -20,6 +20,8 @@ Browse files without starting a scan. Switch between **List** and **Grid** at th
 
 Hold **Ctrl** and scroll the mouse wheel over the files, or press **Ctrl+Plus** and **Ctrl+Minus**, to resize items. Explorer uses **List** from 70% to 100% and **Grid** from 115% to 225%. The minus and plus buttons beside the view controls do the same. Click the percentage or press **Ctrl+0** to reset to List at 100%.
 
+Explorer and Storage update automatically when you connect or eject a drive. Tabs on a disconnected drive return to Home. Other tabs and the scan selections for drives still connected stay in place.
+
 - **Ctrl+T** opens a new tab at Home with independent history. An SSH tab starts in the server account’s home directory, falling back to the server root. Middle-click a folder or press **Ctrl+Enter** to open that folder in a new tab.
 - **Ctrl+Tab** cycles tabs, **Ctrl+W** closes a tab, **Ctrl+L** edits the address and **Ctrl+F** filters the folder. Use Alt+Left, Alt+Right and Alt+Up to navigate.
 - On Windows, double-click a plain folder shortcut (`.lnk`) to browse its target in the app. Shortcuts to programs still require confirmation.
