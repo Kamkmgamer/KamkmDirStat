@@ -348,7 +348,7 @@ pub fn view(state: &AppState, palette: Palette) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .child(col().growth(rune::GrowthSpec::default()).w_full().virtual_rows(
+        .child(col().growth(rune::GrowthSpec::default()).w_full().virtual_overscan(0.5, 0.2).virtual_rows(
             rows.len(),
             34.0,
             |_: &AppState, index| format!("workflow-app-{index}").into(),

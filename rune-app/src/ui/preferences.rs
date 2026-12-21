@@ -5,7 +5,7 @@ use super::{
     storage_state,
 };
 use crate::{
-    settings::{Renderer},
+    settings::{ChartSmoothing, PerformanceProfile, Renderer},
     theme::Palette,
 };
 use rune::{El, LoginItemStatus, col, el, row, text};
@@ -320,7 +320,117 @@ fn open_login_settings(s: &mut AppState) {
     );
 }
 
-fn general(s: &AppState, p: Palette, body: El, _width: f32) -> El {
+fn rate(key: &'static str, label: &'static str, ms: u64, p: Palette, set: fn(&mut AppState, u64)) -> El {
+    let value = |n: u64| {
+        if n % 1000 == 0 {
+            format!("{} s", n / 1000)
+        } else {
+            format!("{:.1} s", n as f64 / 1000.0)
+        }
+    };
+    let mut presets = row().gap(4.0);
+    for n in [100, 500, 1000, 2000, 5000, 10000] {
+        let name = value(n);
+        presets = presets.child(
+            control(&format!("{key}-{name}"), &name, ms == n, p).on_press(move |s: &mut AppState| {
+                set(s, n);
+                s.save_prefs();
+            }),
+        );
+    }
+    let pos = (ms as f32 - 100.0) / 9900.0;
+    let slider = row()
+        .key(format!("{key}-slider"))
+        .role("slider")
+        .label(label)
+        .focusable(true)
+        .range_value(ms as f64 / 1000.0, 0.1, 10.0)
+        .w_full()
+        .h(26.0)
+        .center_y()
+        .on_set_value(move |s: &mut AppState, v, _| {
+            set(s, crate::settings::refresh_ms((v * 1000.0).round() as u64));
+            s.save_prefs();
+        })
+        .on_key(move |s: &mut AppState, ev, tx| {
+            let next = match ev.key {
+                rune::Key::Left | rune::Key::Down => ms.saturating_sub(100),
+                rune::Key::Right | rune::Key::Up => ms + 100,
+                rune::Key::Home => 100,
+                rune::Key::End => 10000,
+                _ => return false,
+            };
+            set(s, crate::settings::refresh_ms(next));
+            s.save_prefs();
+            tx.instant();
+            true
+        })
+        .on_drag(move |s: &mut AppState, d: &mut rune::Drag, tx| {
+            if d.phase == rune::Phase::Down {
+                d.data = ms as f32;
+            }
+            let fraction = ((d.x - 8.0) / (d.w - 16.0).max(1.0)).clamp(0.0, 1.0);
+            let selected = if d.cancelled() {
+                d.data as u64
+            } else {
+                100 + (fraction * 99.0).round() as u64 * 100
+            };
+            set(s, selected);
+            if d.phase == rune::Phase::Up {
+                s.save_prefs();
+            }
+            tx.instant();
+        })
+        .child(el().grow(pos).h(4.0).fill(p.accent).radius(2.0))
+        .child(el().size(16.0, 16.0).fill(p.accent).border(3.0, p.accent_fg).radius(8.0))
+        .child(el().grow(1.0 - pos).h(4.0).fill(p.border_strong).radius(2.0));
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(text(label).font(fs_medium(14.0)).color(p.text))
+                .child(text(value(ms)).font(super::fs_bold(15.0)).color(p.accent_text)),
+        )
+        .child(slider)
+        .child(presets)
+}
+
+fn performance_profile(s: &AppState, p: Palette, width: f32) -> El {
+    use PerformanceProfile::*;
+    let selected = s.settings.performance_profile();
+    let mut options = vec![
+        ("Power saver", Some(PowerSaver)),
+        ("Balanced", Some(Balanced)),
+        ("Performance", Some(Performance)),
+    ];
+    if s.settings.has_custom_refresh() {
+        options.push(("Custom", None));
+    }
+    let selector = choices("profile", selected, &options, p, |s, profile| {
+        s.settings.set_performance_profile(profile);
+    });
+    let hint = match selected {
+        Some(PowerSaver) => "Redraw charts less often to save power.",
+        Some(Balanced) => "Default refresh rates for everyday use.",
+        Some(Performance) => "Show live changes as quickly as possible. Uses more CPU.",
+        None => "Your own refresh rates. Switch back to Custom to restore them.",
+    };
+    let title = section("Performance profile", p);
+    let line = if width >= 610.0 {
+        row().w_full().center_y().justify_between()
+    } else {
+        col().w_full().gap(8.0)
+    };
+    col().w_full().gap(6.0)
+        .child(line.child(title).child(selector))
+        .child(text(hint).font(fs(12.5)).color(p.text_muted).w_full().wrap())
+}
+
+fn general(s: &AppState, p: Palette, body: El, width: f32) -> El {
     let enabled = s.preferences.login == Some(LoginItemStatus::Enabled);
     let requires_approval = s.preferences.login == Some(LoginItemStatus::RequiresApproval);
     let hint = match s.preferences.login {
@@ -383,7 +493,34 @@ fn general(s: &AppState, p: Palette, body: El, _width: f32) -> El {
         ),
         p,
     ));
-    let mut body = body.child(app);
+    app = app.child(h_div(p.border)).child(setting(
+        "Frame rate", "Show the frame rate while the window is updating.",
+        toggle("show-fps", "Frame rate", s.settings.show_fps, p)
+            .on_press(|s: &mut AppState| {
+                s.settings.show_fps = !s.settings.show_fps;
+                s.save_prefs();
+            }), p));
+    let mut body = body
+        .child(app)
+        .child(card(p)
+            .child(performance_profile(s, p, width))
+            .child(h_div(p.border))
+            .child(rate("activity", "Activity", s.settings.activity_refresh_ms, p, |s, v| s.settings.activity_refresh_ms = v))
+            .child(h_div(p.border))
+            .child(rate("history", "Live history", s.settings.history_refresh_ms, p, |s, v| s.settings.history_refresh_ms = v))
+            .child(h_div(p.border))
+            .child(setting(
+                "Chart smoothing",
+                "Smooth short spikes in new Activity readings. The numbers stay live.",
+                choices("chart-smoothing", s.settings.chart_smoothing, &[
+                    ("Raw", ChartSmoothing::Raw),
+                    ("Balanced", ChartSmoothing::Balanced),
+                    ("Smooth", ChartSmoothing::Smooth),
+                ], p, |s, mode| s.settings.chart_smoothing = mode),
+                p,
+            )))
+        .child(text("Drag a slider or use the arrow keys to adjust by 0.1 seconds. Activity always shows the last minute.")
+            .font(fs(12.5)).color(p.text_muted).w_full().wrap());
     if cfg!(windows) {
         let behavior = card(p).child(setting(
             "Close to system tray", "Keep monitoring when the window closes. Turn off to quit instead.",

@@ -53,6 +53,14 @@ pub struct GpuSample {
     pub mem_total_bytes: Option<u64>,
 }
 
+/// Average utilization across adapters that supply a reading, including idle adapters.
+pub(crate) fn gpu_average(sample: &MonitorSample) -> Option<f32> {
+    let (sum, count) = sample.gpus.iter().filter_map(|gpu| gpu.util)
+        .filter(|value| value.is_finite())
+        .fold((0.0, 0u32), |(sum, count), value| (sum + value, count + 1));
+    (count != 0).then(|| sum / count as f32)
+}
+
 impl GpuSample {
     /// Builds an entry from what the samplers report, filling the legacy fields too.
     pub fn new(
@@ -216,12 +224,18 @@ pub struct MonitorSample {
     pub processes_complete: bool,
 }
 
-/// Number of points the sparkline rings keep.
+/// Number of points used as the fallback window when samples carry no timestamps,
+/// and the number of columns in the high-core-count heat map.
 pub const SPARK_LEN: usize = 60;
+/// Fixed time span shown across every Activity chart (one minute), regardless of update rate.
+pub const SPARK_WINDOW_MS: i64 = 60_000;
+/// Safety cap on retained points in one minute (covers 10 Hz sampling plus jitter).
+pub const SPARK_MAX_POINTS: usize = 660;
 
-/// Rolling history for the sparklines.
+/// Rolling history for the sparklines (always retains the last minute).
 #[derive(Debug, Clone, Default)]
 pub struct MonitorHistoryRing {
+    pub times: VecDeque<i64>,
     pub cpu: VecDeque<f32>,
     pub mem: VecDeque<f32>,
     pub gpu: VecDeque<f32>,
@@ -232,29 +246,48 @@ pub struct MonitorHistoryRing {
 
 impl MonitorHistoryRing {
     pub fn push(&mut self, s: &MonitorSample) {
-        let push_cap = |q: &mut VecDeque<f32>, v: f32| {
-            if q.len() >= SPARK_LEN {
-                q.pop_front();
-            }
-            q.push_back(v);
-        };
-        push_cap(&mut self.cpu, s.cpu_pct.clamp(0.0, 100.0));
+        self.times.push_back(s.timestamp_ms);
+        self.cpu.push_back(s.cpu_pct.clamp(0.0, 100.0));
         let mem_pct = if s.mem_total > 0 {
             (s.mem_used as f32 / s.mem_total as f32) * 100.0
         } else {
             0.0
         };
-        push_cap(&mut self.mem, mem_pct.clamp(0.0, 100.0));
+        self.mem.push_back(mem_pct.clamp(0.0, 100.0));
         let gpu_pct = s.gpus.iter().map(|g| g.util_pct).fold(0.0f32, f32::max);
-        push_cap(&mut self.gpu, gpu_pct.clamp(0.0, 100.0));
-        push_cap(&mut self.net_rx, s.net_rx_bps as f32);
-        push_cap(&mut self.net_tx, s.net_tx_bps as f32);
+        self.gpu.push_back(gpu_pct.clamp(0.0, 100.0));
+        self.net_rx.push_back(s.net_rx_bps as f32);
+        self.net_tx.push_back(s.net_tx_bps as f32);
 
         if self.per_core.len() != s.per_core.len() {
             self.per_core = vec![VecDeque::with_capacity(SPARK_LEN); s.per_core.len()];
         }
         for (ring, &val) in self.per_core.iter_mut().zip(s.per_core.iter()) {
-            push_cap(ring, val.clamp(0.0, 100.0));
+            ring.push_back(val.clamp(0.0, 100.0));
+        }
+
+        // Keep one full minute of timed samples (plus one anchor sample at/before the left edge
+        // so the curve exits cleanly at x = 0). Samples without timestamps fall back to SPARK_LEN.
+        let cutoff = s.timestamp_ms.saturating_sub(SPARK_WINDOW_MS);
+        while self.times.len() > SPARK_MAX_POINTS
+            || (s.timestamp_ms <= 0 && self.times.len() > SPARK_LEN)
+            || (s.timestamp_ms > 0
+                && self.times.len() > 2
+                && self.times[0] > 0
+                && self.times[1] <= cutoff)
+        {
+            self.times.pop_front();
+            let keep = self.times.len();
+            if self.cpu.len() > keep { self.cpu.pop_front(); }
+            if self.mem.len() > keep { self.mem.pop_front(); }
+            if self.gpu.len() > keep { self.gpu.pop_front(); }
+            if self.net_rx.len() > keep { self.net_rx.pop_front(); }
+            if self.net_tx.len() > keep { self.net_tx.pop_front(); }
+            for ring in &mut self.per_core {
+                if ring.len() > keep {
+                    ring.pop_front();
+                }
+            }
         }
     }
 }
@@ -582,6 +615,7 @@ pub fn action_queue(capacity: usize) -> (mpsc::SyncSender<MonitorAction>, Action
 /// publish what it learns.
 #[derive(Clone)]
 pub struct RunContext {
+    pub(crate) sample_ms: Arc<AtomicU64>,
     pub cancel: CancelToken,
     pub actions: ActionReceiver,
     update: Updater,
@@ -597,7 +631,7 @@ impl RunContext {
         machine: &str,
         on_sample: Option<SampleHook>,
     ) -> Self {
-        RunContext { cancel, actions, update, machine: machine.to_string(), on_sample }
+        RunContext { sample_ms: Arc::new(AtomicU64::new(1000)), cancel, actions, update, machine: machine.to_string(), on_sample }
     }
 
     pub fn machine(&self) -> &str {
@@ -815,6 +849,7 @@ impl MonitorTarget {
 
 #[derive(Default)]
 struct SessionShared {
+    listener: Option<mpsc::SyncSender<()>>,
     status: MonitorStatus,
     generation: u64,
     cancel: Option<CancelToken>,
@@ -825,6 +860,7 @@ struct SessionShared {
 /// selecting another one never stops the first. Dropping a session stops it.
 pub struct MonitorSession {
     shared: Arc<Mutex<SessionShared>>,
+    sample_ms: Arc<AtomicU64>,
     timings: SuperviseTimings,
 }
 
@@ -847,7 +883,23 @@ impl MonitorSession {
 
     /// A session with other reconnect timings (for tests).
     pub fn with_timings(timings: SuperviseTimings) -> Self {
-        MonitorSession { shared: Arc::new(Mutex::new(SessionShared::default())), timings }
+        MonitorSession {
+            shared: Arc::new(Mutex::new(SessionShared::default())),
+            sample_ms: Arc::new(AtomicU64::new(1000)),
+            timings,
+        }
+    }
+
+    /// Notify the current view once, coalescing samples while it catches up.
+    pub fn changes(&self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.shared.lock().unwrap().listener = Some(tx);
+        rx
+    }
+
+    /// Slower display rates must still collect a reading each second for history.
+    pub fn set_interval_ms(&self, ms: u64) {
+        self.sample_ms.store(ms.clamp(100, 1000), Ordering::Relaxed);
     }
 
     /// Monitors `target`, replacing whatever the session was monitoring. Returns at once;
@@ -883,6 +935,7 @@ impl MonitorSession {
         };
         let shared = self.shared.clone();
         let timings = self.timings.clone();
+        let interval = self.sample_ms.clone();
         let machine = machine.to_string();
         let spawned = std::thread::Builder::new().name("monitor-session".into()).spawn(move || {
             let update = {
@@ -893,10 +946,18 @@ impl MonitorSession {
                         return false;
                     }
                     f(&mut st.status);
+                    if let Some(tx) = &st.listener {
+                        let _ = tx.try_send(());
+                    }
                     true
                 })
             };
-            let result = supervise(&cancel, &*runner, &update, &rx, &machine, on_sample, &timings);
+            let run = |ctx: &RunContext| {
+                let mut ctx = ctx.clone();
+                ctx.sample_ms = interval.clone();
+                runner(&ctx)
+            };
+            let result = supervise(&cancel, &run, &update, &rx, &machine, on_sample, &timings);
             cancel.cancel();
             let mut st = shared.lock().unwrap();
             if st.generation != generation {
@@ -910,12 +971,14 @@ impl MonitorSession {
             if let Err(RunError::Failed(message)) = result {
                 st.status.error = Some(message);
             }
+            st.listener = None;
         });
         if let Err(e) = spawned {
             let mut st = self.shared.lock().unwrap();
             st.status.running = false;
             st.status.connecting = false;
             st.status.error = Some(format!("Could not start the monitor: {e}"));
+            st.listener = None;
         }
     }
 
@@ -928,6 +991,7 @@ impl MonitorSession {
         st.generation += 1;
         st.writes = None;
         st.status.running = false;
+        st.listener = None;
         st.status.connecting = false;
         st.status.reconnecting = false;
     }
@@ -1013,10 +1077,8 @@ pub(crate) trait NativeSampler {
 /// How long the samplers measure before their first sample. It is shorter than the usual
 /// second so the view shows figures almost as soon as it opens.
 pub const FIRST_SAMPLE_DELAY: Duration = Duration::from_millis(250);
-/// Time between samples.
-pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Runs a native sampler: hello, then a sample about once a second, with actions carried
+/// Runs a native sampler: hello, then samples on the visible chart's schedule, with actions carried
 /// out beside the sampling (monitor.go's runLocalMonitor on Windows and macOS).
 #[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run_native<S: NativeSampler>(ctx: &RunContext, mut sampler: S) -> Result<(), RunError> {
@@ -1043,7 +1105,8 @@ pub(crate) fn run_native<S: NativeSampler>(ctx: &RunContext, mut sampler: S) -> 
     };
     let result = (|| {
         sampler.sample(); // the first sample only sets the starting counters
-        if !ctx.cancel.sleep(FIRST_SAMPLE_DELAY) {
+        let interval = || Duration::from_millis(ctx.sample_ms.load(Ordering::Relaxed));
+        if !ctx.cancel.sleep(FIRST_SAMPLE_DELAY.min(interval())) {
             return Err(RunError::Canceled);
         }
         let mut next = Instant::now();
@@ -1051,10 +1114,10 @@ pub(crate) fn run_native<S: NativeSampler>(ctx: &RunContext, mut sampler: S) -> 
             if !ctx.publish_sample(sampler.sample()) {
                 return Err(RunError::Canceled);
             }
-            next += SAMPLE_INTERVAL;
+            next += interval();
             let now = Instant::now();
             if next < now {
-                next = now;
+                next = now + interval();
             }
             if !ctx.cancel.sleep(next - now) {
                 return Err(RunError::Canceled);
@@ -1519,6 +1582,34 @@ mod tests {
         let d = MonitorAction::drop_caches(3, None);
         assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"id":3,"type":"dropcaches"}"#);
         assert!(!format!("{a:?}").contains("pw\""), "Debug must not show the password");
+    }
+
+    #[test]
+    #[ignore = "measures the host's live hardware counters"]
+    fn measure_fast_local_sampling() {
+        let session = MonitorSession::new();
+        session.set_interval_ms(100);
+        let changes = session.changes();
+        session.start(MonitorTarget::local());
+        let read = || {
+            loop {
+                changes.recv_timeout(Duration::from_secs(10)).expect("monitor stopped or timed out");
+                let status = session.status();
+                if status.sample.is_some() {
+                    return (status.seq, Instant::now());
+                }
+            }
+        };
+        let (start_seq, start) = read();
+        let average_ms = loop {
+            let (seq, now) = read();
+            if seq >= start_seq + 20 {
+                break now.duration_since(start).as_secs_f64() * 1000.0 / (seq - start_seq) as f64;
+            }
+        };
+        session.stop();
+        eprintln!("Local monitor averaged {average_ms:.1} ms between readings at the 100 ms setting");
+        assert!((80.0..150.0).contains(&average_ms));
     }
 
     #[test]

@@ -1,3 +1,9 @@
+/// Process commands can contain whole scripts. Only flatten their table
+/// previews, keeping the original for filtering and confirmation.
+pub fn process_line(value: &str) -> String {
+    value.replace(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'), " ")
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     if bytes < 1024 {

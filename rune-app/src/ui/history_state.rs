@@ -84,6 +84,8 @@ pub struct HistoryUi {
     pub processes: ProcessPanel,
     /// The chart's laid-out size in points.
     pub chart_size: (f32, f32),
+    /// Only changes when a query result or live sample replaces plotted values.
+    pub(super) chart_revision: u64,
     request: u64,
     process_request: u64,
 
@@ -118,6 +120,7 @@ impl Default for HistoryUi {
             drag: None,
             processes: ProcessPanel::Hint,
             chart_size: (0.0, 0.0),
+            chart_revision: 0,
             request: 0,
             process_request: 0,
             event_search: TextEdit::default(),
@@ -705,6 +708,7 @@ impl AppState {
                         }
                         h.storage_warning = r.storage_warning;
                         h.error = None;
+                        h.chart_revision = h.chart_revision.wrapping_add(1);
                         h.data = Some(data);
                         if let Some(c) = h.cursor {
                             s.load_history_processes(c, false);
@@ -993,17 +997,51 @@ impl AppState {
         );
     }
 
-    /// Every five seconds: new events, and the chart while the History tab shows a live range.
-    pub fn history_tick(&mut self) {
-        self.poll_event_popups();
-        match self.active_tab {
-            ViewTab::Events => self.load_events(),
-            ViewTab::History if !self.workflow.visible && self.hist.custom.is_none() && self.hist.drag.is_none() => self.load_history(),
-            _ => {}
-        }
+    pub(super) fn live_history(&self) -> bool {
+        self.active_tab == ViewTab::History && !self.shell.hidden && !self.appearance_open
+            && !self.workflow.visible && self.hist.custom.is_none() && self.hist.drag.is_none()
     }
 
-    /// Starts the five-second updates (once).
+    /// Update the right edge directly from the live monitor. Do not reload the
+    /// database, process snapshots and alert list ten times per second.
+    pub(super) fn history_sample(&mut self, which: MachineTab) -> bool {
+        if !self.live_history() || self.settings.history_refresh_ms >= 1000 || self.hist.loading {
+            return false;
+        }
+        let ws = self.ws(which);
+        if self.shown_history_machine() != ws.mon.machine {
+            return false;
+        }
+        let Some(sample) = ws.monitor_sample.as_ref() else { return false };
+        let point = HistoryStore::live_point(sample);
+        let at = sample.timestamp_ms;
+        let Some(data) = self.hist.data.as_mut() else { return false };
+        if data.points.last().is_some_and(|p| p.time >= point.time) { return false; }
+        data.to_ms = data.to_ms.max(at);
+        self.hist.chart_revision = self.hist.chart_revision.wrapping_add(1);
+        data.points.push(point);
+        true
+    }
+
+    fn history_tick(&mut self, elapsed_ms: u64) -> bool {
+        if self.live_history() && !self.hist.loading && elapsed_ms >= self.settings.history_refresh_ms.max(1000) {
+            self.load_history();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn poll_history(&mut self, tx: &mut rune::Tx) -> bool {
+        if !self.hist.updates_started || !self.live_history() || self.hist.loading {
+            return false;
+        }
+        let elapsed = (chrono::Utc::now().timestamp_millis() - self.history_refreshed_ms).max(0) as u64;
+        if self.history_tick(elapsed) { return true; }
+        tx.wake_after(Duration::from_millis(self.settings.history_refresh_ms.max(1000) - elapsed));
+        false
+    }
+
+    /// Starts the history timer once.
     pub fn start_history_updates(&mut self) {
         if self.hist.updates_started {
             return;
@@ -1016,8 +1054,10 @@ impl AppState {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 handle.update_if(|s, _| {
-                    s.history_tick();
-                    matches!(s.active_tab, ViewTab::History | ViewTab::Events)
+                    s.poll_event_popups();
+                    let showing = s.active_tab == ViewTab::Events && !s.appearance_open && !s.shell.hidden;
+                    if showing { s.load_events(); }
+                    showing
                 });
             }
         });
@@ -1099,6 +1139,27 @@ mod tests {
 
     fn pt(t: f64, cpu: f64) -> Point {
         Point { time: t, cpu, ..Default::default() }
+    }
+
+    #[test]
+    fn history_refresh_respects_live_interval_and_zoom() {
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::History;
+        state.settings.history_refresh_ms = 10_000;
+        assert!(!state.history_tick(5000));
+        assert!(state.history_tick(10_000));
+        state.hist.custom = Some((0, 60_000));
+        assert!(!state.history_tick(20_000));
+        state.hist.custom = None;
+        state.settings.history_refresh_ms = 100;
+        assert!(!state.history_tick(100));
+        assert!(state.history_tick(1000));
+        state.local.mon.machine = "local".into();
+        state.local.monitor_sample = Some(Arc::new(crate::backend::monitor::MonitorSample {
+            timestamp_ms: chrono::Utc::now().timestamp_millis() + 100, ..Default::default()
+        }));
+        assert!(state.history_sample(MachineTab::Local));
+        assert!(!state.history_sample(MachineTab::Local));
     }
 
     #[test]

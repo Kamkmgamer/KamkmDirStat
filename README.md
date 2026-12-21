@@ -72,7 +72,9 @@ The app's own indexes are kept in `%LOCALAPPDATA%\KamkmDirStat\drives` and leave
 
 ## Activity monitor
 
-The **Activity** tab (Ctrl+2) shows CPU, memory, GPU and network use, updated every second, with the last minute drawn as a line. Below are per-core CPU use, a memory breakdown (used, cache and free, plus swap), each GPU, each network interface, and the busiest processes by CPU and memory. Filter the process list or sort it by any column. One machine is shown at a time, chosen by the tab in the panel on the left; the other one keeps being monitored out of sight.
+Use **Pause charts** to inspect the last minute while sampling continues. Under **Settings → General → Chart smoothing**, choose **Raw**, **Balanced** or **Smooth** for new points. Existing points keep their values.
+
+The **Activity** tab (Ctrl+2) shows CPU, memory, GPU and network use. The charts refresh every second by default and always show the last minute. The lines smooth rapid fluctuations, and hovering shows the plotted values. The numeric readouts show the latest readings. Below are per-core CPU use, a memory breakdown (used, cache and free, plus swap), each GPU, each network interface, and the busiest processes by CPU and memory. Filter the process list or sort it by any column. Choose a machine in the panel on the left. The other machine keeps monitoring in the background.
 
 On this PC the monitor uses the same system information as Task Manager. Memory is split into in use, standby (cached file data) and free, with the commit charge below. GPU use comes from the Windows GPU performance counters, which cover NVIDIA, AMD and Intel graphics; `nvidia-smi` adds temperature and power when installed. Process memory is the private working set, as in Task Manager.
 
@@ -100,7 +102,16 @@ Every action asks for confirmation. On servers, init, kernel threads and the pro
 
 Select the sliders in the title bar or press **Ctrl+,** (⌘, on macOS).
 
-**General** controls startup at sign-in, the renderer. Startup is per user and off until enabled. macOS login registration requires a packaged app on macOS 13 or newer.
+**General** controls startup at sign-in, the renderer and refresh intervals. Startup is per user and off until enabled. macOS login registration requires a packaged app on macOS 13 or newer. **Balanced** is the default performance profile. The profiles adjust how often Activity and live History refresh. The renderer, background recording and alerts have independent settings.
+
+| Performance profile | Activity | Live History |
+| --- | ---: | ---: |
+| Power saver | 5 s | 10 s |
+| Balanced | 1 s | 5 s |
+| Performance | 0.1 s | 0.1 s |
+
+Select a profile to apply both rates immediately. Drag either slider or use the arrow keys to adjust it from **0.1 to 10 seconds** in 0.1-second steps. A combination outside the presets appears as **Custom**. You can switch to a preset and return to Custom later, even after restarting.
+
 **Auto** lets Rune use hardware acceleration where available. Restart the app to apply renderer changes. CPU mode can still use graphics hardware for video. GPU mode requires a compatible adapter. If GPU startup fails, set `RUNE_CPU_FIRST=only` to open the app and change the setting back.
 
 ### Appearance

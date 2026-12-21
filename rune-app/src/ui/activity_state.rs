@@ -14,12 +14,13 @@
 use crate::backend::history::HistoryStore;
 use crate::backend::monitor::{
     MonitorAction, MonitorHello, MonitorSample, MonitorSession, MonitorStatus, MonitorTarget, ProcessSample,
-    SampleHook,
+    SampleHook, gpu_average,
 };
 use crate::format::format_bytes;
-use crate::ui::activity_layout::DashState;
+use crate::ui::activity_layout::{self, DashState, Rect};
 use crate::ui::state::{AppState, MachineTab, MachineWorkspace, ProcSortCol, ViewTab};
 use rune::TextEdit;
+use std::cell::{Ref, RefCell};
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -51,6 +52,10 @@ pub struct MonitorView {
     pub machine: String,
     pub hello: Option<MonitorHello>,
     pub last_seq: u64,
+    last_display: Option<std::time::Instant>,
+    /// Changes whenever a displayed sample or chart is replaced, including demo samples.
+    pub(super) display_revision: u64,
+    pending_ring: Option<(crate::backend::monitor::MonitorHistoryRing, Arc<MonitorSample>)>,
     pub reconnecting: bool,
     /// Actions sent and not yet answered: (id, label).
     pub pending: Vec<(i64, String)>,
@@ -92,29 +97,56 @@ pub enum PendingAction {
 /// The Activity tab's own state: layout, the confirmation dialog and pointer feedback.
 pub struct ActivityUi {
     pub dash: DashState,
+    placement: RefCell<Option<DashboardPlacement>>,
     /// The dashboard's laid-out rectangle in window points.
     pub dash_rect: [f32; 4],
     pub drag: Option<crate::ui::activity::CardDrag>,
     pub resize: Option<crate::ui::activity::CardResize>,
-    /// The sparkline and sample index under the pointer.
-    pub spark_hover: Option<(&'static str, usize)>,
+    /// The sparkline and hovered age from the right edge in milliseconds (0..=60_000).
+    pub spark_hover: Option<(&'static str, i64)>,
+    pub paused_graph: Option<(MachineTab, crate::backend::monitor::MonitorHistoryRing)>,
+    pub(super) paused_graph_revision: u64,
     pub confirm: Option<MonitorConfirm>,
     pub password: TextEdit,
     pub next_action_id: i64,
+}
+
+pub(super) struct DashboardPlacement {
+    dash: DashState,
+    no_gpu: bool,
+    width: f32,
+    pub cards: Vec<(&'static str, Rect)>,
+    pub height: f32,
 }
 
 impl ActivityUi {
     pub fn new(saved: &crate::settings::ActivityLayout) -> Self {
         ActivityUi {
             dash: DashState::load(saved),
+            placement: RefCell::new(None),
             dash_rect: [0.0; 4],
             drag: None,
             resize: None,
             spark_hover: None,
+            paused_graph: None,
+            paused_graph_revision: 0,
             confirm: None,
             password: TextEdit::default(),
             next_action_id: 0,
         }
+    }
+
+    pub(super) fn placement(&self, no_gpu: bool, width: f32) -> Ref<'_, DashboardPlacement> {
+        let cached = self.placement.borrow();
+        if cached.as_ref().is_none_or(|p| p.no_gpu != no_gpu || p.width != width || p.dash != self.dash) {
+            drop(cached);
+            let ids = self.dash.visible(no_gpu);
+            let (rects, height) = activity_layout::place(&self.dash, &ids, no_gpu, width);
+            let cards = ids.into_iter().filter_map(|id| Some((id, *rects.get(id)?))).collect();
+            self.placement.replace(Some(DashboardPlacement { dash: self.dash.clone(), no_gpu, width, cards, height }));
+            return Ref::map(self.placement.borrow(), |p| p.as_ref().expect("dashboard placement just computed"));
+        }
+        Ref::map(cached, |p| p.as_ref().expect("dashboard placement is cached"))
     }
 }
 
@@ -182,25 +214,34 @@ pub fn can_free_cache(priv_: &str) -> bool {
 
 /// The processes matching the filter (name, exact PID, user or path), sorted as the column
 /// headers say, ties broken by CPU and then memory (Go: `filterProcesses` and `PROC_SORTS`).
-pub fn sorted_processes<'a>(sample: &'a MonitorSample, filter: &str, sort: ProcSortCol, desc: bool) -> Vec<&'a ProcessSample> {
+pub(super) fn sorted_process_indices(sample: &MonitorSample, filter: &str, sort: ProcSortCol, desc: bool) -> Vec<usize> {
     let q = filter.trim().to_lowercase();
-    let mut list: Vec<&ProcessSample> = sample
+    let mut list: Vec<usize> = sample
         .processes
         .iter()
-        .filter(|p| {
+        .enumerate()
+        .filter(|(_, p)| {
             q.is_empty()
                 || p.name.to_lowercase().contains(&q)
                 || p.pid.to_string() == q
                 || p.user.to_lowercase().contains(&q)
                 || p.cmd.to_lowercase().contains(&q)
         })
+        .map(|(i, _)| i)
         .collect();
+    // Compute case-folded sort values once, outside the comparator.
+    let sort_key: Option<Vec<String>> = match sort {
+        ProcSortCol::Name => Some(sample.processes.iter().map(|p| p.name.to_lowercase()).collect()),
+        ProcSortCol::User => Some(sample.processes.iter().map(|p| p.user.to_lowercase()).collect()),
+        _ => None,
+    };
     let dir = |o: CmpOrdering| if desc { o.reverse() } else { o };
-    list.sort_by(|a, b| {
+    list.sort_by(|&ai, &bi| {
+        let (a, b) = (&sample.processes[ai], &sample.processes[bi]);
         let primary = match sort {
-            ProcSortCol::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            ProcSortCol::Name => sort_key.as_ref().map_or(CmpOrdering::Equal, |keys| keys[ai].cmp(&keys[bi])),
             ProcSortCol::Pid => a.pid.cmp(&b.pid),
-            ProcSortCol::User => a.user.to_lowercase().cmp(&b.user.to_lowercase()).then_with(|| a.user.cmp(&b.user)),
+            ProcSortCol::User => sort_key.as_ref().map_or(CmpOrdering::Equal, |keys| keys[ai].cmp(&keys[bi])).then_with(|| a.user.cmp(&b.user)),
             ProcSortCol::Cpu => a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(CmpOrdering::Equal),
             ProcSortCol::Memory => a.mem_bytes.cmp(&b.mem_bytes),
         };
@@ -222,12 +263,6 @@ pub fn press_sort(s: &mut AppState, col: ProcSortCol) {
     }
 }
 
-/// The average use of the GPUs that report it (Go: `gpuAverage`).
-pub fn gpu_average(s: &MonitorSample) -> Option<f32> {
-    let known: Vec<f32> = s.gpus.iter().filter_map(|g| g.util).collect();
-    if known.is_empty() { None } else { Some(known.iter().sum::<f32>() / known.len() as f32) }
-}
-
 // ---- Sessions ----
 
 /// The status figures whose change wakes the UI.
@@ -244,13 +279,39 @@ fn signature(st: &MonitorStatus) -> (u64, bool, bool, bool, usize, Option<i64>, 
     )
 }
 
-/// The sample hook that records every sample, with its full process list, in the history.
+/// Keep durable history and process snapshots at one-second resolution even at 10 Hz.
 pub fn history_hook(store: &HistoryStore) -> SampleHook {
     let store = store.clone();
-    Arc::new(move |machine: &str, sample: &MonitorSample| store.record(machine, sample))
+    let due = std::sync::Mutex::new(None::<std::time::Instant>);
+    Arc::new(move |machine: &str, sample: &MonitorSample| {
+        let now = std::time::Instant::now();
+        let mut next = due.lock().unwrap();
+        if next.is_some_and(|at| now + Duration::from_millis(35) < at) {
+            return;
+        }
+        let base = next
+            .filter(|&at| at + Duration::from_millis(500) >= now)
+            .unwrap_or(now);
+        *next = Some(base + Duration::from_secs(1));
+        drop(next);
+        store.record(machine, sample);
+    })
 }
 
 impl AppState {
+    pub(super) fn toggle_activity_charts(&mut self) {
+        if self.act.paused_graph.as_ref().is_some_and(|(machine, _)| *machine == self.machine_tab) {
+            self.act.paused_graph = None;
+        } else {
+            let ws = self.active_ws();
+            let revision = ws.mon.display_revision;
+            let ring = ws.monitor_ring.clone();
+            self.act.paused_graph = Some((self.machine_tab, ring));
+            self.act.paused_graph_revision = revision;
+        }
+        self.act.spark_hover = None;
+    }
+
     pub fn ws(&self, which: MachineTab) -> &MachineWorkspace {
         match which {
             MachineTab::Local => &self.local,
@@ -292,6 +353,9 @@ impl AppState {
             mon.machine = session.status().machine;
             mon.hello = None;
             mon.last_seq = 0;
+            mon.last_display = None;
+            mon.display_revision = mon.display_revision.wrapping_add(1);
+            mon.pending_ring = None;
             mon.reconnecting = false;
             mon.pending.clear();
             mon.notice = None;
@@ -304,26 +368,30 @@ impl AppState {
         if which == self.machine_tab {
             self.act.spark_hover = None;
         }
+        if self.act.paused_graph.as_ref().is_some_and(|(m, _)| *m == which) {
+            self.act.paused_graph = None;
+        }
         self.follow_monitor_machine(which);
         let Some(handle) = self.handle.clone() else { return };
         let generation = self.ws(which).mon.generation.clone();
-        let _ = std::thread::Builder::new().name("monitor-poll".into()).spawn(move || {
+        let changes = session.changes();
+        let _ = std::thread::Builder::new().name("monitor-view".into()).spawn(move || {
             let mut last = None;
-            let mut fast = true;
             loop {
-                // Poll often until the first figures arrive, then a few times a second.
-                std::thread::sleep(Duration::from_millis(if fast { 100 } else { 250 }));
                 if generation.load(Ordering::SeqCst) != token {
                     return;
                 }
                 let st = session.status();
-                fast = st.sample.is_none() && st.running;
                 let sig = signature(&st);
                 if last.as_ref() != Some(&sig) {
                     last = Some(sig);
                     handle.update_if(move |s, _| s.poll_monitor_for_view(which, token));
                 }
                 if !st.running {
+                    return;
+                }
+                if changes.recv().is_err() {
+                    handle.update_if(move |s, _| s.poll_monitor_for_view(which, token));
                     return;
                 }
             }
@@ -372,13 +440,63 @@ impl AppState {
         ws.monitor_running = false;
     }
 
+    pub(crate) fn update_sample_intervals(&self) {
+        let history = self.live_history().then(|| self.shown_history_machine());
+        for which in [MachineTab::Local, MachineTab::Remote] {
+            let ws = self.ws(which);
+            let Some(session) = &ws.mon.session else { continue };
+            let ms = if !self.appearance_open && !self.shell.hidden && self.active_tab == ViewTab::Activity && self.machine_tab == which {
+                self.settings.activity_refresh_ms
+            } else if history.as_ref() == Some(&ws.mon.machine) {
+                self.settings.history_refresh_ms
+            } else {
+                1000
+            };
+            session.set_interval_ms(ms);
+        }
+    }
+
+    /// Slow display intervals need their own deadline between the history sampler's
+    /// one-second ticks. Keep only the latest snapshot with the buffered chart.
+    pub(super) fn poll_activity(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.appearance_open || self.shell.hidden || self.active_tab != ViewTab::Activity {
+            return false;
+        }
+        let interval = Duration::from_millis(self.settings.activity_refresh_ms);
+        let ws = self.ws_mut(self.machine_tab);
+        if !ws.monitor_running || (interval <= Duration::from_secs(1) && ws.mon.pending_ring.is_none()) {
+            return false;
+        }
+        if let Some(last) = ws.mon.last_display {
+            let remaining = interval.saturating_sub(last.elapsed());
+            if !remaining.is_zero() {
+                tx.wake_after(remaining);
+                return false;
+            }
+        }
+        let Some((ring, sample)) = ws.mon.pending_ring.take() else { return false };
+        ws.monitor_ring = ring;
+        ws.monitor_sample = Some(sample);
+        ws.mon.display_revision = ws.mon.display_revision.wrapping_add(1);
+        ws.mon.last_display = Some(std::time::Instant::now());
+        if interval > Duration::from_secs(1) {
+            tx.wake_after(interval);
+        }
+        true
+    }
+
     fn poll_monitor_for_view(&mut self, which: MachineTab, token: u64) -> bool {
         let running = self.ws(which).monitor_running;
+        let before = &self.ws(which).mon;
+        let previous = (before.last_display, before.pending.len(), before.reconnecting, before.hello.is_some());
         let previous_machine = self.history_machine.clone();
         self.poll_monitor(which, token);
-        (self.active_tab == ViewTab::Activity && self.machine_tab == which)
+        let history_changed = self.history_sample(which);
+        let after = &self.ws(which).mon;
+        (!self.appearance_open && !self.shell.hidden && self.active_tab == ViewTab::Activity && self.machine_tab == which &&
+            previous != (after.last_display, after.pending.len(), after.reconnecting, after.hello.is_some()))
             || running != self.ws(which).monitor_running
-            || previous_machine != self.history_machine
+            || history_changed || previous_machine != self.history_machine
     }
 
     /// Takes in what a machine's session knows (Go: `pollMonitor`). Called by the poller when
@@ -407,6 +525,8 @@ impl AppState {
             self.show_toast("Workflow reminder".into(), "Optional: capture a screenshot or clip from History > Workflow.".into(), false);
         }
         let mut machine_changed = false;
+        let smoothing = self.settings.chart_smoothing;
+        let refresh = if self.active_tab == ViewTab::History { 1000 } else { self.settings.activity_refresh_ms };
         {
             let ws = self.ws_mut(which);
             let mon = &mut ws.mon;
@@ -435,8 +555,22 @@ impl AppState {
                 && st.seq != mon.last_seq
             {
                 mon.last_seq = st.seq;
-                push_ring(&mut ws.monitor_ring, sample);
-                ws.monitor_sample = Some(sample.clone());
+                // Keep the process snapshot and the corresponding chart in sync.
+                if refresh <= 1000 || !st.running || mon.last_display.is_none_or(|last| {
+                    last.elapsed() >= Duration::from_millis(refresh.saturating_sub(40))
+                }) {
+                    mon.last_display = Some(std::time::Instant::now());
+                    if let Some((pending, _)) = mon.pending_ring.take() {
+                        ws.monitor_ring = pending;
+                    }
+                    push_ring_with_smoothing(&mut ws.monitor_ring, sample, smoothing);
+                    ws.monitor_sample = Some(sample.clone());
+                    mon.display_revision = mon.display_revision.wrapping_add(1);
+                } else {
+                    let (pending, latest) = mon.pending_ring.get_or_insert_with(|| (ws.monitor_ring.clone(), sample.clone()));
+                    *latest = sample.clone();
+                    push_ring_with_smoothing(pending, sample, smoothing);
+                }
             }
         }
         if machine_changed {
@@ -580,6 +714,7 @@ impl AppState {
         let ws = self.ws_mut(which);
         push_ring(&mut ws.monitor_ring, &sample);
         ws.monitor_sample = Some(Arc::new(sample));
+        ws.mon.display_revision = ws.mon.display_revision.wrapping_add(1);
         ws.monitor_running = true;
         ws.mon.hello = Some(hello);
         ws.mon.who = who.to_string();
@@ -594,9 +729,36 @@ fn password_label(hello: Option<&MonitorHello>) -> String {
 
 /// Adds a sample to the sparkline rings; the GPU line is the average of the GPUs that report it.
 pub fn push_ring(ring: &mut crate::backend::monitor::MonitorHistoryRing, s: &MonitorSample) {
+    push_ring_with_smoothing(ring, s, crate::settings::ChartSmoothing::Balanced);
+}
+
+fn push_ring_with_smoothing(ring: &mut crate::backend::monitor::MonitorHistoryRing, s: &MonitorSample, smoothing: crate::settings::ChartSmoothing) {
+    let previous = ring.times.back().copied();
     ring.push(s);
     if let Some(last) = ring.gpu.back_mut() {
         *last = gpu_average(s).unwrap_or(0.0).clamp(0.0, 100.0);
+    }
+    // Only the displayed trace is filtered. Use elapsed time so the response
+    // is independent of the refresh setting, and never revisit older points.
+    let Some(previous) = previous.filter(|&t| t > 0 && t < s.timestamp_ms) else { return };
+    let dt = s.timestamp_ms - previous;
+    if dt >= 5_000 {
+        return;
+    }
+    let tau = match smoothing {
+        crate::settings::ChartSmoothing::Raw => return,
+        crate::settings::ChartSmoothing::Balanced => 750.0,
+        crate::settings::ChartSmoothing::Smooth => 2000.0,
+    };
+    let alpha = -(-(dt as f32) / tau).exp_m1();
+    let series = [&mut ring.cpu, &mut ring.mem, &mut ring.gpu, &mut ring.net_rx, &mut ring.net_tx];
+    for values in series.into_iter().chain(&mut ring.per_core) {
+        let mut tail = values.iter_mut().rev();
+        if let (Some(current), Some(prev)) = (tail.next(), tail.next())
+            && prev.is_finite()
+        {
+            *current = *prev + alpha * (*current - *prev);
+        }
     }
 }
 
@@ -623,17 +785,52 @@ mod tests {
     #[test]
     fn sorts_every_column_with_cpu_and_memory_ties() {
         let s = sample();
-        let names = |v: Vec<&ProcessSample>| v.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(sorted_processes(&s, "", ProcSortCol::Cpu, true)), ["gamma", "Alpha", "beta"]);
-        assert_eq!(names(sorted_processes(&s, "", ProcSortCol::Name, false)), ["Alpha", "beta", "gamma"]);
-        assert_eq!(names(sorted_processes(&s, "", ProcSortCol::Pid, false)), ["Alpha", "beta", "gamma"]);
-        assert_eq!(names(sorted_processes(&s, "", ProcSortCol::User, false)), ["Alpha", "gamma", "beta"]);
-        assert_eq!(names(sorted_processes(&s, "", ProcSortCol::Memory, true)), ["Alpha", "beta", "gamma"]);
+        let names = |filter, sort, desc| sorted_process_indices(&s, filter, sort, desc)
+            .into_iter().map(|i| s.processes[i].name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names("", ProcSortCol::Cpu, true), ["gamma", "Alpha", "beta"]);
+        assert_eq!(names("", ProcSortCol::Name, false), ["Alpha", "beta", "gamma"]);
+        assert_eq!(names("", ProcSortCol::Pid, false), ["Alpha", "beta", "gamma"]);
+        assert_eq!(names("", ProcSortCol::User, false), ["Alpha", "gamma", "beta"]);
+        assert_eq!(names("", ProcSortCol::Memory, true), ["Alpha", "beta", "gamma"]);
         // Filter by name, exact PID, or user.
-        assert_eq!(names(sorted_processes(&s, "alp", ProcSortCol::Cpu, true)), ["Alpha"]);
-        assert_eq!(names(sorted_processes(&s, "33", ProcSortCol::Cpu, true)), ["gamma"]);
-        assert!(sorted_processes(&s, "3", ProcSortCol::Cpu, true).is_empty(), "PIDs match exactly");
-        assert_eq!(names(sorted_processes(&s, "bob", ProcSortCol::Cpu, true)), ["gamma"]);
+        assert_eq!(names("alp", ProcSortCol::Cpu, true), ["Alpha"]);
+        assert_eq!(names("33", ProcSortCol::Cpu, true), ["gamma"]);
+        assert!(names("3", ProcSortCol::Cpu, true).is_empty(), "PIDs match exactly");
+        assert_eq!(names("bob", ProcSortCol::Cpu, true), ["gamma"]);
+    }
+
+    #[test]
+    fn placement_tracks_width_gpu_visibility_and_layout_edits() {
+        let mut act = ActivityUi::new(&Default::default());
+        let width = |act: &ActivityUi, w| {
+            act.placement(false, w).cards.iter().find(|(id, _)| *id == "tile-cpu").unwrap().1.w
+        };
+        assert_ne!(width(&act, 1100.0), width(&act, 950.0));
+        assert!(!act.placement(true, 950.0).cards.iter().any(|(id, _)| *id == "gpu"));
+        assert!(act.placement(false, 950.0).cards.iter().any(|(id, _)| *id == "gpu"));
+        act.dash.hidden.insert("gpu");
+        assert!(!act.placement(false, 950.0).cards.iter().any(|(id, _)| *id == "gpu"));
+    }
+
+    #[test]
+    fn pause_captures_chart_revision_while_display_keeps_advancing() {
+        let mut s = AppState::default();
+        let local = MachineTab::Local;
+        s.show_demo_sample(local, sample(), MonitorHello::default(), "x");
+        s.act.spark_hover = Some(("tile-cpu", 500));
+        s.toggle_activity_charts();
+        let revision = s.local.mon.display_revision;
+        assert_eq!(s.act.paused_graph_revision, revision);
+        assert_eq!(s.act.spark_hover, None);
+
+        s.show_demo_sample(local, sample(), MonitorHello::default(), "x");
+        assert_ne!(s.local.mon.display_revision, revision);
+        assert_eq!(s.act.paused_graph_revision, revision);
+        assert_eq!(s.act.paused_graph.as_ref().unwrap().1.cpu.len(), 1);
+        assert_eq!(s.local.monitor_ring.cpu.len(), 2);
+
+        s.toggle_activity_charts();
+        assert!(s.act.paused_graph.is_none());
     }
 
     #[test]
@@ -675,6 +872,69 @@ mod tests {
         assert!(s.act.confirm.is_none());
         assert!(s.act.password.text.is_empty(), "the password is never kept");
         assert_eq!(s.local.mon.notice.as_ref().unwrap().kind, NoticeKind::Error);
+    }
+
+    #[test]
+    fn smoothing_modes_keep_previous_points_and_use_elapsed_time() {
+        use crate::settings::ChartSmoothing;
+        let reading = |timestamp_ms, cpu_pct| MonitorSample { timestamp_ms, cpu_pct, ..Default::default() };
+        let mut results = Vec::new();
+        for mode in [ChartSmoothing::Raw, ChartSmoothing::Balanced, ChartSmoothing::Smooth] {
+            let mut ring = crate::backend::monitor::MonitorHistoryRing::default();
+            push_ring_with_smoothing(&mut ring, &reading(1000, 0.0), mode);
+            push_ring_with_smoothing(&mut ring, &reading(1500, 100.0), mode);
+            let first = ring.cpu[1];
+            push_ring_with_smoothing(&mut ring, &reading(2000, 0.0), mode);
+            assert_eq!(ring.cpu[1], first);
+            results.push(first);
+        }
+        assert_eq!(results[0], 100.0);
+        assert!(results[0] > results[1] && results[1] > results[2] && results[2] > 0.0);
+    }
+
+    #[test]
+    fn activity_refresh_only_throttles_the_visible_sample() {
+        let mut s = AppState::default();
+        s.settings.activity_refresh_ms = 10_000;
+        for seq in 1..=3 {
+            if seq == 3 {
+                s.local.mon.last_display = Some(std::time::Instant::now() - Duration::from_secs(11));
+            }
+            s.apply_monitor_status(MachineTab::Local, MonitorStatus {
+                running: true, seq, sample: Some(Arc::new(sample())), ..Default::default()
+            });
+            assert_eq!(s.local.mon.last_seq, seq);
+            assert_eq!(s.local.mon.display_revision, if seq == 3 { 2 } else { 1 });
+            assert_eq!(s.local.monitor_ring.cpu.len(), if seq == 3 { 3 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn slow_activity_ticks_between_samples_and_does_not_throttle_history() {
+        let mut s = AppState::default();
+        s.active_tab = ViewTab::Activity;
+        s.local.monitor_running = true;
+        s.settings.activity_refresh_ms = 1100;
+        let update = |seq| MonitorStatus {
+            running: true, seq, sample: Some(Arc::new(MonitorSample {
+                timestamp_ms: seq as i64 * 1000, ..sample()
+            })), ..Default::default()
+        };
+        s.apply_monitor_status(MachineTab::Local, update(1));
+        s.apply_monitor_status(MachineTab::Local, update(2));
+        let mut tx = rune::Tx::default();
+        assert!(!s.poll_activity(&mut tx));
+        assert_eq!(s.local.monitor_ring.cpu.len(), 1);
+        s.local.mon.last_display = Some(std::time::Instant::now() - Duration::from_millis(1100));
+        assert!(s.poll_activity(&mut tx));
+        assert_eq!(s.local.mon.display_revision, 2);
+        assert_eq!(s.local.monitor_ring.cpu.len(), 2);
+        assert_eq!(s.local.monitor_sample.as_ref().unwrap().timestamp_ms, 2000);
+        assert!(!s.poll_activity(&mut tx));
+        s.active_tab = ViewTab::History;
+        s.settings.history_refresh_ms = 100;
+        s.apply_monitor_status(MachineTab::Local, update(3));
+        assert_eq!(s.local.monitor_sample.as_ref().unwrap().timestamp_ms, 3000);
     }
 
     #[test]
