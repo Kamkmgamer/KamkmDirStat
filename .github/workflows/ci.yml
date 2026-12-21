@@ -2,19 +2,21 @@ name: Test and build
 
 on:
   push:
+    branches:
+      - main
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+  helper-and-demo:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -23,61 +25,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Install Linux test and window libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y zstd libgtk-3-dev libwebkit2gtk-4.1-dev xvfb ntfs-3g
-          echo "PKG_CONFIG_PATH=$GITHUB_WORKSPACE/packaging/linux/pkgconfig" >> "$GITHUB_ENV"
-      - name: Build an NTFS test image
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p "$RUNNER_TEMP/ntfs"
-          sudo sh testdata/make_ntfs_image.sh "$RUNNER_TEMP/ntfs"
-          sudo chown -R "$(id -u)" "$RUNNER_TEMP/ntfs"
-          echo "KAMKM_NTFS_IMAGE_DIR=$RUNNER_TEMP/ntfs" >> "$GITHUB_ENV"
-      - name: Test Go code on Linux
-        if: runner.os == 'Linux'
+      - name: Test the Linux server scanner and tools
         run: go test -race -count=1 ./...
-      - name: Test Go code
-        if: runner.os != 'Linux'
-        run: go test -count=1 -v ./...
       - name: Check Go code
         run: go vet ./...
-      - name: Test interface logic
-        run: node ui_test.cjs
-      - name: Build the native server scanner
-        run: go run ./tools/buildhelper
-      - name: Build Windows application
-        if: runner.os == 'Windows'
-        env:
-          CGO_ENABLED: '0'
-        run: go build -trimpath -ldflags="-H=windowsgui" -o KamkmDirStat.exe .
-      # The window must open and stay open; an app that cannot create it exits at once.
-      - name: Build and start Linux application
-        if: runner.os == 'Linux'
+      - name: Test and build the website demo
         run: |
-          go build -trimpath -o kamkmdirstat .
-          set +e
-          timeout 10 xvfb-run -a ./kamkmdirstat
-          code=$?
-          if [ "$code" -ne 124 ]; then echo "The app exited with status $code instead of staying open."; exit 1; fi
-      - name: Build and start macOS application
-        if: runner.os == 'macOS'
-        run: |
-          go build -trimpath -o kamkmdirstat .
-          ./kamkmdirstat &
-          pid=$!
-          sleep 10
-          if ! kill -0 "$pid"; then echo "The app exited instead of staying open."; exit 1; fi
-          kill "$pid"
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
-        with:
-          name: KamkmDirStat-windows-amd64
-          path: KamkmDirStat.exe
+          node ui_test.cjs
+          node site/tools/demo.mjs
 
-  # The app itself: the Rust port in rune-app. The Go code above is its reference version.
   rust:
     strategy:
       fail-fast: false
@@ -95,9 +51,45 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 mesa-vulkan-drivers libvulkan1 zstd
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libxkbcommon-x11-0 libssl-dev mesa-vulkan-drivers libvulkan1 zstd ntfs-3g xvfb xauth
+      - name: Build an NTFS image for the Rust reader
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "$RUNNER_TEMP/ntfs"
+          sudo sh testdata/make_ntfs_image.sh "$RUNNER_TEMP/ntfs"
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/ntfs"
+          echo "KAMKM_NTFS_IMAGE_DIR=$RUNNER_TEMP/ntfs" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rune-app
       - name: Test the app
         run: cargo test --locked --manifest-path rune-app/Cargo.toml
+      - name: Build the Windows app
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path rune-app/Cargo.toml
+          cp rune-app/target/release/kamkmdirstat.exe KamkmDirStat.exe
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: KamkmDirStat-windows-amd64
+          path: KamkmDirStat.exe
+      - name: Build the desktop app
+        if: runner.os != 'Windows'
+        run: cargo build --locked --manifest-path rune-app/Cargo.toml
+      # The window must open and stay open. An app that cannot create it exits at once.
+      - name: Start the Linux app
+        if: runner.os == 'Linux'
+        run: |
+          code=0
+          timeout 10 xvfb-run -a rune-app/target/debug/kamkmdirstat || code=$?
+          if [ "$code" -ne 124 ]; then echo "The app exited with status $code instead of staying open."; exit 1; fi
+      - name: Start the macOS app
+        if: runner.os == 'macOS'
+        run: |
+          rune-app/target/debug/kamkmdirstat &
+          pid=$!
+          sleep 10
+          if ! kill -0 "$pid"; then echo "The app exited instead of staying open."; exit 1; fi
+          kill "$pid"

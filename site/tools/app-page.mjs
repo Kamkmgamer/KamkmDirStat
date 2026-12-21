@@ -1,5 +1,5 @@
-// Puts the app's page together as ui.go does, with the made-up bindings in stub.js standing in
-// for the Go functions. tail runs after the app's scripts.
+// Assemble the demo from ui/ and the simulated data in stub.js.
+// The optional tail runs after the demo's scripts.
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';

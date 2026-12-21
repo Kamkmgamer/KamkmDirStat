@@ -48,19 +48,8 @@ h1{margin:0;font-size:13px;font-weight:600;letter-spacing:-.01em;white-space:now
 .tb-sep{width:1px;height:18px;margin:0 4px;background:var(--border)}
 /* When all is well the connection is its dot alone; the sidebar already names the computer. */
 .conn[data-state=ok] span{display:none}
-/* The native title bar already names the app, so the page shows only the logo. */
-html:not(.custom-frame) .brand h1{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
-/* On Windows the bar is the window's title bar: it moves the window and holds its buttons. */
-.win-ctl,.win-resize{display:none}
-.custom-frame .titlebar{padding-right:0;user-select:none;-webkit-user-select:none}
-.custom-frame .win-ctl{display:flex;align-self:stretch;margin:-1px 0 0 6px}
-.win-ctl button{display:flex;align-items:center;justify-content:center;width:46px;padding:0;border:0;background:none;color:var(--text-muted)}
-.win-ctl button:hover{background:var(--hover);color:var(--text)}
-.win-ctl #winClose:hover{background:#c42b1c;color:#fff}
-.win-ctl svg{width:10px;height:10px;fill:none;stroke:currentColor;stroke-width:1;shape-rendering:crispEdges}
-.win-ctl .w-restore,.maximized .win-ctl .w-max{display:none}
-.maximized .win-ctl .w-restore{display:inline}
-.custom-frame:not(.maximized) .win-resize{display:block;position:fixed;top:0;left:0;right:0;height:4px;z-index:1000;cursor:n-resize}
+/* Show the logo and keep the app name accessible. */
+.brand h1{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .icon-btn{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:none;border:0;border-radius:var(--r);background:none;color:var(--text-muted);cursor:pointer}
 .icon-btn:hover{background:var(--hover);color:var(--text)}
 .icon-btn.sm{width:24px;height:24px}

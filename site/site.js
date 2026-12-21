@@ -86,7 +86,7 @@
     catch(err){msg(err.message,true)}
   };
 
-  // ---- The hero: the app itself, running on a made-up drive (demo/) ----
+  // ---- The browser demo, running on a made-up drive (demo/) ----
   // Phones get pictures and a link instead, as the app is laid out for a computer's window.
   const demo=$('demo'),line=$('demoLine'),showLine=$('showLine');
   const SHOW={
@@ -112,7 +112,7 @@
     frame.src='demo/?autoscan';frame.title='KamkmDirStat, running on a made-up drive';
     frame.addEventListener('load',()=>{
       demo.classList.add('live');
-      showLine.textContent='The real app, on a made-up drive. Click anything.';
+      showLine.textContent='Try the demo on a simulated drive. Click anything.';
       line.replaceChildren();
       const full=document.createElement('a');full.href='demo/';full.textContent='Open it full screen';line.append(full);
       const f=F();

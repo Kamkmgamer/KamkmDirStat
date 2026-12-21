@@ -1,5 +1,4 @@
-// Stands in for the Go functions the app binds into its page, so the real interface runs in a
-// browser on made-up data, for the website's live demo. Nothing here reads the disk. The scan is
+// Simulates the desktop backend for the website's demo. Nothing here reads the disk. The scan is
 // a generated C: drive that fills in over a few seconds, and deleting, Clean up and ending
 // processes change it as they would a real one.
 (function(){

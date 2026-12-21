@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds an NTFS image for TestNTFSImage. Needs root, mkntfs and ntfs-3g (package ntfs-3g).
+# Builds an NTFS image for the Rust ntfs_image test. Needs root, mkntfs and ntfs-3g.
 # Usage: sudo testdata/make_ntfs_image.sh DIR
 # Writes DIR/volume.img, DIR/files.txt (inode, size and path of each file) and DIR/dirs.txt,
 # as the mounted file system shows them.

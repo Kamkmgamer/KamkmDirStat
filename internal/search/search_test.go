@@ -1,10 +1,8 @@
 package search
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"path"
 	"reflect"
 	"testing"
 )
@@ -37,7 +35,7 @@ func sample() *Index {
 
 func run(t *testing.T, x *Index, q Query) Result {
 	t.Helper()
-	r, err := x.Search(context.Background(), q, func(n []string) string { return path.Join(n...) })
+	r, err := x.Search(context.Background(), q)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,9 +130,13 @@ func TestFilters(t *testing.T) {
 }
 
 func TestTypes(t *testing.T) {
-	ty := sample().Types(3)
+	x := sample()
+	ty := x.Types(3)
 	if len(ty) != 3 || ty[0].Ext != "mp4" || ty[0].Kind != "videos" || ty[0].Files != 1 || ty[0].Size != 3000 {
 		t.Fatalf("types %+v", ty)
+	}
+	if got := run(t, x, Query{Types: true, Limit: 1}).Types; !reflect.DeepEqual(got, x.Types(0)) {
+		t.Fatalf("limiting hits changed the reported types: %+v", got)
 	}
 	b := NewBuilder(0, 0)
 	b.Add("/", -1, 0, true, 0)
@@ -142,6 +144,20 @@ func TestTypes(t *testing.T) {
 	b.Add("b.jpg", 0, 2, false, 0)
 	if ty := b.Finish().Types(0); len(ty) != 1 || ty[0].Ext != "jpg" || ty[0].Files != 2 || ty[0].Size != 3 {
 		t.Fatalf("extensions differing in case are one type: %+v", ty)
+	}
+}
+
+func TestParallelSearchKeepsTotalsAndOrder(t *testing.T) {
+	const n = 1 << 16
+	b := NewBuilder(n+1, 0)
+	b.Add("/data", -1, 0, true, 0)
+	for i := range n {
+		b.Add(fmt.Sprintf("item-%05d", i), 0, int64(i%2), false, 0)
+	}
+	got := run(t, b.Finish(), Query{Limit: 3})
+	want := []string{"item-00001", "item-00003", "item-00005"}
+	if got.Total != n || got.TotalSize != n/2 || !reflect.DeepEqual(names(got), want) {
+		t.Fatalf("parallel search %+v", got)
 	}
 }
 
@@ -166,30 +182,10 @@ func TestUnicode(t *testing.T) {
 	}
 }
 
-func TestSaveAndRead(t *testing.T) {
-	x := sample()
-	var buf bytes.Buffer
-	if err := x.Save(&buf); err != nil {
-		t.Fatal(err)
-	}
-	y, err := ReadIndex(bytes.NewReader(buf.Bytes()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(x, y) {
-		t.Fatalf("round trip differs:\n%+v\n%+v", x, y)
-	}
-	for cut := 0; cut < buf.Len(); cut += 7 {
-		if _, err := ReadIndex(bytes.NewReader(buf.Bytes()[:cut])); err == nil {
-			t.Fatalf("truncated at %d: no error", cut)
-		}
-	}
-}
-
 func TestCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := big(1<<16).Search(ctx, Query{Text: "a"}, func([]string) string { return "" }); err == nil {
+	if _, err := big(1<<16).Search(ctx, Query{Text: "a"}); err == nil {
 		t.Fatal("cancelled search returned results")
 	}
 }
@@ -198,7 +194,7 @@ func big(n int) *Index {
 	words := []string{"report", "holiday", "invoice", "node_modules", "package", "index", "photo", "backup", "Screenshot", "readme"}
 	exts := []string{".js", ".ts", ".json", ".png", ".mp4", ".pdf", ".dll", ".txt", "", ".go"}
 	b := NewBuilder(n, n*24)
-	b.Add("C:\\", -1, 0, true, 0)
+	b.Add("/", -1, 0, true, 0)
 	dirs := 1
 	for i := 1; i < n; i++ {
 		parent := (i * 7919) % dirs
@@ -214,11 +210,10 @@ func big(n int) *Index {
 
 func BenchmarkSearch2M(b *testing.B) {
 	x := big(2_000_000)
-	join := func(n []string) string { return path.Join(n...) }
 	for _, q := range []Query{{Text: "hol"}, {Text: "screenshot photo 99"}, {Text: "zzzq"}, {Kind: "videos"}, {}} {
 		b.Run(fmt.Sprintf("%q/%s", q.Text, q.Kind), func(b *testing.B) {
 			for b.Loop() {
-				if _, err := x.Search(context.Background(), q, join); err != nil {
+				if _, err := x.Search(context.Background(), q); err != nil {
 					b.Fatal(err)
 				}
 			}

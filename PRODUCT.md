@@ -2,7 +2,7 @@
 
 ## Platform and stack
 
-Desktop application for Windows, Linux and macOS written in Go. The interface is one HTML page shown with WebView2 on Windows, WebKitGTK on Linux and WebKit on macOS. It inspects this computer or SSH-accessible machines. The Windows executable can be cross-compiled on Linux.
+KamkmDirStat is a native Rust desktop application for Windows, Linux and macOS. It uses Rune for the interface and inspects this computer or SSH-accessible machines. The optional Linux server scanner is written in Go. The website has a separate browser demo with simulated data.
 
 ## Purpose
 

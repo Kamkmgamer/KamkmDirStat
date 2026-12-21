@@ -1,5 +1,6 @@
 # Local builds and test executables
 /*.exe
+/*.exe.before-*
 /*.test
 /scan-tests-*
 /old-builds/

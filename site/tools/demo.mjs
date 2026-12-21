@@ -1,6 +1,5 @@
-// Builds the website's live demo, site/demo/index.html: the app's real interface running in the
-// browser on the made-up drive in stub.js. The Pages workflow builds it before publishing, so it
-// always matches ui/; build it yourself to try the site locally.
+// Build the website's browser demo in site/demo/index.html from ui/ and the
+// simulated drive in stub.js. The Pages workflow runs this before publishing.
 //
 //   node site/tools/demo.mjs
 import fs from 'node:fs';
