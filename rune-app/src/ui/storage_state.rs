@@ -128,6 +128,9 @@ pub struct ScanMeta {
     /// Demo data (scenes and tests): its paths look real, so nothing in it is ever opened,
     /// deleted or cleared on disk.
     pub demo: bool,
+    /// When set, the Storage view displays the read-only contents of this local archive
+    /// rather than a live filesystem scan.
+    pub archive_path: Option<PathBuf>,
 }
 
 /// Refused for demo data, whose paths may name real files on this computer.
@@ -378,6 +381,7 @@ pub fn natural_cmp(a: &str, b: &str) -> CmpOrdering {
 #[derive(Debug, Clone)]
 pub enum PendingAction {
     RecycleLive(Vec<String>),
+    TrashDuplicate { path: String },
     Delete { tab: MachineTab, item: ItemRef, permanent: bool },
     Run { path: String },
     /// Copy a server file to this computer and open it.
@@ -872,7 +876,7 @@ fn keep_scan(tree: &ScanTree, roots: Vec<String>, demo_dir: Option<PathBuf>) -> 
         Some(d) => ScanResults::store_in(tree, &d)?,
         None => ScanResults::store(tree)?,
     };
-    Ok((results, ScanMeta { roots, plan, plan_nodes: Arc::new(plan_nodes), demo }))
+    Ok((results, ScanMeta { roots, plan, plan_nodes: Arc::new(plan_nodes), demo, archive_path: None }))
 }
 
 /// Starts a scan of the drives ticked in the sidebar, or of the folder typed there.
@@ -1073,6 +1077,51 @@ pub fn set_tree(s: &mut AppState, tab: MachineTab, tree: ScanTree, demo_dir: Opt
         }
         Err(e) => ws_of(s, tab).scan_error = Some(e),
     }
+}
+
+/// Builds a read-only Storage treemap from an inspected local archive and switches to Storage.
+pub fn open_archive_treemap(
+    s: &mut AppState,
+    info: Arc<crate::backend::archive::ArchiveInfo>,
+) {
+    if s.local.scanning {
+        toast(s, "Wait for the current scan to finish before inspecting an archive.");
+        return;
+    }
+    let archive_path = info.path.clone();
+    s.machine_tab = MachineTab::Local;
+    s.set_tab(ViewTab::Storage);
+    bg(
+        s,
+        "archive-treemap",
+        move || {
+            let tree = info.to_scan_tree();
+            let files = tree.nodes[tree.root].files;
+            let size = tree.nodes[tree.root].size;
+            let note = tree.source_note.clone();
+            let (results, mut meta) = keep_scan(&tree, Vec::new(), None)?;
+            meta.archive_path = Some(archive_path);
+            Ok::<_, String>((results, meta, files, size, note))
+        },
+        move |s, res| match res {
+            Ok((results, meta, files, size, note)) => {
+                let st = &mut s.local.storage;
+                st.close_results();
+                let keep = (st.sort_key, st.sort_desc, st.map_size, st.storage_h);
+                *st = StorageWs::new();
+                (st.sort_key, st.sort_desc, st.map_size, st.storage_h) = keep;
+                st.results = Some(Arc::new(results));
+                st.meta = meta;
+                st.footer = format!(
+                    "{} files · {} · {note}",
+                    format_count(files),
+                    format_bytes(size)
+                );
+                refresh_tab(s, MachineTab::Local);
+            }
+            Err(err) => toast_error(s, err),
+        },
+    );
 }
 
 /// The footer line of the selected tab, as the Go page's footer.
@@ -1409,6 +1458,13 @@ pub(super) fn item_path(results: &ScanResults, item: &ItemRef, folder_itself: bo
 /// than the entry (Open in Explorer).
 pub fn open_item(s: &mut AppState, item: &ItemRef, action: OpenAction, folder_itself: bool) {
     let Some(results) = sw(s).results.clone() else { return };
+    if sw(s).meta.archive_path.is_some() {
+        toast(
+            s,
+            "Archive entries are read-only here — click Browse archive to preview or extract.",
+        );
+        return;
+    }
     if !results.is_local() {
         crate::ui::server_state::open_item(s, item, action, folder_itself);
         return;
@@ -1565,6 +1621,70 @@ fn run_delete(s: &mut AppState, tab: MachineTab, item: ItemRef, permanent: bool)
             }
             if gone {
                 scan_changed(s, tab);
+            }
+        },
+    );
+}
+
+/// Asks before moving one verified exact duplicate copy to the Recycle Bin / Trash.
+pub(super) fn ask_trash_duplicate(s: &mut AppState, path: String, size: u64) {
+    if sw(s).meta.demo {
+        toast(s, DEMO_REFUSED);
+        return;
+    }
+    if s.storage_ui.deleting {
+        toast(s, "Still deleting the previous item.");
+        return;
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&path)
+        .to_owned();
+    let bin = bin_name();
+    let amount = if size > 0 { format!(" ({})", format_bytes(size)) } else { String::new() };
+    s.storage_ui.confirm = Some(StorageConfirm {
+        title: format!("Move {name} to the {bin}?"),
+        text: format!(
+            "This duplicate copy{amount} will be moved to the {bin}. Other verified copies remain untouched."
+        ),
+        detail: path.clone(),
+        detail_label: "File".into(),
+        ok: format!("Move to {bin}"),
+        action: PendingAction::TrashDuplicate { path },
+    });
+}
+
+fn run_trash_duplicate(s: &mut AppState, path: String) {
+    if s.local.storage.meta.demo {
+        toast(s, DEMO_REFUSED);
+        return;
+    }
+    let roots = s.local.storage.meta.roots.clone();
+    if let Err(e) = check_removable_path(&roots, &path) {
+        toast_error(s, e);
+        return;
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&path)
+        .to_owned();
+    s.storage_ui.deleting = true;
+    toast_busy(s, format!("Moving {name} to {}…", bin_name()), None, None, None);
+    let target = path.clone();
+    bg(
+        s,
+        "trash-duplicate",
+        move || (CleanupEnv::system().trash)(&target),
+        move |s, res| {
+            s.storage_ui.deleting = false;
+            match res {
+                Ok(()) => {
+                    insights::remove_trashed_duplicate(s, &path);
+                    toast(s, format!("Moved {name} to the {}.", bin_name()));
+                }
+                Err(e) => toast_error(s, e),
             }
         },
     );
@@ -1859,6 +1979,7 @@ pub fn confirm_ok(s: &mut AppState) {
     let Some(c) = s.storage_ui.confirm.take() else { return };
     match c.action {
         PendingAction::RecycleLive(paths) => super::explorer::recycle(s, paths),
+        PendingAction::TrashDuplicate { path } => run_trash_duplicate(s, path),
         PendingAction::Delete { tab, item, permanent } => run_delete(s, tab, item, permanent),
         PendingAction::Run { path } => run_confirmed(s, path),
         PendingAction::Download { path, name } => crate::ui::server_state::download(s, path, name),

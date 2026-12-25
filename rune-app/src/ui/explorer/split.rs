@@ -1,5 +1,8 @@
-//! A second local destination pane. All destructive operations go through the shared queue.
+//! A second local destination pane with dual-pane folder comparison (`Shift+F2`).
+//! All destructive operations go through the shared queue.
 use super::*;
+use crate::backend::inspect::{self, CompareStatus, FolderCompare};
+use crate::theme;
 
 #[derive(Default)]
 pub(super) struct Pane {
@@ -11,14 +14,35 @@ pub(super) struct Pane {
     pub loading: bool,
     pub stamp: Option<std::time::SystemTime>,
     error: Option<String>,
+    pub compare: Option<Arc<FolderCompare>>,
+    pub compare_contents: bool,
+    pub compare_loading: bool,
+    pub compare_seq: u64,
+}
+
+pub(super) fn clear_compare(s: &mut AppState) {
+    let pane = &mut s.explorer.pane;
+    if pane.compare.is_some() || pane.compare_loading {
+        pane.compare = None;
+        pane.compare_loading = false;
+        pane.compare_seq += 1;
+        pane.version += 1;
+        s.explorer.revision += 1;
+    }
 }
 
 pub(super) fn close(s: &mut AppState) {
     let version = s.explorer.pane.version + 1;
+    let compare_seq = s.explorer.pane.compare_seq + 1;
+    let had_compare = s.explorer.pane.compare.is_some();
     s.explorer.pane = Pane {
         version,
+        compare_seq,
         ..Default::default()
     };
+    if had_compare {
+        s.explorer.revision += 1;
+    }
 }
 
 pub(super) fn toggle(s: &mut AppState) {
@@ -50,6 +74,7 @@ pub(super) fn open(s: &mut AppState, path: PathBuf) {
         return;
     }
     s.explorer.close_preview();
+    clear_compare(s);
     s.explorer.pane.entries.clear();
     s.explorer.pane.order.clear();
     s.explorer.pane.selected.clear();
@@ -63,6 +88,9 @@ pub(super) fn refresh(s: &mut AppState, path: PathBuf) {
     pane.path = Some(path.clone());
     pane.loading = true;
     pane.error = None;
+    pane.compare = None;
+    pane.compare_loading = false;
+    pane.compare_seq += 1;
     storage::bg(
         s,
         "second-pane",
@@ -109,6 +137,155 @@ pub(super) fn refresh(s: &mut AppState, path: PathBuf) {
             }
         },
     );
+}
+
+/// Runs side-by-side comparison between the active local Explorer pane and the second pane.
+pub(super) fn run_compare(s: &mut AppState, compare_contents: bool) {
+    if s.machine_tab != MachineTab::Local {
+        return;
+    }
+    if s.explorer.pane.path.is_none() {
+        toggle(s);
+    }
+    let Some(right_dir) = s.explorer.pane.path.clone() else {
+        return;
+    };
+    let left_dir = PathBuf::from(s.explorer.path());
+    if !left_dir.is_absolute() {
+        return;
+    }
+    s.explorer.close_preview();
+    let pane = &mut s.explorer.pane;
+    pane.compare_contents = compare_contents;
+    pane.compare_loading = true;
+    pane.compare_seq += 1;
+    let seq = pane.compare_seq;
+    storage::bg(
+        s,
+        "folder-compare",
+        move || inspect::compare_folders(&left_dir, &right_dir, compare_contents),
+        move |s, result| {
+            let pane = &mut s.explorer.pane;
+            if pane.compare_seq != seq {
+                return;
+            }
+            pane.compare_loading = false;
+            match result {
+                Ok(cmp) => {
+                    let diffs = cmp.summary.total_diffs();
+                    pane.compare = Some(Arc::new(cmp));
+                    pane.version += 1;
+                    s.explorer.revision += 1;
+                    if diffs == 0 {
+                        storage::toast(s, "Folders match — no differences found.");
+                    } else {
+                        storage::toast(s, format!("Compare found {diffs} difference(s)."));
+                    }
+                }
+                Err(err) => {
+                    pane.compare = None;
+                    storage::toast_error(s, err);
+                }
+            }
+        },
+    );
+}
+
+/// Selects every differing item in both panes based on the active folder comparison.
+pub(super) fn select_differences(s: &mut AppState) {
+    let Some(cmp) = s.explorer.pane.compare.clone() else {
+        return;
+    };
+    s.explorer.selected.clear();
+    for row_idx in 0..s.explorer.order.len() {
+        let name = s.explorer.entry(row_idx).name.as_ref();
+        if cmp.status_for(true, name).is_some_and(CompareStatus::is_diff) {
+            s.explorer.selected.insert(row_idx);
+        }
+    }
+    let pane = &mut s.explorer.pane;
+    pane.selected.clear();
+    for (entry_idx, entry) in pane.entries.iter().enumerate() {
+        if cmp
+            .status_for(false, entry.name.as_ref())
+            .is_some_and(CompareStatus::is_diff)
+        {
+            pane.selected.insert(entry_idx);
+        }
+    }
+    pane.version += 1;
+    s.explorer.revision += 1;
+    let left_n = s.explorer.selected.len();
+    let right_n = s.explorer.pane.selected.len();
+    storage::toast(
+        s,
+        format!("Selected {left_n} difference(s) on the left and {right_n} on the right."),
+    );
+}
+
+/// Copies every item that exists only in the source pane (`CompareStatus::OnlyHere`)
+/// into the opposite pane through the standard undoable transfer queue.
+pub(super) fn sync_missing(s: &mut AppState, to_right: bool) {
+    let b = &s.explorer;
+    let pane = &b.pane;
+    let (Some(right_dir), Some(cmp)) = (pane.path.as_ref(), pane.compare.as_ref()) else {
+        return;
+    };
+    if b.loading || pane.loading || b.busy || b.error.is_some() || pane.error.is_some() {
+        return;
+    }
+    let (paths, destination): (Vec<PathBuf>, PathBuf) = if to_right {
+        let left_root = Path::new(b.path());
+        let items = b
+            .entries
+            .iter()
+            .filter(|e| cmp.status_for(true, e.name.as_ref()) == Some(CompareStatus::OnlyHere))
+            .map(|e| left_root.join(e.name.as_ref()))
+            .collect();
+        (items, right_dir.clone())
+    } else {
+        let items = pane
+            .entries
+            .iter()
+            .filter(|e| cmp.status_for(false, e.name.as_ref()) == Some(CompareStatus::OnlyHere))
+            .map(|e| right_dir.join(e.name.as_ref()))
+            .collect();
+        (items, PathBuf::from(b.path()))
+    };
+    if paths.is_empty() {
+        return;
+    }
+    transfers::enqueue(s, paths, destination, false, None);
+}
+
+/// Renders a compact color-coded badge for a folder-compare status.
+pub(super) fn status_badge(status: CompareStatus, p: Palette) -> El {
+    let (bg, fg) = match status {
+        CompareStatus::Same => return el(),
+        CompareStatus::OnlyHere => (p.accent_surface, p.accent_text),
+        CompareStatus::Newer => {
+            let mut c = theme::hex_color("#3fb950");
+            let fg = if p.dark { c } else { theme::hex_color("#1a7f37") };
+            c.a = if p.dark { 0.2 } else { 0.14 };
+            (c, fg)
+        }
+        CompareStatus::Older => {
+            let mut c = theme::hex_color("#d29922");
+            let fg = if p.dark { c } else { theme::hex_color("#9a6700") };
+            c.a = if p.dark { 0.2 } else { 0.14 };
+            (c, fg)
+        }
+        CompareStatus::DifferentSize | CompareStatus::DifferentContent => {
+            (p.error_surface, p.error_fg)
+        }
+    };
+    row()
+        .h(18.0)
+        .px(6.0)
+        .center()
+        .radius(4.0)
+        .fill(bg)
+        .child(text(status.label()).font(fs_medium(10.5)).color(fg))
 }
 
 fn swap(s: &mut AppState) {
@@ -158,6 +335,10 @@ fn line(s: &AppState, n: usize, p: Palette) -> El {
     let dir = item.dir;
     let selected = pane.selected.contains(&i);
     let version = pane.version;
+    let cmp_status = pane
+        .compare
+        .as_ref()
+        .and_then(|cmp| cmp.status_for(false, item.name.as_ref()));
     let mut line = row()
         .w_full()
         .h(34.0)
@@ -194,12 +375,16 @@ fn line(s: &AppState, n: usize, p: Palette) -> El {
             let target = root.join(pane.entries[i].name.as_ref());
             if dir {
                 open(s, target);
+            } else if crate::backend::archive::is_archive_path(&target) {
+                archive::open_archive(s, target);
             } else {
                 shell_open(s, target.to_string_lossy().into_owned(), OpenAction::Open);
             }
         })
         .child(if dir {
             icons::directory(18.0)
+        } else if crate::backend::archive::is_archive_path(Path::new(item.name.as_ref())) {
+            icons::archive(17.0, p.accent_text)
         } else {
             icons::document(17.0, p.text_muted)
         })
@@ -211,6 +396,9 @@ fn line(s: &AppState, n: usize, p: Palette) -> El {
                 .min_w(0.0)
                 .truncate(),
         );
+    if let Some(status) = cmp_status.filter(|st| st.is_diff()) {
+        line = line.child(status_badge(status, p));
+    }
     if !dir {
         line = line.child(
             text(format_bytes(item.size))
@@ -252,11 +440,107 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
                 .min_w(0.0),
         )
         .child(
+            button("Compare", p, |s| {
+                let deep = s.explorer.pane.compare_contents;
+                run_compare(s, deep);
+            })
+            .key("pane-compare")
+            .help("Compare both panes (Shift+F2)"),
+        )
+        .child(
             button("Swap", p, swap)
                 .key("pane-swap")
                 .help("Make this folder the main pane"),
         )
         .child(tool("Close second pane", icons::close_x(14.0, p.text), p).on_press(close));
+
+    let compare_bar = if pane.compare_loading {
+        Some(
+            row()
+                .key("pane-compare-bar")
+                .w_full()
+                .h(32.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .fill(p.surface)
+                .child(text("Comparing folders…").font(fs(12.0)).color(p.text_muted)),
+        )
+    } else if let Some(cmp) = &pane.compare {
+        let sum = cmp.summary;
+        let summary_text = if sum.total_diffs() == 0 {
+            format!("Folders match ({} same)", sum.same)
+        } else {
+            format!(
+                "{} diff(s) · {} left · {} right · {} modified",
+                sum.total_diffs(),
+                sum.only_left,
+                sum.only_right,
+                sum.modified
+            )
+        };
+        let deep = cmp.compare_contents;
+        let can_sync = !s.explorer.loading
+            && !s.explorer.busy
+            && !pane.loading
+            && pane.error.is_none()
+            && s.explorer.error.is_none();
+        let mut bar = row()
+            .key("pane-compare-bar")
+            .w_full()
+            .h(34.0)
+            .px(8.0)
+            .gap(4.0)
+            .center_y()
+            .fill(p.surface)
+            .scroll_x()
+            .child(
+                text(summary_text)
+                    .font(fs_medium(11.5))
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(
+                button(if deep { "Bytes: On" } else { "Bytes: Off" }, p, move |s| {
+                    run_compare(s, !deep);
+                })
+                .key("pane-compare-bytes")
+                .help("Compare file contents byte-for-byte when file sizes match"),
+            )
+            .child(
+                button("Select diffs", p, select_differences)
+                    .key("pane-select-diffs")
+                    .disabled(sum.total_diffs() == 0),
+            );
+        if sum.only_left > 0 {
+            bar = bar.child(
+                button("Copy missing →", p, |s| sync_missing(s, true))
+                    .key("pane-sync-right")
+                    .help(format!("Copy {} left-only item(s) to right pane (undoable)", sum.only_left))
+                    .disabled(!can_sync),
+            );
+        }
+        if sum.only_right > 0 {
+            bar = bar.child(
+                button("← Copy missing", p, |s| sync_missing(s, false))
+                    .key("pane-sync-left")
+                    .help(format!("Copy {} right-only item(s) to left pane (undoable)", sum.only_right))
+                    .disabled(!can_sync),
+            );
+        }
+        Some(
+            bar.child(
+                tool("Clear compare", icons::close_x(12.0, p.text_muted), p)
+                    .key("pane-compare-clear")
+                    .on_press(clear_compare),
+            ),
+        )
+    } else {
+        None
+    };
+
     let mut list = col()
         .key(format!("pane-rows-{}", pane.version))
         .w_full()
@@ -316,12 +600,16 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
                 .disabled(!ready || count == 0),
         );
     }
-    col()
+    let mut panel = col()
         .w(width)
         .h_full()
         .min_h(0.0)
         .child(header)
-        .child(h_div(p.border))
+        .child(h_div(p.border));
+    if let Some(bar) = compare_bar {
+        panel = panel.child(bar).child(h_div(p.border));
+    }
+    panel
         .child(list)
         .child(h_div(p.border))
         .child(actions)
@@ -338,6 +626,7 @@ mod tests {
             std::fs::create_dir(path).unwrap();
         }
         std::fs::write(a.join("a"), b"left").unwrap();
+        std::fs::write(a.join("c"), b"left-sync").unwrap();
         std::fs::write(b.join("b"), b"right").unwrap();
         let mut s = AppState::default();
         s.active_tab = ViewTab::Explorer;
@@ -348,9 +637,14 @@ mod tests {
         });
         load(&mut s, true);
         open(&mut s, b.clone());
-        s.explorer.select(0, false, false);
-        send(&mut s, true, false);
+        run_compare(&mut s, false);
+        assert_eq!(s.explorer.pane.compare.as_ref().unwrap().summary.total_diffs(), 3);
+        select_differences(&mut s);
+        assert_eq!(s.explorer.selected.len(), 2);
+        assert_eq!(s.explorer.pane.selected.len(), 1);
+        sync_missing(&mut s, true);
         assert_eq!(std::fs::read(b.join("a")).unwrap(), b"left");
+        assert_eq!(std::fs::read(b.join("c")).unwrap(), b"left-sync");
         let i = s
             .explorer
             .pane
@@ -358,9 +652,11 @@ mod tests {
             .iter()
             .position(|e| e.name.as_ref() == "b")
             .unwrap();
+        s.explorer.pane.selected.clear();
         s.explorer.pane.selected.insert(i);
         send(&mut s, false, false);
         assert_eq!(std::fs::read(a.join("b")).unwrap(), b"right");
+
         swap(&mut s);
         assert_eq!(s.explorer.path(), b.to_string_lossy());
         assert_eq!(s.explorer.pane.path, Some(a));

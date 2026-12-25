@@ -309,14 +309,15 @@ pub fn render_treemap(
             let x1 = (x1.round() as isize).clamp(0, self.cw as isize) as usize;
             let y0 = (y0.round() as isize).clamp(0, self.ch as isize) as usize;
             let y1 = (y1.round() as isize).clamp(0, self.ch as isize) as usize;
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let pixel = [col[0], col[1], col[2], 255];
             for y in y0..y1 {
-                let row_off = y * self.cw;
-                for x in x0..x1 {
-                    let o = (row_off + x) * 4;
-                    self.data[o] = col[0];
-                    self.data[o + 1] = col[1];
-                    self.data[o + 2] = col[2];
-                    self.data[o + 3] = 255;
+                let start = (y * self.cw + x0) * 4;
+                let end = (y * self.cw + x1) * 4;
+                for px in self.data[start..end].chunks_exact_mut(4) {
+                    px.copy_from_slice(&pixel);
                 }
             }
         }
@@ -326,27 +327,34 @@ pub fn render_treemap(
             let x1 = (x1.round() as isize).clamp(0, self.cw as isize) as usize;
             let y0 = (y0.round() as isize).clamp(0, self.ch as isize) as usize;
             let y1 = (y1.round() as isize).clamp(0, self.ch as isize) as usize;
-            let (r, g, b) = (col[0] as f64, col[1] as f64, col[2] as f64);
+            if x0 >= x1 || y0 >= y1 {
+                return;
+            }
+            let r_bright = col[0] as f64 * self.bright;
+            let g_bright = col[1] as f64 * self.bright;
+            let b_bright = col[2] as f64 * self.bright;
+            let nx_start = -(2.0 * s[0] * (x0 as f64 + 0.5) + s[2]);
+            let nx_step = -2.0 * s[0];
+            let lx = self.lx;
+            let ly = self.ly;
+            let lz = self.lz;
+            let ia = self.ia;
+            let is_ = self.is_;
             for y in y0..y1 {
                 let ny = -(2.0 * s[1] * (y as f64 + 0.5) + s[3]);
-                let row_off = y * self.cw;
-                for x in x0..x1 {
-                    let nx = -(2.0 * s[0] * (x as f64 + 0.5) + s[2]);
-                    let mut c =
-                        (nx * self.lx + ny * self.ly + self.lz) / (nx * nx + ny * ny + 1.0).sqrt();
-                    if c > 1.0 {
-                        c = 1.0;
-                    }
-                    let mut p = self.is_ * c;
-                    if p < 0.0 {
-                        p = 0.0;
-                    }
-                    p = (p + self.ia) * self.bright;
-                    let o = (row_off + x) * 4;
-                    self.data[o] = (r * p).clamp(0.0, 255.0) as u8;
-                    self.data[o + 1] = (g * p).clamp(0.0, 255.0) as u8;
-                    self.data[o + 2] = (b * p).clamp(0.0, 255.0) as u8;
-                    self.data[o + 3] = 255;
+                let ny_ly_lz = ny * ly + lz;
+                let ny2_p1 = ny * ny + 1.0;
+                let mut nx = nx_start;
+                let start = (y * self.cw + x0) * 4;
+                let end = (y * self.cw + x1) * 4;
+                for px in self.data[start..end].chunks_exact_mut(4) {
+                    let c = ((nx * lx + ny_ly_lz) / (nx * nx + ny2_p1).sqrt()).clamp(0.0, 1.0);
+                    let p = is_ * c + ia;
+                    px[0] = (r_bright * p).clamp(0.0, 255.0) as u8;
+                    px[1] = (g_bright * p).clamp(0.0, 255.0) as u8;
+                    px[2] = (b_bright * p).clamp(0.0, 255.0) as u8;
+                    px[3] = 255;
+                    nx += nx_step;
                 }
             }
         }

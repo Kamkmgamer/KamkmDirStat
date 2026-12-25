@@ -85,6 +85,9 @@ pub(super) fn poll(s: &mut AppState) {
         || b.media.showing()
         || b.preview.is_some()
         || b.editing_address
+        || b.archive.session.is_some()
+        || b.archive.busy()
+        || b.archive.dialog_open()
         || transfers::busy(b)
         || s.commands.open
         || s.storage_ui.confirm.is_some()
@@ -102,22 +105,31 @@ pub(super) fn poll(s: &mut AppState) {
 }
 
 fn refresh(s: &mut AppState) {
+    let (tag_filter, text_query) = shelf::parse_tag_filter(&s.explorer.query);
+    let folder_tags = if tag_filter.is_some() {
+        shelf::folder_tags(s, s.explorer.path())
+    } else {
+        HashMap::new()
+    };
     let b = &mut s.explorer;
     b.watch.reading = true;
     let (generation, revision) = (b.generation, b.revision);
-    let (path, query, sort, descending) = (
-        PathBuf::from(b.path()),
-        b.query.clone(),
-        b.sort,
-        b.descending,
-    );
+    let (path, sort, descending) = (PathBuf::from(b.path()), b.sort, b.descending);
     storage::bg(
         s,
         "folder-refresh",
         move || {
             let stamp = modified(&path);
             let result = explorer::list(&path).map(|(entries, skipped)| {
-                let order = explorer::visible(&entries, &query, sort, descending);
+                let mut order = explorer::visible(&entries, &text_query, sort, descending);
+                if let Some(want) = &tag_filter {
+                    order.retain(|&idx| {
+                        match shelf::lookup_folder_tag(&folder_tags, entries[idx].name.as_ref()) {
+                            Some(t) => want == "any" || want == "*" || t == want,
+                            None => false,
+                        }
+                    });
+                }
                 (entries, order, skipped)
             });
             (stamp, result)

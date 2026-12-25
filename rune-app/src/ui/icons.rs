@@ -397,3 +397,59 @@ pub fn eye_off(size: f32, color: Color) -> El {
         color,
     )
 }
+
+pub fn archive(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.25 3.25h11.5a1 1 0 0 1 1 1v2a.75.75 0 0 1-.75.75H2a.75.75 0 0 1-.75-.75v-2a1 1 0 0 1 1-1ZM3 7v5.5a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 12.5V7 M6.5 9.75h3",
+        size,
+        color,
+    )
+}
+
+pub fn tag(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.5 8.5V3.5a1 1 0 0 1 1-1h5l5.25 5.25a1 1 0 0 1 0 1.41l-4.59 4.59a1 1 0 0 1-1.41 0ZM5.5 5.5h.01",
+        size,
+        color,
+    )
+}
+
+pub fn tray(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.25 9.25h3.25l1 1.75h3l1-1.75h3.25 M2.25 9.25V12.25a1.5 1.5 0 0 0 1.5 1.5h8.5a1.5 1.5 0 0 0 1.5-1.5V9.25L12.25 3.5a1.25 1.25 0 0 0-1.2-.9H4.95a1.25 1.25 0 0 0-1.2.9Z",
+        size,
+        color,
+    )
+}
+
+pub fn diff(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M5.5 2.5v5 M3 5h5 M10.5 2.5v11 M3 11h5 M10.5 8h3",
+        size,
+        color,
+    )
+}
+
+pub fn swap(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3 5.5h10M10.5 3 13 5.5 10.5 8 M13 10.5H3M5.5 8 3 10.5 5.5 13",
+        size,
+        color,
+    )
+}
+
+pub fn bookmark(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M4 2.25h8a1 1 0 0 1 1 1V13.75L8 10.5 3 13.75V3.25a1 1 0 0 1 1-1Z",
+        size,
+        color,
+    )
+}
+
+pub fn port(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M8 2.25a5.75 5.75 0 1 0 0 11.5a5.75 5.75 0 1 0 0-11.5ZM8 5.25a2.75 2.75 0 1 0 0 5.5a2.75 2.75 0 1 0 0-5.5ZM2.5 8h2.75M10.75 8h2.75",
+        size,
+        color,
+    )
+}

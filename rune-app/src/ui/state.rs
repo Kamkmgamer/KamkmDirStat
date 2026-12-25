@@ -157,6 +157,7 @@ pub struct AppState {
     pub appearance_open: bool,
     pub preferences: super::preferences::Preferences,
     pub commands: super::commands::Commands,
+    pub ports: super::ports::PortsDialog,
     pub processes: super::processes::Processes,
     pub fps: super::fps::Fps,
     pub theme_pane: crate::ui::theme_edit::ThemePane,
@@ -252,6 +253,7 @@ impl AppState {
             appearance_open: false,
             preferences: Default::default(),
             commands: Default::default(),
+            ports: Default::default(),
             processes: Default::default(),
             fps: Default::default(),
             theme_pane: Default::default(),
@@ -373,12 +375,21 @@ impl AppState {
             ConfirmAction::EndProcess { pid, name, force } => {
                 match monitor::end_local_process(pid, force) {
                     Ok(()) => {
-                        self.notice = Some(format!(
+                        let msg = format!(
                             "{} process {name} (PID {pid}).",
                             if force { "Force ended" } else { "Ended" }
-                        ));
+                        );
+                        self.notice = Some(msg.clone());
+                        storage_state::toast(self, msg);
+                        if self.ports.open {
+                            super::ports::refresh(self);
+                        }
+                        super::explorer::refresh_file_locks(self);
                     }
-                    Err(e) => self.notice = Some(e),
+                    Err(e) => {
+                        self.notice = Some(e.clone());
+                        storage_state::toast_error(self, e);
+                    }
                 }
             }
             ConfirmAction::ClearHistory { machine, label } => {

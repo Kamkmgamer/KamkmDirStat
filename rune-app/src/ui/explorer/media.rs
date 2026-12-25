@@ -85,6 +85,10 @@ impl Media {
         self.recent.get_mut().clear();
     }
 
+    pub(super) fn load_bytes(&self, bytes: Vec<u8>) -> Image {
+        self.cache.load(bytes)
+    }
+
     pub(super) fn video_thumb_ready(&self, entry: &Entry, id: usize) -> bool {
         if entry.dir || file_kind(&entry.name) != FileKind::Video {
             return false;
@@ -205,6 +209,9 @@ pub(super) fn icon(s: &AppState, index: usize, p: Palette, w: f32, h: f32) -> El
     let size = h.min(w) * 0.78;
     if item.dir {
         return frame.child(icons::directory(size));
+    }
+    if crate::backend::archive::is_archive_path(std::path::Path::new(item.name.as_ref())) {
+        return frame.child(icons::archive(size, p.accent_text));
     }
     let kind = file_kind(&item.name);
     if s.settings.thumbnails

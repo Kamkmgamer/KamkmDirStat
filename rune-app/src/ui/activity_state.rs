@@ -532,6 +532,7 @@ impl AppState {
             super::processes::observe(self, which, sample);
         }
         let mut machine_changed = false;
+        let mut completed_actions: Vec<(bool, String)> = Vec::new();
         let smoothing = self.settings.chart_smoothing;
         let refresh = if self.active_tab == ViewTab::History { 1000 } else { self.settings.activity_refresh_ms };
         {
@@ -549,6 +550,7 @@ impl AppState {
                 if let Some(i) = mon.pending.iter().position(|(p, _)| *p == id) {
                     mon.pending.remove(i);
                     mon.notice(r.message.clone(), if r.ok { NoticeKind::Ok } else { NoticeKind::Error });
+                    completed_actions.push((r.ok, r.message.clone()));
                 }
             }
             if st.reconnecting && !mon.reconnecting {
@@ -578,6 +580,25 @@ impl AppState {
                     *latest = sample.clone();
                     push_ring_with_smoothing(pending, sample, smoothing);
                 }
+            }
+        }
+        if !completed_actions.is_empty() {
+            let mut any_ok = false;
+            for (ok, msg) in completed_actions {
+                any_ok |= ok;
+                if self.active_tab != ViewTab::Activity {
+                    if ok {
+                        super::storage_state::toast(self, msg);
+                    } else {
+                        super::storage_state::toast_error(self, msg);
+                    }
+                }
+            }
+            if any_ok && which == MachineTab::Local {
+                if self.ports.open {
+                    super::ports::refresh(self);
+                }
+                super::explorer::refresh_file_locks(self);
             }
         }
         if machine_changed {

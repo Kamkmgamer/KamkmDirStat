@@ -1,15 +1,20 @@
+pub mod archive;
 pub mod cleanup;
 pub mod cleanup_rules;
+pub mod convert;
 pub mod delete;
 pub mod detach;
 pub mod desktop;
 pub mod drives;
 pub mod driveindex;
+pub mod file_locks;
 pub mod fslist;
 #[cfg(windows)]
 pub mod fastdelete;
 pub mod history;
+pub mod inspect;
 pub mod monitor;
+pub mod net_ports;
 pub mod open;
 pub mod ntfs;
 #[cfg(target_os = "linux")]

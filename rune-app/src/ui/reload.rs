@@ -148,6 +148,7 @@ pub(super) fn blocked(s: &AppState) -> Option<&'static str> {
     }
     if s.workflow.running
         || s.explorer.reload_blocked()
+        || s.ports.open
         || s.confirm.is_some()
         || s.act.confirm.is_some()
         || s.layout_editing

@@ -298,7 +298,7 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
             .is_empty()
             .then_some("Select one or more items")
     });
-    let blocked = (browser.busy || transfers::busy(browser))
+    let blocked = (browser.busy || transfers::busy(browser) || archive::busy(s))
         .then_some("Wait for the current operation to finish");
     let single = browser.selected.len() == 1;
     let divider = || el().w(1.0).h(18.0).fill(p.border);
@@ -372,20 +372,33 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
     } else if single && !browser.entry(*browser.selected.first().unwrap()).dir {
         tools = tools.child(button("Download copy", p, download));
     }
-    let can_preview = single && unavailable.is_none();
+    let two_local_files = s.machine_tab == MachineTab::Local
+        && browser.selected.len() == 2
+        && browser.selected.iter().all(|&i| !browser.entry(i).dir);
+    let can_preview = (single || two_local_files) && unavailable.is_none();
     tools = tools.child(
         tool(
-            "Preview (Space)",
-            icons::preview(16.0, if can_preview { p.text } else { p.text_faint }),
+            if two_local_files {
+                "Compare selected files (Space)"
+            } else {
+                "Preview (Space)"
+            },
+            if two_local_files {
+                icons::diff(16.0, if can_preview { p.text } else { p.text_faint })
+            } else {
+                icons::preview(16.0, if can_preview { p.text } else { p.text_faint })
+            },
             p,
         )
-        .checked(browser.preview.is_some())
+        .checked(browser.preview_showing())
         .focusable(can_preview)
         .disabled(!can_preview)
-        .help(if can_preview {
+        .help(if two_local_files {
+            "Compare 2 selected files (Space)"
+        } else if can_preview {
             "Preview selection (Space)"
         } else {
-            "Select one item to preview"
+            "Select one item to preview or two files to diff"
         })
         .on_press(preview),
     );
@@ -414,6 +427,92 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
         } else {
             search
         });
+    }
+    if s.machine_tab == MachineTab::Local {
+        tools = tools.child(divider());
+        let compress_disabled = needs_selection.or(blocked);
+        let can_compress = compress_disabled.is_none();
+        tools = tools.child(
+            tool(
+                compress_disabled.unwrap_or("Compress selected items into an archive"),
+                icons::archive(16.0, if can_compress { p.text } else { p.text_faint }),
+                p,
+            )
+            .key("browse-compress")
+            .focusable(can_compress)
+            .disabled(!can_compress)
+            .on_press(|s: &mut AppState| {
+                let b = &s.explorer;
+                let inputs: Vec<PathBuf> = b
+                    .selected
+                    .iter()
+                    .map(|&i| PathBuf::from(b.full(i)))
+                    .collect();
+                let dest = PathBuf::from(b.path());
+                archive::open_create_dialog(s, inputs, dest);
+            }),
+        );
+        if single && unavailable.is_none() {
+            let idx = *browser.selected.first().unwrap();
+            let entry = browser.entry(idx);
+            if !entry.dir
+                && crate::backend::archive::is_archive_path(Path::new(entry.name.as_ref()))
+            {
+                let can_extract = blocked.is_none();
+                tools = tools.child(
+                    tool(
+                        blocked.unwrap_or("Extract archive to folder"),
+                        icons::download(16.0, if can_extract { p.text } else { p.text_faint }),
+                        p,
+                    )
+                    .key("browse-extract")
+                    .focusable(can_extract)
+                    .disabled(!can_extract)
+                    .on_press(|s: &mut AppState| {
+                        let Some(&i) = s.explorer.selected.first() else {
+                            return;
+                        };
+                        let path = PathBuf::from(s.explorer.full(i));
+                        archive::start_extract(
+                            s,
+                            path,
+                            crate::backend::archive::ExtractDestination::Subfolder,
+                            Vec::new(),
+                            None,
+                            false,
+                        );
+                    }),
+                );
+            }
+        }
+        let shelf_count = browser.shelf.items.len();
+        let shelf_active = browser.shelf.open || shelf_count > 0;
+        let mut shelf_btn = tool(
+            if shelf_count > 0 {
+                "Toggle Shelf staging basket (Ctrl+Shift+S)"
+            } else {
+                "Open Shelf staging basket (Ctrl+Shift+S)"
+            },
+            icons::tray(16.0, if shelf_active { p.accent_text } else { p.text }),
+            p,
+        )
+        .key("browse-shelf")
+        .checked(shelf_active)
+        .on_press(shelf::toggle);
+        if shelf_count > 0 {
+            shelf_btn = shelf_btn
+                .fill(p.accent_surface)
+                .w(54.0)
+                .gap(4.0)
+                .child(text(format!("{shelf_count}")).font(fs_medium(11.5)).color(p.accent_text));
+        }
+        tools = tools
+            .child(shelf_btn)
+            .child(
+                tool("Saved tab sessions", icons::bookmark(16.0, p.text), p)
+                    .key("browse-sessions")
+                    .on_press(tools::open_sessions_dialog),
+            );
     }
     let bar = toolbar(p).child(tools);
     if let Some(error) = feedback(s)

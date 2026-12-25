@@ -700,5 +700,11 @@ pub fn view_overlays(s: &AppState, p: Palette) -> Option<El> {
     if let Some(action) = &s.confirm {
         return Some(confirm_dialog(action, p));
     }
+    if let Some(dialog) = crate::ui::explorer::dialog_view(s, p) {
+        return Some(dialog);
+    }
+    if let Some(dialog) = crate::ui::ports::view(s, p) {
+        return Some(dialog);
+    }
     crate::ui::storage_dialogs::view(s, p)
 }

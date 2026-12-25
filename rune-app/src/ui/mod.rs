@@ -22,6 +22,7 @@ pub mod server_view;
 mod server_tests;
 pub mod shortcuts_storage;
 pub mod monitor_dialog;
+pub mod ports;
 pub mod preferences;
 pub mod reload;
 pub mod shortcuts;

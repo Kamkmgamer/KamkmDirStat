@@ -24,9 +24,62 @@ mod rename;
 mod watch;
 mod transfers;
 mod actions;
+mod archive;
+mod shelf;
+mod tools;
+
+pub(crate) use archive::{
+    inspect_archive_in_storage, open_archive, open_create_dialog, start_extract, start_verify,
+};
+pub(crate) use shelf::toggle as toggle_shelf;
+pub(crate) use tools::{
+    open_convert_dialog, open_file_locks, open_sessions_dialog, refresh_file_locks,
+};
+
+/// Opens Explorer (initializing the local tab if needed) and runs dual-pane folder compare.
+pub(crate) fn run_folder_compare(s: &mut AppState) {
+    s.machine_tab = MachineTab::Local;
+    s.set_tab(ViewTab::Explorer);
+    if s.explorer.target != Some((MachineTab::Local, true)) || s.explorer.local.items.is_empty() {
+        s.explorer.target = Some((MachineTab::Local, true));
+        if s.explorer.local.items.is_empty() {
+            s.explorer.local.items.push(Tab::home(false));
+        }
+        load(s, true);
+    }
+    let deep = s.explorer.pane.compare_contents;
+    split::run_compare(s, deep);
+}
+
+/// Opens the Create Archive modal for the current Explorer selection (for Command Palette).
+pub(crate) fn compress_selected(s: &mut AppState) {
+    if s.machine_tab != MachineTab::Local {
+        return storage::toast(s, "Switch to This PC in Explorer to compress local files.");
+    }
+    s.set_tab(ViewTab::Explorer);
+    if s.explorer.selected.is_empty() {
+        return storage::toast(s, "Select one or more files or folders in Explorer to compress.");
+    }
+    let inputs: Vec<PathBuf> = s
+        .explorer
+        .selected
+        .iter()
+        .map(|&i| PathBuf::from(s.explorer.full(i)))
+        .collect();
+    let dest = PathBuf::from(s.explorer.path());
+    archive::open_create_dialog(s, inputs, dest);
+}
+
+pub(crate) fn dialog_open(state: &AppState) -> bool {
+    archive::dialog_open(state) || state.explorer.tools.dialog_open()
+}
+
+pub(crate) fn dialog_view(state: &AppState, palette: Palette) -> Option<El> {
+    archive::dialog_view(state, palette).or_else(|| tools::dialog_view(state, palette))
+}
 
 pub(super) fn poll_transfers(s: &mut AppState, tx: &mut Tx) -> bool {
-    transfers::poll(s, tx) | actions::poll(&mut s.explorer, tx)
+    transfers::poll(s, tx) | actions::poll(&mut s.explorer, tx) | archive::poll(s, tx)
 }
 pub use media::{poll_media, setup};
 
@@ -114,6 +167,18 @@ struct RowMeta {
     size: Box<str>,
 }
 
+enum FileDetailsState {
+    Loading,
+    Ready(crate::backend::inspect::FileDetails),
+    Error(String),
+}
+
+enum DiffPreviewState {
+    Loading { left: String, right: String },
+    Ready(crate::backend::inspect::FileDiff),
+    Error(String),
+}
+
 #[derive(Default)]
 pub struct Explorer {
     transfers: transfers::Transfers,
@@ -141,6 +206,10 @@ pub struct Explorer {
     sorting: bool,
     error: Option<String>,
     preview: Option<String>,
+    preview_file: Option<PathBuf>,
+    preview_details: Option<FileDetailsState>,
+    preview_verify: TextEdit,
+    preview_diff: Option<DiffPreviewState>,
     preview_seq: u64,
     cancel_size: Option<Arc<std::sync::atomic::AtomicBool>>,
     clipboard: Option<(Vec<PathBuf>, bool)>,
@@ -155,6 +224,9 @@ pub struct Explorer {
     scroll: std::rc::Rc<Cell<rune::ScrollPos>>,
     wheel_steps: f32,
     media: media::Media,
+    archive: archive::ArchiveState,
+    shelf: shelf::Shelf,
+    tools: tools::ToolsState,
 }
 
 impl Explorer {
@@ -173,12 +245,17 @@ impl Explorer {
 
     pub(crate) fn shutdown(&mut self) {
         transfers::shutdown(self);
+        self.archive.shutdown();
         self.watch = Default::default();
         self.media.close();
     }
 
     pub(super) fn reload_blocked(&self) -> bool {
         self.busy || transfers::busy(self)
+            || self.archive.busy()
+            || self.archive.dialog_open()
+            || self.tools.busy()
+            || self.tools.dialog_open()
             || self.loading
             || self.sorting
             || self.pane.loading
@@ -223,11 +300,19 @@ impl Explorer {
         tabs.items.get(tabs.active).map_or("", |tab| tab.path.as_str())
     }
 
+    fn preview_showing(&self) -> bool {
+        self.preview.is_some() || self.preview_diff.is_some()
+    }
+
     fn close_preview(&mut self) {
         if let Some(cancel) = self.cancel_size.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.preview = None;
+        self.preview_file = None;
+        self.preview_details = None;
+        self.preview_verify = TextEdit::default();
+        self.preview_diff = None;
         self.media.close();
         self.preview_seq += 1;
     }
@@ -338,6 +423,8 @@ pub(super) fn drives_removed(state: &mut AppState, roots: &[PathBuf]) {
     if state.explorer.pane.path.as_deref().is_some_and(removed) {
         split::close(state);
     }
+    archive::drives_removed(state, &removed);
+    shelf::drives_removed(state, &removed);
     let b = &mut state.explorer;
     b.local.closed.retain_mut(|t| {
         if removed(Path::new(&t.path)) {
@@ -410,8 +497,10 @@ pub fn poll(state: &mut AppState) -> bool {
 }
 
 fn load(state: &mut AppState, reset: bool) {
+    split::clear_compare(state);
     let browser = &mut state.explorer;
     let path = browser.path().to_owned();
+    browser.archive.close_session();
     browser.clear_selection();
     browser.media.clear_thumbnails();
     browser.watch = Default::default();
@@ -503,10 +592,26 @@ fn load(state: &mut AppState, reset: bool) {
 }
 
 fn reorder(state: &mut AppState) {
-    let browser = &mut state.explorer;
-    if browser.loading || browser.sorting {
+    let local = state.machine_tab == MachineTab::Local;
+    if state.explorer.loading || state.explorer.sorting {
         return;
     }
+    let (tag_filter, text_query) = if local {
+        shelf::parse_tag_filter(&state.explorer.query)
+    } else {
+        (None, state.explorer.query.clone())
+    };
+    let tag_allowed: Option<std::collections::HashSet<usize>> = tag_filter.map(|want| {
+        let ftags = shelf::folder_tags(state, state.explorer.path());
+        let entries = &state.explorer.entries;
+        (0..entries.len())
+            .filter(|&i| match shelf::lookup_folder_tag(&ftags, entries[i].name.as_ref()) {
+                Some(t) => want == "any" || want == "*" || t == want,
+                None => false,
+            })
+            .collect()
+    });
+    let browser = &mut state.explorer;
     browser.clear_selection();
     browser.order.clear();
     browser.sorting = true;
@@ -520,7 +625,13 @@ fn reorder(state: &mut AppState) {
     storage::bg(
         state,
         "explorer-sort",
-        move || (explorer::visible(&entries, &query, sort, descending), query),
+        move || {
+            let mut order = explorer::visible(&entries, &text_query, sort, descending);
+            if let Some(allowed) = tag_allowed {
+                order.retain(|idx| allowed.contains(idx));
+            }
+            (order, query)
+        },
         move |state, (order, query)| {
             let browser = &mut state.explorer;
             if browser.generation != generation {
@@ -592,6 +703,9 @@ fn travel(state: &mut AppState, back: bool) {
 
 /// Use the active folder tab's own history before leaving Explorer.
 pub(super) fn side_button(state: &mut AppState, back: bool) -> bool {
+    if archive::active(state) {
+        return archive::side_button(state, back);
+    }
     let b = &mut state.explorer;
     if b.media.showing() {
         media::step(state, !back);
@@ -797,6 +911,10 @@ fn activate(state: &mut AppState, index: usize) {
     if state.machine_tab == MachineTab::Remote {
         return storage::toast(state, "Use Download copy to save a temporary local copy.");
     }
+    if crate::backend::archive::is_archive_path(Path::new(&path)) {
+        archive::open_archive(state, PathBuf::from(path));
+        return;
+    }
     if media::open(state, index) {
         return;
     }
@@ -837,10 +955,20 @@ fn shell_open(state: &mut AppState, path: String, action: OpenAction) {
 
 fn preview(state: &mut AppState) {
     let browser = &mut state.explorer;
-    let showing = browser.preview.is_some();
+    let showing = browser.preview_showing();
     browser.close_preview();
     if showing {
         return;
+    }
+    if state.machine_tab == MachineTab::Local && browser.selected.len() == 2 {
+        let mut iter = browser.selected.iter().copied();
+        let (i0, i1) = (iter.next().unwrap(), iter.next().unwrap());
+        if !browser.entry(i0).dir && !browser.entry(i1).dir {
+            let left = PathBuf::from(browser.full(i0));
+            let right = PathBuf::from(browser.full(i1));
+            start_diff_preview(state, left, right);
+            return;
+        }
     }
     let Some(&index) = browser.selected.first() else { return };
     let path = browser.full(index);
@@ -873,7 +1001,10 @@ fn preview(state: &mut AppState) {
             },
         );
     }
+    let file_size = browser.entry(index).size;
+    let file_path = PathBuf::from(&path);
     browser.preview = Some("Reading preview…".into());
+    browser.preview_file = Some(file_path.clone());
     storage::bg(
         state,
         "explorer-preview",
@@ -882,6 +1013,57 @@ fn preview(state: &mut AppState) {
             if state.explorer.preview_seq == seq {
                 state.explorer.preview = Some(result.unwrap_or_else(|error| error.to_string()));
             }
+        },
+    );
+    if file_size <= 16 * 1024 * 1024 {
+        compute_preview_details(state, file_path, seq);
+    }
+}
+
+fn compute_preview_details(state: &mut AppState, path: PathBuf, seq: u64) {
+    state.explorer.preview_details = Some(FileDetailsState::Loading);
+    storage::bg(
+        state,
+        "explorer-checksums",
+        move || crate::backend::inspect::checksum_and_details(&path),
+        move |state, result| {
+            if state.explorer.preview_seq != seq {
+                return;
+            }
+            state.explorer.preview_details = Some(match result {
+                Ok(details) => FileDetailsState::Ready(details),
+                Err(err) => FileDetailsState::Error(err),
+            });
+        },
+    );
+}
+
+fn start_diff_preview(state: &mut AppState, left: PathBuf, right: PathBuf) {
+    let left_name = left
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| left.display().to_string());
+    let right_name = right
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| right.display().to_string());
+    let seq = state.explorer.preview_seq;
+    state.explorer.preview_diff = Some(DiffPreviewState::Loading {
+        left: left_name,
+        right: right_name,
+    });
+    storage::bg(
+        state,
+        "explorer-diff",
+        move || crate::backend::inspect::diff_files(&left, &right),
+        move |state, result| {
+            if state.explorer.preview_seq != seq {
+                return;
+            }
+            state.explorer.preview_diff = Some(match result {
+                Ok(diff) => DiffPreviewState::Ready(diff),
+                Err(err) => DiffPreviewState::Error(err),
+            });
         },
     );
 }
@@ -1102,9 +1284,15 @@ fn edit_address(state: &mut AppState, tx: &mut Tx) {
 }
 
 pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if dialog_open(state) {
+        return false;
+    }
     if state.explorer.media.showing() {
         // Never run hidden listing actions (e.g. Delete) behind the player.
         return media::window_key(state, event, tx);
+    }
+    if archive::active(state) {
+        return archive::key(state, event, tx);
     }
     let browser = &mut state.explorer;
     if browser.tabs().items.is_empty() || browser.target.map(|target| target.0) != Some(state.machine_tab) {
@@ -1189,6 +1377,11 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ if event.is_command('w') => close_tab(state),
         Key::Function(6) if local && !typing => split::toggle(state),
+        Key::Function(2) if local && event.mods.shift && !typing && !event.mods.ctrl && !event.mods.cmd && !event.mods.alt => {
+            let deep = state.explorer.pane.compare_contents;
+            split::run_compare(state, deep);
+        }
+        _ if local && !typing && event.mods.shift && event.is_command('s') => shelf::toggle(state),
         Key::Function(5) => {
             load(state, false);
             if local && let Some(path) = state.explorer.pane.path.clone() { split::open(state, path); }
@@ -1207,7 +1400,7 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
         _ if local && (event.is_command('y') || event.mods.shift && event.is_command('z')) => transfers::redo(state),
         _ if local && event.is_command('z') => transfers::undo(state),
         _ if event.mods.cmd || event.mods.alt || event.mods.ctrl || event.mods.logo => return false,
-        Key::Function(2) if local => {
+        Key::Function(2) if local && !event.mods.shift => {
             prompt(state, Prompt::Rename);
             tx.focus_when_shown("browse-name", true);
         }
@@ -1271,6 +1464,9 @@ pub fn demo(state: &mut AppState) {
 }
 
 pub fn footer(state: &AppState) -> String {
+    if let Some(line) = archive::footer(state) {
+        return line;
+    }
     let browser = &state.explorer;
     let mut line = if browser.query.is_empty() {
         let noun = if browser.entries.len() == 1 { "item" } else { "items" };
@@ -1514,7 +1710,16 @@ fn address_bar(state: &AppState, palette: Palette, width: f32) -> El {
                     state.explorer.address = TextEdit::new(state.explorer.path().to_owned());
                 })
                 .on_submit(|state: &mut AppState, tx| {
-                    visit(state, state.explorer.address.text.clone());
+                    let raw = state.explorer.address.text.clone();
+                    if state.machine_tab == MachineTab::Local {
+                        if let Some(expanded) = tools::expand_address_shortcuts(&raw) {
+                            visit(state, expanded);
+                        } else if !tools::try_run_address_command(state, &raw) {
+                            visit(state, raw);
+                        }
+                    } else {
+                        visit(state, raw);
+                    }
                     if !state.explorer.editing_address {
                         tx.blur();
                     }
@@ -1713,7 +1918,7 @@ fn navigation(state: &AppState, palette: Palette, width: f32) -> El {
 }
 
 pub(super) fn view_controls(state: &AppState, p: Palette) -> El {
-    if state.explorer.media.showing() {
+    if state.explorer.media.showing() || archive::active(state) {
         return el();
     }
     let view = state.settings.explorer_view;
@@ -1781,6 +1986,14 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
     let single = b.selected.len() == 1;
     let entry = b.entry(index);
     let mut items = Vec::new();
+    if local && b.selected.len() == 2 {
+        let mut iter = b.selected.iter().copied();
+        let (i0, i1) = (iter.next().unwrap(), iter.next().unwrap());
+        if !b.entry(i0).dir && !b.entry(i1).dir {
+            items.push(("diff", "Compare selected files (Space)".into()));
+            items.push(("-", String::new()));
+        }
+    }
     if single {
         if local || entry.dir {
             items.push(("open", "Open".into()));
@@ -1803,7 +2016,17 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
         } else if !local {
             items.push(("download", "Download copy".into()));
         } else {
-            if media::supports(entry) {
+            let is_archive =
+                crate::backend::archive::is_archive_path(Path::new(entry.name.as_ref()));
+            if is_archive {
+                let stem = crate::backend::archive::archive_stem(Path::new(entry.name.as_ref()));
+                items.push(("inspect-archive-storage", "Inspect in Storage treemap".into()));
+                items.push(("extract-here", "Extract here".into()));
+                items.push(("extract-folder", format!("Extract to {stem}/")));
+                items.push(("extract-to", "Extract to…".into()));
+                items.push(("verify-archive", "Test archive".into()));
+                items.push(("external", "Open in default app".into()));
+            } else if media::supports(entry) {
                 items.push(("external", "Open in default app".into()));
             }
             if open::CAN_OPEN_WITH {
@@ -1812,6 +2035,7 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
         }
         if local {
             items.push(("preview", if entry.dir { "Measure folder" } else { "Preview" }.into()));
+            items.push(("locks", "Who is using this?".into()));
             items.push(("show", format!("Show in {}", open::file_manager_name())));
         }
         items.push(("-", String::new()));
@@ -1819,6 +2043,20 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
     if local && !b.busy {
         items.push(("cut", "Cut".into()));
         items.push(("copy", "Copy".into()));
+        items.push(("stage", "Add to Shelf".into()));
+        items.push(("tag", "Color tag…".into()));
+        let selected_files: Vec<PathBuf> = b
+            .selected
+            .iter()
+            .filter(|&&i| !b.entry(i).dir)
+            .map(|&i| PathBuf::from(b.full(i)))
+            .collect();
+        if selected_files.len() == b.selected.len()
+            && !selected_files.is_empty()
+            && !crate::backend::convert::common_targets(&selected_files).is_empty()
+        {
+            items.push(("convert", "Convert to…".into()));
+        }
         if native_clipboard(state) || b.clipboard.is_some() {
             items.push((
                 "paste",
@@ -1831,6 +2069,9 @@ fn context_entries(state: &AppState, index: usize) -> Vec<(&'static str, String)
             ));
         }
         if !transfers::busy(b) {
+            if !archive::busy(state) {
+                items.push(("compress", "Compress…".into()));
+            }
             if single {
                 items.push(("rename", "Rename".into()));
             } else {
@@ -1875,10 +2116,61 @@ fn context_menu(state: &mut AppState, index: usize, at: rune::PointerPress, tx: 
             "scan" => scan_path(state, path),
             "pin" => pin(state, path),
             "external" => shell_open(state, path, OpenAction::Open),
+            "inspect-archive-storage" => {
+                archive::inspect_archive_in_storage(state, PathBuf::from(path), None);
+            }
+            "extract-here" => archive::start_extract(
+                state,
+                PathBuf::from(path),
+                crate::backend::archive::ExtractDestination::Here,
+                Vec::new(),
+                None,
+                false,
+            ),
+            "extract-folder" => archive::start_extract(
+                state,
+                PathBuf::from(path),
+                crate::backend::archive::ExtractDestination::Subfolder,
+                Vec::new(),
+                None,
+                false,
+            ),
+            "extract-to" => archive::extract_to_picked_folder(
+                state,
+                PathBuf::from(path),
+                Vec::new(),
+                None,
+                tx,
+            ),
+            "verify-archive" => archive::start_verify(state, PathBuf::from(path), None),
+            "compress" => {
+                let inputs: Vec<PathBuf> = b
+                    .selected
+                    .iter()
+                    .map(|&i| PathBuf::from(b.full(i)))
+                    .collect();
+                let dest = PathBuf::from(b.path());
+                archive::open_create_dialog(state, inputs, dest);
+            }
             "with" => shell_open(state, path, OpenAction::OpenWith),
             "show" => shell_open(state, path, OpenAction::Reveal),
             "download" => download(state),
-            "preview" => preview(state),
+            "preview" | "diff" => preview(state),
+            "locks" => tools::open_file_locks(state, PathBuf::from(path)),
+            "stage" => shelf::stage_selected(state),
+            "tag" => {
+                let paths: Vec<String> = b.selected.iter().map(|&i| b.full(i)).collect();
+                tools::open_tag_picker(state, paths);
+            }
+            "convert" => {
+                let inputs: Vec<PathBuf> = b
+                    .selected
+                    .iter()
+                    .filter(|&&i| !b.entry(i).dir)
+                    .map(|&i| PathBuf::from(b.full(i)))
+                    .collect();
+                tools::open_convert_dialog(state, inputs);
+            }
             "cut" => clipboard(state, true),
             "copy" => clipboard(state, false),
             "paste" if b.selected.len() == 1 && b.entry(index).dir => paste_to(state, path.into()),
@@ -1901,7 +2193,14 @@ fn context_menu(state: &mut AppState, index: usize, at: rune::PointerPress, tx: 
     });
 }
 
-fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table_width: f32) -> El {
+fn item_row(
+    state: &AppState,
+    index: usize,
+    palette: Palette,
+    height: f32,
+    table_width: f32,
+    folder_tags: &HashMap<String, &'static str>,
+) -> El {
     let browser = &state.explorer;
     if index >= browser.order.len() {
         return el();
@@ -1943,15 +2242,45 @@ fn item_row(state: &AppState, index: usize, palette: Palette, height: f32, table
         .truncate()
         .font(fs((13.0 * (mode.zoom as f32 / 100.0).sqrt()).clamp(11.5, 17.0)))
         .color(palette.text);
+    let tag = if state.machine_tab == MachineTab::Local {
+        shelf::lookup_folder_tag(folder_tags, item.name.as_ref())
+    } else {
+        None
+    };
+    let cmp_status = if state.machine_tab == MachineTab::Local {
+        browser
+            .pane
+            .compare
+            .as_ref()
+            .and_then(|cmp| cmp.status_for(true, item.name.as_ref()))
+            .filter(|st| st.is_diff())
+    } else {
+        None
+    };
     if grid {
+        let label = if let Some(tid) = tag {
+            row()
+                .max_w((table_width - 16.0).max(20.0))
+                .gap(5.0)
+                .center_y()
+                .child(shelf::tag_dot(tid))
+                .child(name)
+        } else {
+            name.max_w((table_width - 16.0).max(20.0))
+        };
         return line
             .child(media::icon(state, index, palette, table_width - 18.0, height - 42.0))
-            .child(name.max_w((table_width - 16.0).max(20.0)));
+            .child(label);
     }
     let size = height - 6.0;
-    line = line
-        .child(media::icon(state, index, palette, size, size))
-        .child(name.grow(1.0));
+    line = line.child(media::icon(state, index, palette, size, size));
+    if let Some(tid) = tag {
+        line = line.child(shelf::tag_dot(tid));
+    }
+    line = line.child(name.grow(1.0));
+    if let Some(status) = cmp_status {
+        line = line.child(split::status_badge(status, palette));
+    }
     let cell = |value: &str, width| text(value.to_owned()).w(width).truncate().font(fs((12.5 * (mode.zoom as f32 / 100.0).sqrt()).clamp(11.5, 14.0))).color(palette.text_muted);
     let meta = browser.row_meta(browser.order[index]);
     if table_width >= 490.0 {
@@ -1986,11 +2315,16 @@ pub(super) fn player_fullscreen(s: &AppState) -> bool {
 
 pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
     let browser = &state.explorer;
-    let preview_width = (width * 0.42).clamp(160.0, 280.0);
-    let split = browser.pane.path.is_some() && state.machine_tab == MachineTab::Local && browser.preview.is_none();
+    let has_preview = browser.preview_showing();
+    let preview_width = if browser.preview_diff.is_some() {
+        (width * 0.48).clamp(240.0, 440.0)
+    } else {
+        (width * 0.42).clamp(160.0, 310.0)
+    };
+    let split = browser.pane.path.is_some() && state.machine_tab == MachineTab::Local && !has_preview;
     let stacked = split && width < 560.0;
     let pane_width = if stacked { width } else { (width * 0.46).max(255.0) };
-    let table_width = width - if browser.preview.is_some() { preview_width + 1.0 }
+    let table_width = width - if has_preview { preview_width + 1.0 }
         else if split && !stacked { pane_width + 1.0 } else { 0.0 };
     let mut body = col().grow(1.0).min_w(0.0).min_h(0.0).h_full();
     if browser.tabs().items.is_empty() || browser.target.map(|target| target.0) != Some(state.machine_tab) {
@@ -1999,12 +2333,21 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
     if let Some(viewer) = media::viewer(state, palette, width) {
         return body.child(viewer);
     }
+    if let Some(archive_view) = archive::view(state, palette, width) {
+        return body.child(archive_view);
+    }
     body = body
         .child(navigation(state, palette, width))
         .child(actions::view(state, palette, width))
         .child(h_div(palette.border));
     if let Some(panel) = transfers::panel(state, palette) {
         body = body.child(panel).child(h_div(palette.border));
+    }
+    if let Some(panel) = archive::job_panel(state, palette) {
+        body = body.child(panel).child(h_div(palette.border));
+    }
+    if let Some(shelf_bar) = shelf::bar(state, palette) {
+        body = body.child(shelf_bar).child(h_div(palette.border));
     }
     let mut head = toolbar(palette).gap(0.0).px(12.0);
     for (sort, title, width) in [
@@ -2078,6 +2421,11 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
         let revision = browser.revision;
         let generation = browser.generation;
         let scroll = browser.scroll.clone();
+        let folder_tags = Arc::new(if state.machine_tab == MachineTab::Local {
+            shelf::folder_tags(state, browser.path())
+        } else {
+            HashMap::new()
+        });
         table = table.child(
             col()
                 .key(format!("browse-scroll-{revision}"))
@@ -2107,9 +2455,17 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
                                 let start = line * columns;
                                 let end = ((line + 1) * columns).min(browser.order.len());
                                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                                (generation, revision, line, columns, mode_key, width_key, palette_key, thumbs_key).hash(&mut h);
+                                (generation, revision, line, columns, mode_key, width_key, palette_key, thumbs_key, browser.pane.compare_seq).hash(&mut h);
                                 for index in start..end {
                                     browser.selected.contains(&index).hash(&mut h);
+                                    if state.machine_tab == MachineTab::Local {
+                                        if !folder_tags.is_empty() {
+                                            shelf::lookup_folder_tag(&folder_tags, browser.entry(index).name.as_ref()).hash(&mut h);
+                                        }
+                                        if let Some(cmp) = &browser.pane.compare {
+                                            cmp.status_for(true, browser.entry(index).name.as_ref()).hash(&mut h);
+                                        }
+                                    }
                                     if thumbs_key {
                                         let entry_id = browser.order[index];
                                         browser
@@ -2121,7 +2477,14 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
                                 memo(format!("browse-line-{line}"), h.finish(), || {
                                     let mut group = row().w_full().h(height);
                                     for index in start..end {
-                                        group = group.child(item_row(state, index, palette, height, item_width));
+                                        group = group.child(item_row(
+                                            state,
+                                            index,
+                                            palette,
+                                            height,
+                                            item_width,
+                                            &folder_tags,
+                                        ));
                                     }
                                     group
                                 })
@@ -2134,32 +2497,10 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
         table = drop_target(table, browser.path().into());
     }
     let mut content = row().w_full().grow(1.0).min_h(0.0).child(table);
-    if let Some(value) = &browser.preview {
-        content = content.child(super::v_div(palette.border)).child(
-            col()
-                .w(preview_width)
-                .h_full()
-                .padding(10.0)
-                .gap(8.0)
-                .fill(palette.surface)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .justify_between()
-                        .child(text("Preview").font(fs_medium(13.0)).color(palette.text))
-                        .child(tool("Close preview", icons::close_x(14.0, palette.text), palette).on_press(preview)),
-                )
-                .child(
-                    col().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).w_full().child(
-                        text(value.clone())
-                            .w_full()
-                            .wrap_anywhere()
-                            .font(fs(12.0))
-                            .color(palette.text),
-                    ),
-                ),
-        );
+    if has_preview {
+        content = content
+            .child(super::v_div(palette.border))
+            .child(preview_panel(state, palette, preview_width));
     }
     if split {
         let pane = split::view(state, palette, pane_width);
@@ -2169,6 +2510,354 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
         content = content.child(super::v_div(palette.border)).child(pane);
     }
     body.child(content)
+}
+
+fn preview_panel(state: &AppState, p: Palette, width: f32) -> El {
+    let browser = &state.explorer;
+    if let Some(diff_state) = &browser.preview_diff {
+        return diff_preview_panel(diff_state, p, width);
+    }
+    let value = browser.preview.as_deref().unwrap_or("");
+    let mut panel = col()
+        .key("browse-preview-panel")
+        .w(width)
+        .h_full()
+        .padding(10.0)
+        .gap(8.0)
+        .fill(p.surface)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(text("Preview").font(fs_medium(13.0)).color(p.text))
+                .child(tool("Close preview", icons::close_x(14.0, p.text), p).on_press(preview)),
+        )
+        .child(
+            col().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).w_full().child(
+                text(value.to_owned())
+                    .w_full()
+                    .wrap_anywhere()
+                    .font(fs(12.0))
+                    .color(p.text),
+            ),
+        );
+
+    if let Some(file_path) = &browser.preview_file {
+        let mut card = col()
+            .key("browse-preview-details")
+            .w_full()
+            .padding(8.0)
+            .gap(5.0)
+            .radius(7.0)
+            .fill(p.surface_raised)
+            .border(1.0, p.border);
+        match &browser.preview_details {
+            None => {
+                let path = file_path.clone();
+                let seq = browser.preview_seq;
+                card = card.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .center_y()
+                        .child(text("Details & checksums").font(fs_medium(11.5)).color(p.text_muted))
+                        .child(
+                            button("Compute SHA-256", p, move |s| {
+                                compute_preview_details(s, path.clone(), seq);
+                            })
+                            .key("preview-compute-hash"),
+                        ),
+                );
+            }
+            Some(FileDetailsState::Loading) => {
+                card = card.child(
+                    text("Computing SHA-256 & CRC32…")
+                        .font(fs(11.5))
+                        .color(p.text_muted),
+                );
+            }
+            Some(FileDetailsState::Error(err)) => {
+                card = card.child(text(err.clone()).font(fs(11.5)).color(p.error_fg).wrap());
+            }
+            Some(FileDetailsState::Ready(det)) => {
+                let mut meta = format_bytes(det.size);
+                if let Some(lines) = det.lines {
+                    meta.push_str(&format!(" · {} lines", format_count(lines)));
+                }
+                if det.readonly {
+                    meta.push_str(" · Read-only");
+                }
+                let sha_copy = det.sha256.clone();
+                let crc_copy = det.crc32.clone();
+                card = card
+                    .child(text(meta).font(fs_medium(11.5)).color(p.text))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text("CRC32").font(fs(11.0)).color(p.text_muted).w(44.0))
+                            .child(
+                                text(det.crc32.clone())
+                                    .font(fs(11.0).mono())
+                                    .color(p.text)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                tool("Copy CRC32", icons::copy(12.0, p.text_muted), p)
+                                    .size(22.0, 22.0)
+                                    .on_press_tx(move |s: &mut AppState, tx| {
+                                        tx.copy(crc_copy.clone());
+                                        storage::toast(s, "Copied CRC32 checksum.");
+                                    }),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(text("SHA256").font(fs(11.0)).color(p.text_muted).w(44.0))
+                            .child(
+                                text(det.sha256.clone())
+                                    .font(fs(10.5).mono())
+                                    .color(p.text)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate()
+                                    .help(det.sha256.clone()),
+                            )
+                            .child(
+                                tool("Copy SHA-256", icons::copy(12.0, p.text_muted), p)
+                                    .size(22.0, 22.0)
+                                    .on_press_tx(move |s: &mut AppState, tx| {
+                                        tx.copy(sha_copy.clone());
+                                        storage::toast(s, "Copied SHA-256 checksum.");
+                                    }),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .h(26.0)
+                            .px(7.0)
+                            .center_y()
+                            .radius(5.0)
+                            .fill(p.input_bg)
+                            .border(1.0, p.input)
+                            .child(
+                                text_input(&browser.preview_verify, fs(11.0).mono())
+                                    .key("preview-verify-hash")
+                                    .label("Verify expected SHA-256 or CRC32")
+                                    .single_line()
+                                    .w_full()
+                                    .placeholder("Paste SHA-256 or CRC32 to verify…", p.text_faint)
+                                    .color(p.text)
+                                    .on_edit(|s: &mut AppState| &mut s.explorer.preview_verify),
+                            ),
+                    );
+                if let Some((algo, matched)) =
+                    crate::backend::inspect::verify_checksum(&browser.preview_verify.text, det)
+                {
+                    let ok_fg = if p.dark {
+                        crate::theme::hex_color("#3fb950")
+                    } else {
+                        crate::theme::hex_color("#1a7f37")
+                    };
+                    card = card.child(
+                        row()
+                            .key("preview-verify-result")
+                            .w_full()
+                            .gap(5.0)
+                            .center_y()
+                            .child(if matched {
+                                icons::check(13.0, ok_fg)
+                            } else {
+                                icons::x(13.0, p.error_fg)
+                            })
+                            .child(
+                                text(if matched {
+                                    format!("{algo} matches")
+                                } else {
+                                    format!("{algo} mismatch")
+                                })
+                                .font(fs_medium(11.5))
+                                .color(if matched { ok_fg } else { p.error_fg }),
+                            ),
+                    );
+                }
+            }
+        }
+        panel = panel.child(card);
+    }
+
+    panel
+}
+
+fn diff_preview_panel(diff_state: &DiffPreviewState, p: Palette, width: f32) -> El {
+    let mut panel = col()
+        .key("browse-diff-panel")
+        .w(width)
+        .h_full()
+        .padding(10.0)
+        .gap(8.0)
+        .fill(p.surface)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icons::diff(15.0, p.accent_text))
+                        .child(text("File Diff").font(fs_medium(13.0)).color(p.text)),
+                )
+                .child(tool("Close diff", icons::close_x(14.0, p.text), p).on_press(preview)),
+        );
+
+    match diff_state {
+        DiffPreviewState::Loading { left, right } => {
+            panel = panel.child(
+                text(format!("Comparing {left} and {right}…"))
+                    .font(fs(12.0))
+                    .color(p.text_muted)
+                    .wrap(),
+            );
+        }
+        DiffPreviewState::Error(err) => {
+            panel = panel.child(text(err.clone()).font(fs(12.0)).color(p.error_fg).wrap());
+        }
+        DiffPreviewState::Ready(diff) => {
+            let mut add_bg = crate::theme::hex_color("#3fb950");
+            let add_fg = if p.dark { add_bg } else { crate::theme::hex_color("#1a7f37") };
+            add_bg.a = if p.dark { 0.16 } else { 0.12 };
+
+            let mut rem_bg = crate::theme::hex_color("#f85149");
+            let rem_fg = p.error_fg;
+            rem_bg.a = if p.dark { 0.16 } else { 0.12 };
+
+            let header_card = col()
+                .w_full()
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(p.surface_raised)
+                .border(1.0, p.border)
+                .child(
+                    text(format!("− {} ({})", diff.left_name, format_bytes(diff.left_size)))
+                        .font(fs(11.5))
+                        .color(rem_fg)
+                        .truncate(),
+                )
+                .child(
+                    text(format!("+ {} ({})", diff.right_name, format_bytes(diff.right_size)))
+                        .font(fs(11.5))
+                        .color(add_fg)
+                        .truncate(),
+                )
+                .child(
+                    text(if diff.identical {
+                        "Files are identical".to_owned()
+                    } else if diff.binary {
+                        "Binary files differ".to_owned()
+                    } else {
+                        format!("+{} added · −{} removed", diff.added, diff.removed)
+                    })
+                    .font(fs_medium(11.5))
+                    .color(if diff.identical { add_fg } else { p.text }),
+                );
+            panel = panel.child(header_card);
+
+            if let Some(note) = &diff.note {
+                panel = panel.child(text(note.clone()).font(fs(11.5)).color(p.text_muted).wrap());
+            }
+
+            if diff.binary {
+                let mut hashes = col().w_full().gap(6.0);
+                for (label, sha) in [
+                    (&diff.left_name, &diff.left_sha256),
+                    (&diff.right_name, &diff.right_sha256),
+                ] {
+                    if let Some(hex) = sha {
+                        let copy_hex = hex.clone();
+                        hashes = hashes.child(
+                            col()
+                                .w_full()
+                                .padding(8.0)
+                                .gap(3.0)
+                                .radius(6.0)
+                                .fill(p.canvas)
+                                .border(1.0, p.border)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .justify_between()
+                                        .center_y()
+                                        .child(text(label.clone()).font(fs_medium(11.5)).color(p.text).truncate())
+                                        .child(
+                                            tool("Copy SHA-256", icons::copy(12.0, p.text_muted), p)
+                                                .size(22.0, 22.0)
+                                                .on_press_tx(move |s: &mut AppState, tx| {
+                                                    tx.copy(copy_hex.clone());
+                                                    storage::toast(s, "Copied SHA-256 checksum.");
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    text(hex.clone())
+                                        .font(fs(10.5).mono())
+                                        .color(p.text_muted)
+                                        .wrap_anywhere(),
+                                ),
+                        );
+                    }
+                }
+                panel = panel.child(hashes);
+            } else if !diff.lines.is_empty() {
+                let mut lines_col = col().w_full().gap(1.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0);
+                for dline in &diff.lines {
+                    use crate::backend::inspect::DiffKind;
+                    let (prefix, bg, fg) = match dline.kind {
+                        DiffKind::Added => ("+", add_bg, add_fg),
+                        DiffKind::Removed => ("-", rem_bg, rem_fg),
+                        DiffKind::Context => (" ", p.surface_raised, p.text_faint),
+                        DiffKind::Equal => (" ", p.canvas, p.text_muted),
+                    };
+                    let ln = match (dline.left_line, dline.right_line) {
+                        (Some(l), Some(r)) => format!("{l:>4} {r:>4}"),
+                        (Some(l), None) => format!("{l:>4}     "),
+                        (None, Some(r)) => format!("     {r:>4}"),
+                        (None, None) => "         ".to_owned(),
+                    };
+                    lines_col = lines_col.child(
+                        row()
+                            .w_full()
+                            .px(6.0)
+                            .py(2.0)
+                            .gap(6.0)
+                            .fill(bg)
+                            .child(text(ln).font(fs(10.5).mono()).color(p.text_faint))
+                            .child(text(prefix).font(fs(11.0).mono()).color(fg))
+                            .child(
+                                text(dline.text.clone())
+                                    .font(fs(11.0).mono())
+                                    .color(fg)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap_anywhere(),
+                            ),
+                    );
+                }
+                panel = panel.child(lines_col);
+            }
+        }
+    }
+    panel
 }
 
 #[cfg(test)]
@@ -2660,5 +3349,42 @@ mod tests {
         state.machine_tab = MachineTab::Local;
         poll(state);
         assert_eq!(state.explorer.path(), root.to_str().unwrap());
+    }
+
+    #[test]
+    fn directlook_diffs_two_files_computes_checksums_and_filters_by_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("alpha.txt");
+        let b = dir.path().join("beta.txt");
+        std::fs::write(&a, "line 1\nline 2\n").unwrap();
+        std::fs::write(&b, "line 1\nline 2 edited\n").unwrap();
+
+        let mut s = AppState::default();
+        browse_hit(&mut s, dir.path().to_str().unwrap(), true);
+        assert_eq!(s.explorer.order.len(), 2);
+
+        // Single-file preview auto-computes checksum details for small files.
+        s.explorer.select(0, false, false);
+        preview(&mut s);
+        assert!(s.explorer.preview.is_some());
+        assert!(matches!(s.explorer.preview_details, Some(FileDetailsState::Ready(_))));
+        preview(&mut s);
+        assert!(!s.explorer.preview_showing());
+
+        // Selecting 2 files and pressing Space runs DirectLook diff.
+        s.explorer.select(0, false, false);
+        s.explorer.select(1, true, false);
+        preview(&mut s);
+        assert!(matches!(
+            s.explorer.preview_diff,
+            Some(DiffPreviewState::Ready(ref d)) if !d.identical && d.added == 1 && d.removed == 1
+        ));
+
+        // Tag alpha.txt red and filter with `tag:red`.
+        shelf::set_tag(&mut s, &[a.to_string_lossy().into_owned()], Some("red"));
+        s.explorer.filter = TextEdit::new("tag:red");
+        poll(&mut s);
+        assert_eq!(s.explorer.order.len(), 1);
+        assert_eq!(s.explorer.entry(0).name.as_ref(), "alpha.txt");
     }
 }
