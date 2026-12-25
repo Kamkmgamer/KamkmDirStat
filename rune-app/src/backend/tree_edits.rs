@@ -19,19 +19,51 @@ pub(crate) struct SizeFiles {
 
 #[derive(Debug, Default)]
 pub(crate) struct TreeEdits {
+    /// Whether this edit set belongs to a local scan (affects path case/separator rules).
+    local: bool,
     /// folder id to the names deleted from it
     gone: HashMap<usize, HashSet<String>>,
     /// folders whose whole contents were deleted
     emptied: HashSet<usize>,
     /// folder id to what was deleted beneath it
     shrink: HashMap<usize, SizeFiles>,
-    /// deleted paths, for search results
-    paths: Vec<String>,
-    /// emptied folders, for search results
-    contents: Vec<String>,
+    /// normalized deleted paths for O(1) exact lookup during search filtering
+    exact_paths: HashSet<String>,
+    /// normalized deleted folders and emptied folders for O(depth) ancestor lookup
+    inside_dirs: HashSet<String>,
+}
+
+fn is_sep(c: char, local: bool) -> bool {
+    c == '/' || (local && cfg!(windows) && c == '\\')
+}
+
+fn trim_sep(p: &str, local: bool) -> &str {
+    let t = p.trim_end_matches(|c| is_sep(c, local));
+    if t.is_empty() || (t.len() == 2 && t.ends_with(':')) {
+        &p[..p.len().min(t.len() + 1)]
+    } else {
+        t
+    }
+}
+
+fn norm_key(p: &str, local: bool, fold_case: bool) -> String {
+    let t = trim_sep(p, local);
+    let mut s = if fold_case {
+        crate::backend::search::go_lower(t)
+    } else {
+        t.to_string()
+    };
+    if local && cfg!(windows) && s.contains('/') {
+        s = s.replace('/', "\\");
+    }
+    s
 }
 
 impl TreeEdits {
+    pub fn new(local: bool) -> Self {
+        Self { local, ..Default::default() }
+    }
+
     fn shrink_all(&mut self, ids: &[usize], size: i64, files: u64) {
         for &id in ids {
             let s = self.shrink.entry(id).or_default();
@@ -47,7 +79,10 @@ impl TreeEdits {
             return false;
         }
         self.shrink_all(ids, size, files);
-        self.paths.push(path.to_string());
+        let fold_exact = self.local && !cfg!(target_os = "linux");
+        let fold_inside = self.local && cfg!(windows);
+        self.exact_paths.insert(norm_key(path, self.local, fold_exact));
+        self.inside_dirs.insert(norm_key(path, self.local, fold_inside));
         true
     }
 
@@ -56,7 +91,8 @@ impl TreeEdits {
     pub fn forget_contents(&mut self, id: usize, ids: &[usize], path: &str, size: i64, files: u64) {
         self.emptied.insert(id);
         self.shrink_all(ids, size, files);
-        self.contents.push(path.to_string());
+        let fold_inside = self.local && cfg!(windows);
+        self.inside_dirs.insert(norm_key(path, self.local, fold_inside));
     }
 
     pub fn is_forgotten(&self, dir: usize, name: &str) -> bool {
@@ -132,27 +168,58 @@ impl TreeEdits {
         });
     }
 
-    /// Leaves deleted items out of search results. `join` makes a hit's full path from the
-    /// folder holding it and its name; `same` and `inside` compare paths as the scanned
-    /// system does.
-    pub fn filter_hits(
-        &self,
-        r: &mut QueryResult,
-        join: impl Fn(&str, &str) -> String,
-        same: impl Fn(&str, &str) -> bool,
-        inside: impl Fn(&str, &str) -> bool,
-    ) {
+    fn has_deleted_ancestor(&self, norm_p: &str) -> bool {
+        if self.inside_dirs.is_empty() {
+            return false;
+        }
+        let local = self.local;
+        let bytes = norm_p.as_bytes();
+        // Root prefixes: "/" on POSIX or "x:\\" on Windows.
+        if !local || !cfg!(windows) {
+            if norm_p.starts_with('/') && norm_p.len() > 1 && self.inside_dirs.contains("/") {
+                return true;
+            }
+        } else if bytes.len() > 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+            if self.inside_dirs.contains(&norm_p[..3]) {
+                return true;
+            }
+        }
+        let sep = if local && cfg!(windows) { b'\\' } else { b'/' };
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == sep && i > 0 {
+                let prefix = trim_sep(&norm_p[..i], local);
+                if prefix.len() < norm_p.len() && self.inside_dirs.contains(prefix) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Leaves deleted items out of search results in O(hits * path_depth) time.
+    pub fn filter_hits(&self, r: &mut QueryResult, join: impl Fn(&str, &str) -> String) {
         if self.is_empty() {
             return;
         }
-        let gone = |p: &str| {
-            self.paths.iter().any(|d| same(p, d) || inside(p, d)) || self.contents.iter().any(|d| inside(p, d))
-        };
+        let fold_exact = self.local && !cfg!(target_os = "linux");
+        let fold_inside = self.local && cfg!(windows);
         let mut total = r.total as i64;
         let mut size = r.total_size;
         r.hits.retain(|h| {
-            // A hit's path is the folder holding it.
-            if gone(&join(&h.path, &h.name)) {
+            let full = join(&h.path, &h.name);
+            let exact = norm_key(&full, self.local, fold_exact);
+            if self.exact_paths.contains(&exact) {
+                total -= 1;
+                size -= h.size;
+                return false;
+            }
+            let gone_inside = if fold_exact == fold_inside {
+                self.has_deleted_ancestor(&exact)
+            } else {
+                let inside = norm_key(&full, self.local, fold_inside);
+                self.has_deleted_ancestor(&inside)
+            };
+            if gone_inside {
                 total -= 1;
                 size -= h.size;
                 return false;

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -66,6 +67,15 @@ func extBytes(name string) string {
 	return name[i+1:]
 }
 
+// extSlice returns the extension bytes of name without the dot.
+func extSlice(name []byte) []byte {
+	i := bytes.LastIndexByte(name, '.')
+	if i <= 0 || len(name)-i > 12 {
+		return nil
+	}
+	return name[i+1:]
+}
+
 // KindOf returns the broad type of a file name.
 func KindOf(name string) Kind {
 	e := extBytes(name)
@@ -76,6 +86,32 @@ func KindOf(name string) Kind {
 		return k
 	}
 	return kinds[strings.ToLower(e)]
+}
+
+func kindOfBytes(name []byte) Kind {
+	e := extSlice(name)
+	if len(e) == 0 {
+		return Other
+	}
+	if k, ok := kinds[string(e)]; ok {
+		return k
+	}
+	var buf [16]byte
+	lb := lowerASCIIInto(buf[:0], e)
+	if k, ok := kinds[string(lb)]; ok {
+		return k
+	}
+	return kinds[strings.ToLower(string(e))]
+}
+
+func lowerASCIIInto(dst, src []byte) []byte {
+	for _, c := range src {
+		if c-'A' < 26 {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
 }
 
 // Flags in Index.info.
@@ -102,6 +138,22 @@ type Index struct {
 	info   []uint8
 	folder []int32 // folder id -> entry, -1 if unknown
 	types  []TypeStat
+
+	fileCount  int
+	fileSize   int64
+	dirCount   int
+	dirSize    int64
+	maxFile    candidate
+	hasMaxFile bool
+
+	topFilesOnce sync.Once
+	topFiles     []candidate
+	topDirsOnce  sync.Once
+	topDirs      []candidate
+
+	byExtOnce  sync.Once
+	byExt      map[string][]int32
+	extsByKind [6][]string
 }
 
 // TypeStat totals the files with one extension.
@@ -148,6 +200,20 @@ func nameInfo(name string, dir bool) uint8 {
 	return info | uint8(KindOf(name))<<kindShift
 }
 
+func nameInfoBytes(name []byte, dir bool) uint8 {
+	var info uint8
+	for _, b := range name {
+		if b >= utf8.RuneSelf {
+			info |= infoWide
+			break
+		}
+	}
+	if dir {
+		return info | infoDir
+	}
+	return info | uint8(kindOfBytes(name))<<kindShift
+}
+
 // Add records one entry. parent is the id of the folder holding it, or -1 for the root. For
 // a folder, id is its own folder id.
 func (b *Builder) Add(name string, parent int, size int64, dir bool, id int) {
@@ -168,9 +234,58 @@ func (b *Builder) Add(name string, parent int, size int64, dir bool, id int) {
 			x.folder = append(x.folder, -1)
 		}
 		x.folder[id] = entry
+		if parent >= 0 {
+			x.dirCount++
+			x.dirSize += size
+		}
 	} else {
 		x.id = append(x.id, -1)
 		b.types.add(name, size)
+		if parent >= 0 {
+			x.fileCount++
+			x.fileSize += size
+			if !x.hasMaxFile || size > x.maxFile.size {
+				x.maxFile = candidate{entry: entry, nameLen: int32(len(name)), size: size}
+				x.hasMaxFile = true
+			}
+		}
+	}
+}
+
+// AddBytes records one entry without requiring a Go string allocation for name.
+func (b *Builder) AddBytes(name []byte, parent int, size int64, dir bool, id int) {
+	x := b.x
+	if len(name) > maxName || len(x.names)+len(name) > 1<<32-1 {
+		return
+	}
+	entry := int32(len(x.start))
+	x.start = append(x.start, uint32(len(x.names)))
+	x.nlen = append(x.nlen, uint16(len(name)))
+	x.names = append(x.names, name...)
+	x.parent = append(x.parent, int32(parent))
+	x.size = append(x.size, size)
+	x.info = append(x.info, nameInfoBytes(name, dir))
+	if dir {
+		x.id = append(x.id, int32(id))
+		for len(x.folder) <= id {
+			x.folder = append(x.folder, -1)
+		}
+		x.folder[id] = entry
+		if parent >= 0 {
+			x.dirCount++
+			x.dirSize += size
+		}
+	} else {
+		x.id = append(x.id, -1)
+		b.types.addBytes(name, size)
+		if parent >= 0 {
+			x.fileCount++
+			x.fileSize += size
+			if !x.hasMaxFile || size > x.maxFile.size {
+				x.maxFile = candidate{entry: entry, nameLen: int32(len(name)), size: size}
+				x.hasMaxFile = true
+			}
+		}
 	}
 }
 
@@ -195,6 +310,25 @@ func (c typeCounter) add(name string, size int64) {
 			c[lower] = t
 		}
 		c[e] = t
+	}
+	t.Files++
+	t.Size += size
+}
+
+func (c typeCounter) addBytes(name []byte, size int64) {
+	e := extSlice(name)
+	t := c[string(e)]
+	if t == nil {
+		var buf [16]byte
+		lb := lowerASCIIInto(buf[:0], e)
+		if t = c[string(lb)]; t == nil {
+			lower := strings.ToLower(string(e))
+			if t = c[lower]; t == nil {
+				t = &TypeStat{Ext: lower, Kind: kindOfBytes(name).String()}
+				c[lower] = t
+			}
+		}
+		c[string(e)] = t
 	}
 	t.Files++
 	t.Size += size
@@ -444,8 +578,136 @@ type plan struct {
 	wide   bool
 }
 
+func (x *Index) getTopDirs() []candidate {
+	x.topDirsOnce.Do(func() {
+		tp := top{limit: MaxLimit, bySize: true}
+		for _, e := range x.folder {
+			if e < 0 || x.parent[e] < 0 {
+				continue
+			}
+			tp.push(candidate{entry: e, nameLen: int32(x.nlen[e]), size: x.size[e]})
+		}
+		all := tp.items
+		slices.SortFunc(all, func(a, b candidate) int {
+			if before(a, b, true) {
+				return -1
+			}
+			return 1
+		})
+		x.topDirs = all
+	})
+	return x.topDirs
+}
+
+func (x *Index) getTopFiles() []candidate {
+	x.topFilesOnce.Do(func() {
+		n := len(x.info)
+		workers := runtime.GOMAXPROCS(0)
+		if n < 1<<15 {
+			workers = 1
+		}
+		parts := make([][]candidate, workers)
+		chunk := (n + workers - 1) / workers
+		var wg sync.WaitGroup
+		for w := range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tp := top{limit: MaxLimit, bySize: true}
+				for i, end := w*chunk, min(n, (w+1)*chunk); i < end; i++ {
+					if x.parent[i] < 0 || x.info[i]&infoDir != 0 {
+						continue
+					}
+					tp.push(candidate{entry: int32(i), nameLen: int32(x.nlen[i]), size: x.size[i]})
+				}
+				parts[w] = tp.items
+			}()
+		}
+		wg.Wait()
+		var all []candidate
+		for _, p := range parts {
+			all = append(all, p...)
+		}
+		slices.SortFunc(all, func(a, b candidate) int {
+			if before(a, b, true) {
+				return -1
+			}
+			return 1
+		})
+		if len(all) > MaxLimit {
+			all = all[:MaxLimit]
+		}
+		x.topFiles = all
+	})
+	return x.topFiles
+}
+
+func (x *Index) initByExt() {
+	x.byExtOnce.Do(func() {
+		byExt := make(map[string][]int32, len(x.types))
+		for _, t := range x.types {
+			byExt[t.Ext] = make([]int32, 0, t.Files)
+		}
+		var lowerBuf [16]byte
+		for i := range x.info {
+			if x.parent[i] < 0 || x.info[i]&infoDir != 0 {
+				continue
+			}
+			e := extSlice(x.name(i))
+			if len(e) == 0 {
+				byExt[""] = append(byExt[""], int32(i))
+				continue
+			}
+			lb := lowerASCIIInto(lowerBuf[:0], e)
+			if _, ok := byExt[string(lb)]; ok {
+				byExt[string(lb)] = append(byExt[string(lb)], int32(i))
+				continue
+			}
+			key := strings.ToLower(string(e))
+			byExt[key] = append(byExt[key], int32(i))
+		}
+		var extsByKind [6][]string
+		for _, t := range x.types {
+			if k, ok := kinds[t.Ext]; ok && k != Other {
+				extsByKind[k] = append(extsByKind[k], t.Ext)
+			}
+		}
+		x.byExt = byExt
+		x.extsByKind = extsByKind
+	})
+}
+
+func (x *Index) matchingExts(f *filter) []string {
+	x.initByExt()
+	if len(f.exts) > 0 {
+		out := make([]string, 0, len(f.exts))
+		seen := make(map[string]struct{}, len(f.exts))
+		for _, e := range f.exts {
+			if _, dup := seen[e]; dup {
+				continue
+			}
+			seen[e] = struct{}{}
+			if len(x.byExt[e]) == 0 {
+				continue
+			}
+			if f.kind >= 0 && int(kinds[e]) != f.kind {
+				continue
+			}
+			out = append(out, e)
+		}
+		return out
+	}
+	if f.kind >= 0 && f.kind < len(x.extsByKind) {
+		return x.extsByKind[f.kind]
+	}
+	return nil
+}
+
 // Search runs q against one scan.
 func (x *Index) Search(ctx context.Context, q Query) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	p := plan{toks: parseTokens(q.Text)}
 	p.limit = q.Limit
 	if p.limit <= 0 {
@@ -465,75 +727,202 @@ func (x *Index) Search(ctx context.Context, q Query) (Result, error) {
 		res.Types = x.Types(TypeLimit)
 	}
 	n := len(x.info)
-	workers := runtime.GOMAXPROCS(0)
-	if n < 1<<15 {
-		workers = 1
-	}
-	type part struct {
-		top   top
-		total int
-		size  int64
-	}
-	parts := make([]part, workers)
-	chunk := (n + workers - 1) / workers
 	toks, f := p.toks, &p.f
-	var wg sync.WaitGroup
-	for w := range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			pt := &parts[w]
-			pt.top = top{limit: p.limit, bySize: p.bySize}
-			var lowered []byte
-			for i, end := w*chunk, min(n, (w+1)*chunk); i < end; i++ {
-				if i&(1<<14-1) == 0 && ctx.Err() != nil {
-					return
-				}
-				info := x.info[i]
-				if x.parent[i] < 0 {
-					continue // the root itself
-				}
-				name := x.name(i)
-				if !f.accept(info, name) {
+	var all []candidate
+
+	switch {
+	case !f.files && !f.dirs:
+		// Impossible filter (e.g. folders with Exts).
+	case !f.dirs && f.kind == -2:
+		// Unknown kind matches nothing.
+	case len(toks) == 0 && f.dirs && !f.files:
+		// Kind == "folders", empty query: use lazy top-dirs cache.
+		res.Total = x.dirCount
+		res.TotalSize = x.dirSize
+		topDirs := x.getTopDirs()
+		all = topDirs[:min(p.limit, len(topDirs))]
+	case len(toks) == 0 && f.files && !f.dirs && f.kind == -1 && len(f.exts) == 0:
+		// Unfiltered files, empty query (including Query{Types: true, Limit: 1}).
+		res.Total = x.fileCount
+		res.TotalSize = x.fileSize
+		if p.limit == 1 {
+			if x.hasMaxFile {
+				all = []candidate{x.maxFile}
+			}
+		} else {
+			topFiles := x.getTopFiles()
+			all = topFiles[:min(p.limit, len(topFiles))]
+		}
+	case f.dirs && !f.files:
+		// Kind == "folders" with text query: scan only x.folder.
+		tp := top{limit: p.limit, bySize: p.bySize}
+		var lowered []byte
+		for idx, e := range x.folder {
+			if idx&(1<<14-1) == 0 && ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
+			if e < 0 || x.parent[e] < 0 {
+				continue
+			}
+			i := int(e)
+			name := x.name(i)
+			s := name
+			if p.wide && x.info[i]&infoWide != 0 {
+				lowered = appendLower(lowered[:0], name)
+				s = lowered
+			}
+			score := 0
+			if p.bySize {
+				if !subseqAll(s, toks) {
 					continue
 				}
-				score := 0
-				if len(toks) > 0 {
-					s := name
-					if p.wide && info&infoWide != 0 {
-						lowered = appendLower(lowered[:0], name)
-						s = lowered
-					}
-					var ok bool
-					if score, ok = matchAll(name, s, toks, nil); !ok {
-						continue
-					}
+			} else {
+				var ok bool
+				if score, ok = matchAll(name, s, toks, nil); !ok {
+					continue
 				}
-				pt.total++
-				pt.size += x.size[i]
-				pt.top.push(candidate{entry: int32(i), score: int32(score), nameLen: int32(len(name)), size: x.size[i]})
 			}
-		}()
-	}
-	wg.Wait()
-	if err := ctx.Err(); err != nil {
-		return Result{}, err
-	}
-	var all []candidate
-	for _, pt := range parts {
-		res.Total += pt.total
-		res.TotalSize += pt.size
-		all = append(all, pt.top.items...)
-	}
-	slices.SortFunc(all, func(a, b candidate) int {
-		if before(a, b, p.bySize) {
-			return -1
+			res.Total++
+			res.TotalSize += x.size[i]
+			tp.push(candidate{entry: e, score: int32(score), nameLen: int32(len(name)), size: x.size[i]})
 		}
-		return 1
-	})
-	if len(all) > p.limit {
-		all = all[:p.limit]
+		all = tp.items
+		slices.SortFunc(all, func(a, b candidate) int {
+			if before(a, b, p.bySize) {
+				return -1
+			}
+			return 1
+		})
+	default:
+		useBuckets := false
+		var buckets [][]int32
+		if f.files && !f.dirs && (len(f.exts) > 0 || f.kind >= 0) {
+			selected := x.matchingExts(f)
+			bucketCount := 0
+			for _, e := range selected {
+				bucketCount += len(x.byExt[e])
+			}
+			if len(toks) == 0 || bucketCount <= n/4 {
+				useBuckets = true
+				buckets = make([][]int32, 0, len(selected))
+				for _, e := range selected {
+					buckets = append(buckets, x.byExt[e])
+				}
+			}
+		}
+		if useBuckets {
+			tp := top{limit: p.limit, bySize: p.bySize}
+			var lowered []byte
+			checked := 0
+			for _, b := range buckets {
+				for _, e := range b {
+					if checked&(1<<14-1) == 0 && ctx.Err() != nil {
+						return Result{}, ctx.Err()
+					}
+					checked++
+					i := int(e)
+					score := 0
+					if len(toks) > 0 {
+						name := x.name(i)
+						s := name
+						if p.wide && x.info[i]&infoWide != 0 {
+							lowered = appendLower(lowered[:0], name)
+							s = lowered
+						}
+						if p.bySize {
+							if !subseqAll(s, toks) {
+								continue
+							}
+						} else {
+							var ok bool
+							if score, ok = matchAll(name, s, toks, nil); !ok {
+								continue
+							}
+						}
+					}
+					res.Total++
+					res.TotalSize += x.size[i]
+					tp.push(candidate{entry: e, score: int32(score), nameLen: int32(x.nlen[i]), size: x.size[i]})
+				}
+			}
+			all = tp.items
+		} else {
+			workers := runtime.GOMAXPROCS(0)
+			if n < 1<<15 {
+				workers = 1
+			}
+			type part struct {
+				top   top
+				total int
+				size  int64
+			}
+			parts := make([]part, workers)
+			chunk := (n + workers - 1) / workers
+			var wg sync.WaitGroup
+			for w := range workers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					pt := &parts[w]
+					pt.top = top{limit: p.limit, bySize: p.bySize}
+					var lowered []byte
+					for i, end := w*chunk, min(n, (w+1)*chunk); i < end; i++ {
+						if i&(1<<14-1) == 0 && ctx.Err() != nil {
+							return
+						}
+						info := x.info[i]
+						if x.parent[i] < 0 {
+							continue // the root itself
+						}
+						name := x.name(i)
+						if !f.accept(info, name) {
+							continue
+						}
+						score := 0
+						if len(toks) > 0 {
+							s := name
+							if p.wide && info&infoWide != 0 {
+								lowered = appendLower(lowered[:0], name)
+								s = lowered
+							}
+							if p.bySize {
+								if !subseqAll(s, toks) {
+									continue
+								}
+							} else {
+								var ok bool
+								if score, ok = matchAll(name, s, toks, nil); !ok {
+									continue
+								}
+							}
+						}
+						pt.total++
+						pt.size += x.size[i]
+						pt.top.push(candidate{entry: int32(i), score: int32(score), nameLen: int32(len(name)), size: x.size[i]})
+					}
+				}()
+			}
+			wg.Wait()
+			if err := ctx.Err(); err != nil {
+				return Result{}, err
+			}
+			for _, pt := range parts {
+				res.Total += pt.total
+				res.TotalSize += pt.size
+				all = append(all, pt.top.items...)
+			}
+		}
+		slices.SortFunc(all, func(a, b candidate) int {
+			if before(a, b, p.bySize) {
+				return -1
+			}
+			return 1
+		})
+		if len(all) > p.limit {
+			all = all[:p.limit]
+		}
 	}
+
 	res.Hits = make([]Hit, 0, len(all))
 	paths := map[int32]string{}
 	for _, c := range all {
@@ -558,7 +947,22 @@ func (x *Index) Search(ctx context.Context, q Query) (Result, error) {
 }
 
 func appendLower(dst, name []byte) []byte {
-	return append(dst, bytes.ToLower(name)...)
+	dst = dst[:0]
+	for i := 0; i < len(name); {
+		c := name[i]
+		if c < utf8.RuneSelf {
+			if c-'A' < 26 {
+				c += 'a' - 'A'
+			}
+			dst = append(dst, c)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(name[i:])
+		dst = utf8.AppendRune(dst, unicode.ToLower(r))
+		i += size
+	}
+	return dst
 }
 
 // matchPositions returns the matched characters of name for the hit list, in code points.

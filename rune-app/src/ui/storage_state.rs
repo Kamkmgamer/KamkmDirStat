@@ -149,11 +149,18 @@ pub struct StorageWs {
     pub results: Option<Arc<ScanResults>>,
     pub meta: ScanMeta,
     pub view_id: usize,
-    pub view: Option<View>,
+    pub view: Option<Arc<View>>,
+    /// Cached row indices into `view.entries` in the current `(sort_key, sort_desc)` order.
+    pub sorted_order: Vec<usize>,
+    /// Incremented whenever `view` or `sorted_order` changes (used as virtual list cache key).
+    pub sorted_rev: u64,
     view_seq: u64,
     pub back: Vec<usize>,
     pub fwd: Vec<usize>,
     pub treemap: Option<RenderedTreemap>,
+    /// True when theme/labels changed while this tab was inactive; re-rendered on activation.
+    pub map_dirty: bool,
+    map_render_seq: Arc<AtomicU64>,
     /// The map block under the pointer, and the pointer, in map points.
     pub map_hover: Option<usize>,
     pub map_pointer: (f32, f32),
@@ -191,6 +198,7 @@ pub struct StorageWs {
     /// A search is running and has taken long enough to say so.
     pub searching: bool,
     search_seq: Arc<AtomicU64>,
+    search_cancel: Option<Arc<AtomicBool>>,
     /// The text last searched for, so typing is noticed.
     pub search_text: String,
     /// The selected result, by index.
@@ -216,10 +224,14 @@ impl Default for StorageWs {
             meta: ScanMeta::default(),
             view_id: 0,
             view: None,
+            sorted_order: Vec::new(),
+            sorted_rev: 0,
             view_seq: 0,
             back: Vec::new(),
             fwd: Vec::new(),
             treemap: None,
+            map_dirty: false,
+            map_render_seq: Arc::new(AtomicU64::new(0)),
             map_hover: None,
             map_pointer: (0.0, 0.0),
             row_hover: None,
@@ -244,6 +256,7 @@ impl Default for StorageWs {
             search_error: None,
             searching: false,
             search_seq: Arc::new(AtomicU64::new(0)),
+            search_cancel: None,
             search_text: String::new(),
             search_selected: None,
             clean: None,
@@ -279,9 +292,40 @@ impl StorageWs {
         self.clean.is_some()
     }
 
+    /// Recomputes `sorted_order` from the current `view`, `sort_key`, and `sort_desc`.
+    pub fn rebuild_sort(&mut self) {
+        let Some(v) = &self.view else {
+            self.sorted_order.clear();
+            self.sorted_rev = self.sorted_rev.wrapping_add(1);
+            return;
+        };
+        let mut order: Vec<usize> = (0..v.entries.len()).collect();
+        let entries = &v.entries;
+        let key = self.sort_key;
+        let desc = self.sort_desc;
+        order.sort_by(|&ia, &ib| {
+            let (a, b) = (&entries[ia], &entries[ib]);
+            let o = match key {
+                SortKey::Name => natural_cmp(&a.name, &b.name),
+                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Files => {
+                    let f = |x: &Entry| if x.directory { x.files as i64 } else { -1 };
+                    f(a).cmp(&f(b))
+                }
+            };
+            let o = if desc { o.reverse() } else { o };
+            o.then_with(|| b.size.cmp(&a.size))
+        });
+        self.sorted_order = order;
+        self.sorted_rev = self.sorted_rev.wrapping_add(1);
+    }
+
     /// The folder's entries in the list's order.
     pub fn sorted_entries(&self) -> Vec<Entry> {
         let Some(v) = &self.view else { return Vec::new() };
+        if self.sorted_order.len() == v.entries.len() {
+            return self.sorted_order.iter().map(|&i| v.entries[i].clone()).collect();
+        }
         let mut e = v.entries.clone();
         let key = self.sort_key;
         let desc = self.sort_desc;
@@ -332,7 +376,14 @@ impl StorageWs {
         self.search_seq.clone()
     }
 
+    fn cancel_running_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn close_results(&mut self) {
+        self.cancel_running_search();
         if let Some(r) = self.results.take() {
             r.close();
         }
@@ -342,39 +393,44 @@ impl StorageWs {
 /// "Natural" order, as `localeCompare(…, {numeric: true, sensitivity: 'base'})`: case is
 /// ignored and runs of digits compare by value.
 pub fn natural_cmp(a: &str, b: &str) -> CmpOrdering {
-    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
-    loop {
-        match (x.peek().copied(), y.peek().copied()) {
-            (None, None) => return CmpOrdering::Equal,
-            (None, Some(_)) => return CmpOrdering::Less,
-            (Some(_), None) => return CmpOrdering::Greater,
-            (Some(c), Some(d)) if c.is_ascii_digit() && d.is_ascii_digit() => {
-                let mut na = String::new();
-                while let Some(c) = x.peek().copied().filter(char::is_ascii_digit) {
-                    na.push(c);
-                    x.next();
-                }
-                let mut nb = String::new();
-                while let Some(d) = y.peek().copied().filter(char::is_ascii_digit) {
-                    nb.push(d);
-                    y.next();
-                }
-                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if o != CmpOrdering::Equal {
-                    return o;
-                }
+    let (mut ai, mut bi) = (0usize, 0usize);
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    while ai < ab.len() && bi < bb.len() {
+        let (ac, bc) = (ab[ai], bb[bi]);
+        if ac.is_ascii_digit() && bc.is_ascii_digit() {
+            let a_start = ai;
+            while ai < ab.len() && ab[ai].is_ascii_digit() {
+                ai += 1;
             }
-            (Some(c), Some(d)) => {
-                let o = c.to_lowercase().cmp(d.to_lowercase());
-                if o != CmpOrdering::Equal {
-                    return o;
-                }
-                x.next();
-                y.next();
+            let b_start = bi;
+            while bi < bb.len() && bb[bi].is_ascii_digit() {
+                bi += 1;
             }
+            let ta = a[a_start..ai].trim_start_matches('0');
+            let tb = b[b_start..bi].trim_start_matches('0');
+            let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+            if o != CmpOrdering::Equal {
+                return o;
+            }
+        } else if ac < 0x80 && bc < 0x80 {
+            let o = ac.to_ascii_lowercase().cmp(&bc.to_ascii_lowercase());
+            if o != CmpOrdering::Equal {
+                return o;
+            }
+            ai += 1;
+            bi += 1;
+        } else {
+            let ca = a[ai..].chars().next().unwrap();
+            let cb = b[bi..].chars().next().unwrap();
+            let o = ca.to_lowercase().cmp(cb.to_lowercase());
+            if o != CmpOrdering::Equal {
+                return o;
+            }
+            ai += ca.len_utf8();
+            bi += cb.len_utf8();
         }
     }
+    (ai < ab.len()).cmp(&(bi < bb.len()))
 }
 
 /// What the confirmation dialog does when confirmed.
@@ -424,6 +480,33 @@ pub struct Toast {
     pub action: Option<(String, ToastAction)>,
 }
 
+struct MapRenderReq {
+    tab: MachineTab,
+    seq: u64,
+    seq_guard: Arc<AtomicU64>,
+    view: Arc<View>,
+    width: u32,
+    height: u32,
+    palette: crate::theme::Palette,
+    labels: bool,
+    sep: char,
+}
+
+struct MapRenderSlot {
+    pending: std::sync::Mutex<Option<MapRenderReq>>,
+    closed: AtomicBool,
+    wake: std::sync::Condvar,
+}
+
+struct MapRenderWorker(Arc<MapRenderSlot>);
+
+impl Drop for MapRenderWorker {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.wake.notify_all();
+    }
+}
+
 /// Storage state shown once in the window, whichever machine tab is selected.
 #[derive(Default)]
 pub struct StorageUi {
@@ -438,6 +521,7 @@ pub struct StorageUi {
     /// Counts clicks on the map's files: a click opens the file's folder only once the time
     /// for a double-click (which opens the file) has passed.
     map_click_seq: u64,
+    map_worker: Option<MapRenderWorker>,
 }
 
 /// A click on a map block: a folder opens; a file's folder opens after the double-click
@@ -621,35 +705,65 @@ pub fn refresh(s: &mut AppState) {
 }
 
 pub(crate) fn refresh_tab(s: &mut AppState, tab: MachineTab) {
+    let palette = s.current_palette();
+    let labels = s.settings.map_labels;
     let st = &mut ws_of(s, tab).storage;
     let Some(results) = st.results.clone() else { return };
     st.view_seq += 1;
     let (seq, id) = (st.view_seq, st.view_id);
-    bg(s, "storage-view", move || results.view(id), move |s, res| apply_view(s, tab, seq, id, res));
+    let (w, h) = st.map_dims();
+    let sep = results.separator();
+    // Render the cushion treemap on the worker thread alongside building the view so folder
+    // navigation never stalls the UI thread.
+    bg(
+        s,
+        "storage-view",
+        move || {
+            let view = results.view(id)?;
+            let treemap = render_treemap(&view, w, h, palette, labels, sep);
+            Ok::<_, String>((view, treemap, (w, h), palette.dark, labels))
+        },
+        move |s, res| apply_view(s, tab, seq, id, res),
+    );
 }
 
-fn apply_view(s: &mut AppState, tab: MachineTab, seq: u64, id: usize, res: Result<View, String>) {
-    let palette = s.current_palette();
-    let labels = s.settings.map_labels;
+fn apply_view(
+    s: &mut AppState,
+    tab: MachineTab,
+    seq: u64,
+    id: usize,
+    res: Result<(View, RenderedTreemap, (u32, u32), bool, bool), String>,
+) {
+    let cur_dark = s.current_palette().dark;
+    let cur_labels = s.settings.map_labels;
     let st = &mut ws_of(s, tab).storage;
     if st.view_seq != seq || st.results.is_none() {
         return;
     }
     match res {
-        Ok(v) => {
+        Ok((v, tm, rendered_dims, rendered_dark, rendered_labels)) => {
             if st.selected.as_ref().is_some_and(|n| !v.entries.iter().any(|e| &e.name == n)) {
                 st.selected = None;
             }
-            let sep = st.results.as_ref().map_or('/', |r| r.separator());
-            let (w, h) = st.map_dims();
-            st.treemap = Some(render_treemap(&v, w, h, palette, labels, sep));
+            st.treemap = Some(tm);
+            st.map_render_seq.fetch_add(1, Ordering::Relaxed);
+            st.map_dirty = false;
             st.map_hover = None;
             if let Some(f) = &st.flash
                 && v.entries.iter().any(|e| &e.name == f)
             {
                 st.pending_scroll = Some(row_key(f));
             }
-            st.view = Some(v);
+            let cur_dims = st.map_dims();
+            st.view = Some(Arc::new(v));
+            st.rebuild_sort();
+            if cur_dims != rendered_dims || cur_dark != rendered_dark || cur_labels != rendered_labels {
+                if s.machine_tab == tab {
+                    rerender_tab(s, tab);
+                } else {
+                    ws_of(s, tab).storage.map_dirty = true;
+                }
+            }
         }
         Err(e) => {
             // The folder is gone (deleted, say): fall back to the top of the scan.
@@ -663,16 +777,117 @@ fn apply_view(s: &mut AppState, tab: MachineTab, seq: u64, id: usize, res: Resul
     }
 }
 
-/// Redraws the maps of both tabs, as after a resize or a change of palette or labels.
-pub fn rerender_maps(s: &mut AppState) {
+fn rerender_tab(s: &mut AppState, tab: MachineTab) {
     let palette = s.current_palette();
     let labels = s.settings.map_labels;
-    for st in [&mut s.local.storage, &mut s.remote.storage] {
-        if let (Some(v), Some(r)) = (&st.view, &st.results) {
-            let (w, h) = st.map_dims();
-            st.treemap = Some(render_treemap(v, w, h, palette, labels, r.separator()));
-            st.map_hover = None;
-        }
+    let handle = s.handle.clone();
+    let st = &mut ws_of(s, tab).storage;
+    st.map_dirty = false;
+    let (Some(v), Some(r)) = (&st.view, &st.results) else {
+        return;
+    };
+    let (w, h) = st.map_dims();
+    let sep = r.separator();
+    let seq = st.map_render_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some(handle) = handle else {
+        // Headless tests & scenes: render synchronously so assertions see the new map immediately.
+        st.treemap = Some(render_treemap(v, w, h, palette, labels, sep));
+        st.map_hover = None;
+        return;
+    };
+    let seq_guard = st.map_render_seq.clone();
+    let view_clone = Arc::clone(v);
+    let slot = if let Some(worker) = &s.storage_ui.map_worker {
+        worker.0.clone()
+    } else {
+        let slot = Arc::new(MapRenderSlot {
+            pending: std::sync::Mutex::new(None),
+            closed: AtomicBool::new(false),
+            wake: std::sync::Condvar::new(),
+        });
+        let worker_slot = slot.clone();
+        let _ = std::thread::Builder::new()
+            .name("treemap-render".into())
+            .spawn(move || {
+                loop {
+                    let req = {
+                        let mut g = worker_slot.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if worker_slot.closed.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(req) = g.take() {
+                                break req;
+                            }
+                            g = worker_slot.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    if req.seq_guard.load(Ordering::Relaxed) != req.seq {
+                        continue;
+                    }
+                    let rendered = render_treemap(
+                        &req.view,
+                        req.width,
+                        req.height,
+                        req.palette,
+                        req.labels,
+                        req.sep,
+                    );
+                    if req.seq_guard.load(Ordering::Relaxed) != req.seq {
+                        continue;
+                    }
+                    let req_tab = req.tab;
+                    let req_seq = req.seq;
+                    handle.update(move |s, _| {
+                        let st = &mut ws_of(s, req_tab).storage;
+                        if st.map_render_seq.load(Ordering::Relaxed) == req_seq {
+                            st.treemap = Some(rendered);
+                            st.map_hover = None;
+                        }
+                    });
+                }
+            });
+        s.storage_ui.map_worker = Some(MapRenderWorker(slot.clone()));
+        slot
+    };
+    *slot.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(MapRenderReq {
+        tab,
+        seq,
+        seq_guard,
+        view: view_clone,
+        width: w,
+        height: h,
+        palette,
+        labels,
+        sep,
+    });
+    slot.wake.notify_one();
+}
+
+/// Redraws only the active tab's map (e.g., on canvas resize/splitter drag).
+pub fn rerender_active_map(s: &mut AppState) {
+    let tab = s.machine_tab;
+    rerender_tab(s, tab);
+}
+
+/// Redraws the active tab's map if it was marked dirty while hidden.
+pub fn ensure_active_map(s: &mut AppState) {
+    let tab = s.machine_tab;
+    if ws_of(s, tab).storage.map_dirty {
+        rerender_tab(s, tab);
+    }
+}
+
+/// Redraws the active tab's map and marks the inactive tab dirty (rendering both immediately
+/// in headless tests), as after a change of palette or labels.
+pub fn rerender_maps(s: &mut AppState) {
+    let active = s.machine_tab;
+    let other = if active == MachineTab::Local { MachineTab::Remote } else { MachineTab::Local };
+    rerender_tab(s, active);
+    if s.handle.is_none() {
+        rerender_tab(s, other);
+    } else if ws_of(s, other).storage.view.is_some() {
+        ws_of(s, other).storage.map_dirty = true;
     }
 }
 
@@ -738,6 +953,7 @@ pub fn sort_by(s: &mut AppState, key: SortKey) {
         st.sort_key = key;
         st.sort_desc = key != SortKey::Name;
     }
+    st.rebuild_sort();
 }
 
 /// Moves the selection of the folder list or the search results by `delta` rows.
@@ -755,18 +971,27 @@ pub fn move_selection(s: &mut AppState, delta: i32) -> Option<String> {
         st.search_selected = Some(i);
         return Some(hit_key(i));
     }
-    let names: Vec<String> = st.sorted_entries().into_iter().map(|e| e.name).collect();
-    if names.is_empty() {
+    let Some(v) = &st.view else { return None };
+    if v.entries.is_empty() {
         return None;
     }
-    let cur = st.selected.as_ref().and_then(|n| names.iter().position(|x| x == n));
+    if st.sorted_order.len() != v.entries.len() {
+        st.rebuild_sort();
+    }
+    let v = st.view.as_ref()?;
+    let n = st.sorted_order.len();
+    let cur = st
+        .selected
+        .as_deref()
+        .and_then(|name| st.sorted_order.iter().position(|&idx| v.entries[idx].name == name));
     let i = match cur {
         None => 0,
-        Some(i) => (i as i64 + delta as i64).clamp(0, names.len() as i64 - 1) as usize,
+        Some(i) => (i as i64 + delta as i64).clamp(0, n as i64 - 1) as usize,
     };
-    st.selected = Some(names[i].clone());
+    let picked = v.entries[st.sorted_order[i]].name.clone();
+    st.selected = Some(picked.clone());
     st.flash = None;
-    Some(row_key(&names[i]))
+    Some(row_key(&picked))
 }
 
 /// Enter on a row: a folder opens, a file opens with its program.
@@ -852,12 +1077,12 @@ fn keep_scan(tree: &ScanTree, roots: Vec<String>, demo_dir: Option<PathBuf>) -> 
     if let Some(plan) = &plan {
         let ids = scan_folder_ids(tree);
         let mut note = |node: usize| {
-            if let Some(n) = tree.nodes.get(node)
-                && let Some(p) = n.parent
+            if node < tree.len()
+                && let Some(p) = tree.parent(node)
                 && let Some(&fid) = ids.get(p)
                 && fid != u32::MAX
             {
-                plan_nodes.insert(node, (fid as usize, n.name.clone()));
+                plan_nodes.insert(node, (fid as usize, tree.name(node).to_string()));
             }
         };
         for item in &plan.entries {
@@ -928,8 +1153,8 @@ pub fn start_local_scan(s: &mut AppState) {
         "local-scanner",
         move || -> Result<LocalScanDone, ScanError> {
             let r = scanner::scan_local(&paths, &prog)?;
-            let files = r.tree.nodes[r.tree.root].files as u64;
-            let size = r.tree.nodes[r.tree.root].size.min(i64::MAX as u64) as i64;
+            let files = r.tree.files(r.tree.root) as u64;
+            let size = r.tree.size(r.tree.root).min(i64::MAX as u64) as i64;
             let (mode, error_count, errors, notes, roots) = (r.mode, r.error_count, r.errors, r.notes, r.roots);
             let (results, meta) = keep_scan(&r.tree, roots, None).map_err(ScanError::Invalid)?;
             if prog.is_cancelled() {
@@ -1051,8 +1276,8 @@ pub fn clear_results(s: &mut AppState) {
 /// Shows a finished scan tree (the SSH scan and demo data): it moves into a store and its
 /// top folder opens.
 pub fn set_tree(s: &mut AppState, tab: MachineTab, tree: ScanTree, demo_dir: Option<PathBuf>) {
-    let files = tree.nodes[tree.root].files;
-    let size = tree.nodes[tree.root].size;
+    let files = tree.files(tree.root);
+    let size = tree.size(tree.root);
     let note = tree.source_note.clone();
     let roots = cleanup::scan_roots(&tree);
     let local = tree.is_local;
@@ -1096,8 +1321,8 @@ pub fn open_archive_treemap(
         "archive-treemap",
         move || {
             let tree = info.to_scan_tree();
-            let files = tree.nodes[tree.root].files;
-            let size = tree.nodes[tree.root].size;
+            let files = tree.files(tree.root);
+            let size = tree.size(tree.root);
             let note = tree.source_note.clone();
             let (results, mut meta) = keep_scan(&tree, Vec::new(), None)?;
             meta.archive_path = Some(archive_path);
@@ -1199,6 +1424,7 @@ pub fn exit_files(s: &mut AppState) {
     st.files_mode = false;
     st.ext_open = false;
     st.searching = false;
+    st.cancel_running_search();
     st.search_seq.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -1251,6 +1477,7 @@ pub fn schedule_search(s: &mut AppState) {
         return;
     }
     let st = sw_mut(s);
+    st.cancel_running_search();
     let seq = st.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let seqs = st.search_seq.clone();
     let tab = s.machine_tab;
@@ -1291,6 +1518,7 @@ pub fn start_search(s: &mut AppState) {
     let q = current_query(s);
     let tab = s.machine_tab;
     let st = sw_mut(s);
+    st.cancel_running_search();
     let seq = st.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
     let drives = st.scope == FindScope::Drives && drives_search_available();
     let results = st.results.clone();
@@ -1324,15 +1552,20 @@ pub fn start_search(s: &mut AppState) {
         crate::ui::server_state::search(s, q, move |s, res, types, ms| apply_search(s, tab, seq, text, res, types, ms));
         return;
     }
+    let cancel = Arc::new(AtomicBool::new(false));
+    sw_mut(s).search_cancel = Some(cancel.clone());
     bg(
         s,
         "storage-search",
         move || {
             let started = Instant::now();
-            // A newer search stops this one.
-            let cancel = AtomicBool::new(false);
+            // A newer search cancels this one immediately via the shared AtomicBool.
             let r = results.search(&q, Some(&cancel));
-            let types = if q.types { results.types(TYPE_LIMIT).ok() } else { None };
+            let types = if q.types && !cancel.load(Ordering::Relaxed) {
+                results.types(TYPE_LIMIT).ok()
+            } else {
+                None
+            };
             (r, types, started.elapsed().as_secs_f64() * 1000.0)
         },
         move |s, (res, types, ms)| apply_search(s, tab, seq, text, res, types, ms),

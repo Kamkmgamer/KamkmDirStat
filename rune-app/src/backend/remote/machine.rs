@@ -10,8 +10,8 @@ use crate::backend::search::{Query, QueryResult};
 use crate::backend::sshc::{self, Connection, HostKeyCheck, Session, Trust};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 /// Where connecting to the server stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -175,6 +175,7 @@ struct Inner {
     session: Mutex<Option<Session>>,
     connecting: Mutex<()>,
     state: Mutex<State>,
+    search_done: Condvar,
     monitor: Arc<MonitorSession>,
     /// Called with every monitor sample (the UI records them in the history).
     sample_hook: Mutex<Option<SampleHook>>,
@@ -209,6 +210,7 @@ impl RemoteMachine {
                 session: Mutex::new(None),
                 connecting: Mutex::new(()),
                 state: Mutex::new(State { machine, ..Default::default() }),
+                search_done: Condvar::new(),
                 monitor: Arc::new(MonitorSession::new()),
                 sample_hook: Mutex::new(None),
             }),
@@ -231,6 +233,14 @@ impl RemoteMachine {
             }
         }
         MachineStatus { machine: st.machine.clone(), connection: st.phase.clone(), scan }
+    }
+
+    /// The scan's completion percentage (0..=99) when the server knows how many entries to
+    /// expect, read without cloning [`ScanStatus`].
+    pub fn scan_pc(&self) -> Option<u32> {
+        let st = self.state();
+        let p = &st.scan.progress;
+        (p.expected > 0).then(|| ((100 * p.entries) / p.expected).min(99) as u32)
     }
 
     /// The scan's results (also while it runs, for partial views), or None.
@@ -507,6 +517,7 @@ impl RemoteMachine {
             let me = self.clone();
             std::thread::Builder::new().name("remote-search".into()).spawn(move || me.run_searches()).map_err(|e| e.to_string())?;
         }
+        self.inner.search_done.notify_all();
         Ok(seq)
     }
 
@@ -534,6 +545,7 @@ impl RemoteMachine {
                     Ok(r) => SearchStatus { seq, result: Some(r), error: String::new() },
                     Err(e) => SearchStatus { seq, result: None, error: e },
                 };
+                self.inner.search_done.notify_all();
             }
         }
     }
@@ -541,6 +553,26 @@ impl RemoteMachine {
     /// The latest search result.
     pub fn search_status(&self) -> SearchStatus {
         self.state().search.status.clone()
+    }
+
+    /// Waits until search `seq` finishes (or is superseded), or until `cancel_check()`
+    /// returns true. Avoids cloning `QueryResult` while waiting.
+    pub fn wait_search(&self, seq: u64, cancel_check: impl Fn() -> bool) -> Option<SearchStatus> {
+        let mut st = self.state();
+        loop {
+            if st.search.status.seq == seq {
+                return Some(st.search.status.clone());
+            }
+            if st.search.status.seq > seq || cancel_check() {
+                return None;
+            }
+            let (guard, _) = self
+                .inner
+                .search_done
+                .wait_timeout(st, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+        }
     }
 
     // -- Downloads -------------------------------------------------------------------------

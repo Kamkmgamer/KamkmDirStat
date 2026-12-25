@@ -191,7 +191,9 @@ pub fn search(q: &Query, cancel: Option<&AtomicBool>) -> Result<QueryResult, Str
                 return Err(reply.error);
             }
             if let Some(r) = reply.result {
-                std::thread::spawn(drop_app_indexes);
+                if APP_INDEX.loaded() {
+                    std::thread::spawn(drop_app_indexes);
+                }
                 return Ok(r);
             }
         }
@@ -236,7 +238,9 @@ pub fn current() -> Status {
                 st = s;
                 st.source = "service".into();
                 st.outdated = build != build_id();
-                std::thread::spawn(drop_app_indexes);
+                if APP_INDEX.loaded() {
+                    std::thread::spawn(drop_app_indexes);
+                }
             }
             other => {
                 st = app_index_status();

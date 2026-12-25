@@ -29,8 +29,7 @@ impl Drop for TempDir {
 }
 
 fn add(t: &mut ScanTree, parent: usize, name: &str, size: u64, dir: bool) -> usize {
-    let full = format!("{}/{}", t.nodes[parent].full_path, name);
-    t.add_node(parent, name.into(), full, size, dir, false)
+    t.add_node_str(parent, name, "", size, dir, false)
 }
 
 fn all_views(t: &ScanTree) -> Vec<View> {
@@ -57,7 +56,7 @@ fn moving_to_disk_keeps_views() {
         }
         add(&mut t, d, "zero", 0, false);
     }
-    t.nodes[marked].incomplete = true;
+    t.set_incomplete(marked, true);
     t.finalize();
     let want = all_views(&t);
     assert!(want[0].incomplete, "incomplete reaches the root");

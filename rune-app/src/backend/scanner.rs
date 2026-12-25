@@ -97,6 +97,14 @@ impl ScanProgress {
         }
     }
 
+    /// Updates the current path without blocking if another thread holds the lock.
+    pub fn try_set_current_path(&self, path: &str) {
+        if let Ok(mut s) = self.current.try_lock() {
+            s.clear();
+            s.push_str(path);
+        }
+    }
+
     /// Counts an error and keeps its message if fewer than [`MAX_REPORTED_ERRORS`] are kept.
     pub fn add_error(&self, message: String) {
         self.errors.fetch_add(1, Ordering::Relaxed);
@@ -447,10 +455,14 @@ fn scan_ntfs_root(
         }
     };
     let mut t = tree.lock().unwrap_or_else(|e| e.into_inner());
-    let before_nodes = t.nodes.len();
+    let before_nodes = t.len();
     let added = add_mft_to_tree(&idx, &mut t, node, ntfs::ROOT_RECORD);
-    let new_dirs = t.nodes.len() - before_nodes - added;
-    let size: u64 = t.nodes[before_nodes..].iter().filter(|n| !n.is_dir).map(|n| n.size).sum();
+    let after_nodes = t.len();
+    let new_dirs = after_nodes - before_nodes - added;
+    let size: u64 = (before_nodes..after_nodes)
+        .filter(|&i| !t.is_dir(i))
+        .map(|i| t.size(i))
+        .sum();
     drop(t);
     // Replace the running totals, which counted the whole table, with what was added.
     progress.files.fetch_add(added.wrapping_sub(seen_files as usize), Ordering::Relaxed);
@@ -459,8 +471,8 @@ fn scan_ntfs_root(
     (true, idx.damaged, None)
 }
 
-/// Records one folder's entries under `node` and returns the new subfolder nodes in the
-/// order of their entries. A listing error marks the folder incomplete.
+/// Records one folder's entries under `node` and returns the new subfolder `(node_id, path)`
+/// pairs in the order of their entries. A listing error marks the folder incomplete.
 fn add_entries(
     tree: &Mutex<ScanTree>,
     progress: &ScanProgress,
@@ -468,39 +480,38 @@ fn add_entries(
     dir: &str,
     entries: &mut [Entry],
     err: Option<io::Error>,
-) -> Vec<usize> {
+) -> Vec<(usize, String)> {
     let incomplete = err.is_some();
     if let Some(e) = err {
         progress.add_error(format!("{dir}: {}", fslist::error_message(&e)));
     }
     let sep = std::path::MAIN_SEPARATOR;
-    let prepared: Vec<(String, String)> = entries
-        .iter_mut()
-        .map(|e| {
-            let name = if e.kind == Kind::File {
-                std::mem::take(&mut e.name).into_string().unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
-            } else {
-                e.name.to_string_lossy().into_owned()
-            };
-            // Only folders keep their path (see `ScanTree::path_of`).
-            let path = if e.kind == Kind::Dir { ntfs::join_path(dir, sep, &name) } else { String::new() };
-            (name, path)
-        })
-        .collect();
+    let mut dir_paths: Vec<String> = Vec::new();
+    let mut name_bytes = 0usize;
+    for e in entries.iter() {
+        let name = e.name.to_string_lossy();
+        name_bytes += name.len();
+        if e.kind == Kind::Dir {
+            dir_paths.push(ntfs::join_path(dir, sep, &name));
+        }
+    }
     let (mut files, mut size) = (0usize, 0u64);
-    let mut subs = Vec::new();
+    let mut subs = Vec::with_capacity(dir_paths.len());
     {
         let mut t = tree.lock().unwrap_or_else(|e| e.into_inner());
         if incomplete {
-            t.nodes[node].incomplete = true;
+            t.set_incomplete(node, true);
         }
-        t.nodes[node].children.reserve(entries.len());
-        for (e, (name, path)) in entries.iter().zip(prepared) {
-            let is_dir = e.kind == Kind::Dir;
-            let id = t.add_node(node, name, path, if is_dir { 0 } else { e.size }, is_dir, false);
-            if is_dir {
-                subs.push(id);
+        t.reserve(entries.len(), name_bytes);
+        let mut dir_iter = dir_paths.into_iter();
+        for e in entries.iter() {
+            let name = e.name.to_string_lossy();
+            if e.kind == Kind::Dir {
+                let sub_path = dir_iter.next().unwrap_or_default();
+                let id = t.add_node_str(node, &name, "", 0, true, false);
+                subs.push((id, sub_path));
             } else {
+                t.add_node_str(node, &name, "", e.size, false, false);
                 files += 1;
                 size += e.size;
             }
@@ -518,6 +529,7 @@ fn run_pool<J: Send>(first: J, workers: usize, visit: &(dyn Fn(J) -> Vec<J> + Sy
     struct State<J> {
         stack: Vec<J>,
         active: usize,
+        waiting: usize,
     }
     /// Marks a job finished even if `visit` panics, so the other workers do not wait forever.
     struct Finish<'a, J> {
@@ -528,13 +540,20 @@ fn run_pool<J: Send>(first: J, workers: usize, visit: &(dyn Fn(J) -> Vec<J> + Sy
     impl<J> Drop for Finish<'_, J> {
         fn drop(&mut self) {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let pushed = self.more.len();
             g.stack.append(&mut self.more);
             g.active -= 1;
+            let notify_all = g.waiting > 0 && (pushed > 1 || g.active == 0);
+            let notify_one = g.waiting > 0 && pushed == 1 && !notify_all;
             drop(g);
-            self.cond.notify_all();
+            if notify_all {
+                self.cond.notify_all();
+            } else if notify_one {
+                self.cond.notify_one();
+            }
         }
     }
-    let state = Mutex::new(State { stack: vec![first], active: 0 });
+    let state = Mutex::new(State { stack: vec![first], active: 0, waiting: 0 });
     let cond = Condvar::new();
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -550,7 +569,9 @@ fn run_pool<J: Send>(first: J, workers: usize, visit: &(dyn Fn(J) -> Vec<J> + Sy
                             if g.active == 0 {
                                 break None;
                             }
+                            g.waiting += 1;
                             g = cond.wait(g).unwrap_or_else(|e| e.into_inner());
+                            g.waiting -= 1;
                         }
                     };
                     let Some(job) = job else {
@@ -573,7 +594,7 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
     // reads its entries in large batches, which roughly halves the time. A folder is opened
     // only when a worker takes it, so few handles are open at once: each parent stays open
     // until all of its subfolders have been opened.
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::OsString;
 
     struct Job {
@@ -584,6 +605,7 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
     }
     thread_local! {
         static BUFFER: RefCell<fslist::Buffer> = RefCell::new(fslist::Buffer::new());
+        static PATH_TICK: Cell<u32> = const { Cell::new(0) };
     }
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8).clamp(8, 16);
     let first = Job {
@@ -605,7 +627,14 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
                 return Vec::new();
             }
         };
-        progress.set_current_path(&job.path);
+        let tick = PATH_TICK.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1));
+            v
+        });
+        if tick & 63 == 0 {
+            progress.try_set_current_path(&job.path);
+        }
         let (mut entries, err) = BUFFER.with(|b| fslist::read(&h, &mut b.borrow_mut()));
         let subs = add_entries(tree, progress, job.node, &job.path, &mut entries, err);
         if subs.is_empty() {
@@ -616,10 +645,7 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
             .into_iter()
             .filter(|e| e.kind == Kind::Dir)
             .zip(subs)
-            .map(|(e, node)| {
-                let path = ntfs::join_path(&job.path, '\\', &e.name.to_string_lossy());
-                Job { parent: Some(parent.clone()), name: e.name, path, node }
-            })
+            .map(|(e, (node, path))| Job { parent: Some(parent.clone()), name: e.name, path, node })
             .collect()
     });
 }
@@ -628,10 +654,15 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
 /// folders at a time, without crossing into other mounted file systems.
 #[cfg(not(windows))]
 fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path: &str) {
+    use std::cell::Cell;
+
     struct Job {
         path: PathBuf,
         display: String,
         node: usize,
+    }
+    thread_local! {
+        static PATH_TICK: Cell<u32> = const { Cell::new(0) };
     }
     let device = fslist::device_of(Path::new(root_path));
     let first = Job { path: PathBuf::from(root_path), display: root_path.to_string(), node: root };
@@ -639,17 +670,21 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
         if progress.is_cancelled() {
             return Vec::new();
         }
-        progress.set_current_path(&job.display);
+        let tick = PATH_TICK.with(|c| {
+            let v = c.get();
+            c.set(v.wrapping_add(1));
+            v
+        });
+        if tick & 63 == 0 {
+            progress.try_set_current_path(&job.display);
+        }
         let (mut entries, err) = fslist::list(&job.path, device);
         let subs = add_entries(tree, progress, job.node, &job.display, &mut entries, err);
         entries
             .into_iter()
             .filter(|e| e.kind == Kind::Dir)
             .zip(subs)
-            .map(|(e, node)| {
-                let display = ntfs::join_path(&job.display, '/', &e.name.to_string_lossy());
-                Job { path: job.path.join(&e.name), display, node }
-            })
+            .map(|(e, (node, display))| Job { path: job.path.join(&e.name), display, node })
             .collect()
     });
 }
@@ -698,18 +733,18 @@ mod tests {
         let (dir, want, files) = local_fixture();
         let progress = ScanProgress::default();
         let r = scan_local(&[dir.0.clone()], &progress).unwrap();
-        let root = &r.tree.nodes[r.tree.root];
-        assert_eq!((root.size, root.files, r.files, r.mode, r.error_count), (want, files, files, ScanMode::Local, 0));
-        assert_eq!(root.name, root_string(&dir));
+        let root = r.tree.root;
+        assert_eq!((r.tree.size(root), r.tree.files(root), r.files, r.mode, r.error_count), (want, files, files, ScanMode::Local, 0));
+        assert_eq!(r.tree.name(root), root_string(&dir));
         let snap = progress.snapshot_full();
         assert_eq!((snap.files, snap.bytes, snap.dirs, snap.done), (files, want, 6, true));
         assert_eq!(snap.expected_bytes, 0, "a folder has no expected total");
-        let view = r.tree.build_view(r.tree.root);
+        let view = r.tree.build_view(root);
         assert_eq!((view.entries[0].name.as_str(), view.entries[0].size), ("big", 371_234));
         for e in &view.entries {
             assert!(e.name != "loop" && e.name != "junction", "link {} was listed", e.name);
         }
-        let y = r.tree.nodes.iter().position(|n| n.name == "y.bin").unwrap();
+        let y = (0..r.tree.len()).find(|&i| r.tree.name(i) == "y.bin").unwrap();
         let want_path = dir.0.join("big").join("nested").join("deeper").join("x").join("y.bin");
         assert_eq!(PathBuf::from(r.tree.path_of(y)), want_path);
         assert_eq!(r.tree.source_note, ScanMode::Local.footer_note());
@@ -721,7 +756,7 @@ mod tests {
         let (dir, want, _) = local_fixture();
         assert!(dir.0.join("junction").exists(), "mklink /J did not make the junction");
         let r = scan_local(&[dir.0.clone()], &ScanProgress::default()).unwrap();
-        assert_eq!(r.tree.nodes[r.tree.root].size, want);
+        assert_eq!(r.tree.size(r.tree.root), want);
     }
 
     #[test]
@@ -733,10 +768,11 @@ mod tests {
         let roots = clean_local_paths(&paths).unwrap();
         assert_eq!(roots.len(), 2, "nested folder not removed: {roots:?}");
         let r = scan_local(&paths, &ScanProgress::default()).unwrap();
-        let root = &r.tree.nodes[r.tree.root];
-        assert_eq!(root.name, local_root_name());
-        assert_eq!((root.children.len(), root.size, root.files), (2, size_a + size_b, files_a + files_b));
-        let trail = r.tree.trail(root.children[0]);
+        let root = r.tree.root;
+        assert_eq!(r.tree.name(root), local_root_name());
+        let first_child = r.tree.children(root).next().unwrap();
+        assert_eq!((r.tree.child_count(root), r.tree.size(root), r.tree.files(root)), (2, size_a + size_b, files_a + files_b));
+        let trail = r.tree.trail(first_child);
         assert_eq!(trail.len(), 2);
         assert_eq!(trail[0].name, local_root_name());
     }
@@ -847,8 +883,8 @@ mod tests {
         let subs = add_entries(&tree, &progress, 0, "root", &mut entries, None);
         assert_eq!(entries[1].name, raw);
         let tree = tree.into_inner().unwrap();
-        assert_eq!(tree.nodes[1].name, "\u{3bb}\u{fffd}");
-        assert_eq!(tree.nodes[subs[0]].name, tree.nodes[1].name);
+        assert_eq!(tree.name(1), "\u{3bb}\u{fffd}");
+        assert_eq!(tree.name(subs[0].0), tree.name(1));
     }
 
     #[test]
@@ -856,7 +892,7 @@ mod tests {
         let progress = ScanProgress::default();
         let tree = Mutex::new(ScanTree::new_root("root".into(), "root".into(), true));
         let sub_entry = Entry { name: "sub".into(), kind: Kind::Dir, size: 0 };
-        let sub = add_entries(&tree, &progress, 0, "root", &mut [sub_entry], None)[0];
+        let sub = add_entries(&tree, &progress, 0, "root", &mut [sub_entry], None)[0].0;
         let denied = io::Error::from_raw_os_error(if cfg!(windows) { 5 } else { 13 });
         assert!(add_entries(&tree, &progress, sub, "root/sub", &mut [], Some(denied)).is_empty());
         for i in 0..250 {
@@ -864,7 +900,7 @@ mod tests {
         }
         let mut t = tree.into_inner().unwrap();
         t.finalize();
-        assert!(t.nodes[sub].incomplete && t.nodes[0].incomplete);
+        assert!(t.incomplete(sub) && t.incomplete(0));
         assert_eq!(progress.errors.load(Ordering::Relaxed), 251);
         let messages = progress.error_messages();
         assert_eq!(messages.len(), MAX_REPORTED_ERRORS);
@@ -892,8 +928,8 @@ mod tests {
         }
         assert_eq!(r.error_count, 1);
         assert!(r.errors[0].ends_with(": permission denied") && r.errors[0].contains(": open "), "{}", r.errors[0]);
-        assert!(r.tree.nodes[r.tree.root].incomplete);
-        assert_eq!(r.tree.nodes[r.tree.root].size, 300_010);
+        assert!(r.tree.incomplete(r.tree.root));
+        assert_eq!(r.tree.size(r.tree.root), 300_010);
     }
 
     /// Folders and other file systems are listed; without administrator rights a whole NTFS
@@ -956,7 +992,7 @@ mod tests {
                 start.elapsed(),
                 r.files,
                 progress.dirs.load(Ordering::Relaxed),
-                r.tree.nodes[r.tree.root].size
+                r.tree.size(r.tree.root)
             );
             assert_eq!(r.files, dirs * per);
         }

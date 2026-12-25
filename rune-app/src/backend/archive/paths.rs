@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::RwLock;
+use std::time::SystemTime;
 
 const MAX_PATH_DEPTH: usize = 128;
 
@@ -333,6 +334,7 @@ pub struct SourceEntry {
     pub archive_path: String,
     pub dir: bool,
     pub size: u64,
+    pub mtime: Option<SystemTime>,
 }
 
 /// Recursively collect local files and folders for archiving without following links/junctions
@@ -348,10 +350,12 @@ pub fn collect_sources(
         ));
     }
 
-    let output_canon = output_path.and_then(|p| {
+    let output_target: Option<(PathBuf, std::ffi::OsString)> = output_path.and_then(|p| {
         let parent = p.parent().filter(|d| !d.as_os_str().is_empty())?;
         let name = p.file_name()?;
-        fs::canonicalize(parent).ok().map(|dir| dir.join(name))
+        fs::canonicalize(parent)
+            .ok()
+            .map(|dir| (dir, name.to_os_string()))
     });
 
     let mut entries = Vec::new();
@@ -377,7 +381,7 @@ pub fn collect_sources(
         let root_archive = unique_root_name(&base_norm, meta.is_dir(), &seen);
 
         if meta.is_file() {
-            if is_same_as_output(root, output_canon.as_deref()) {
+            if is_same_as_output(root, output_target.as_ref()) {
                 return Err(ArchiveError::InvalidInput(
                     "Output archive path cannot match an input file.".into(),
                 ));
@@ -389,14 +393,15 @@ pub fn collect_sources(
                     archive_path: root_archive,
                     dir: false,
                     size: meta.len(),
+                    mtime: meta.modified().ok(),
                 });
             }
             continue;
         }
 
         // Iterative DFS walk (preserves empty directories, skips links/reparse points and output file).
-        let mut stack = vec![(root.clone(), root_archive)];
-        while let Some((disk, archive_rel)) = stack.pop() {
+        let mut stack = vec![(root.clone(), root_archive, meta.modified().ok())];
+        while let Some((disk, archive_rel, dir_mtime)) = stack.pop() {
             control.check()?;
             if seen.insert(archive_rel.clone()) {
                 entries.push(SourceEntry {
@@ -404,35 +409,52 @@ pub fn collect_sources(
                     archive_path: archive_rel.clone(),
                     dir: true,
                     size: 0,
+                    mtime: dir_mtime,
                 });
             }
-            let mut children: Vec<(PathBuf, String, bool, u64)> = Vec::new();
+            // Canonicalize `&disk` at most once per directory and only when a child's name
+            // actually matches the output archive file name.
+            let mut disk_is_output_dir: Option<bool> = None;
+            let mut children: Vec<(PathBuf, String, bool, u64, Option<SystemTime>)> = Vec::new();
             for item in fs::read_dir(&disk)? {
                 control.check()?;
                 let item = item?;
-                let child_path = item.path();
-                if is_same_as_output(&child_path, output_canon.as_deref()) {
-                    continue;
+                let file_name = item.file_name();
+                if let Some((out_dir, out_name)) = output_target.as_ref()
+                    && same_filename(&file_name, out_name)
+                {
+                    let same_dir = *disk_is_output_dir.get_or_insert_with(|| {
+                        fs::canonicalize(&disk)
+                            .ok()
+                            .is_some_and(|d| same_path_eq(&d, out_dir))
+                    });
+                    if same_dir {
+                        continue;
+                    }
                 }
-                let child_meta = fs::symlink_metadata(&child_path)?;
+                let child_path = item.path();
+                // DirEntry::metadata() does not follow symlinks (lstat on Unix, FindNextFileW
+                // WIN32_FIND_DATAW on Windows without opening a kernel handle per file).
+                let child_meta = item.metadata()?;
                 if is_link(&child_path, &child_meta)
                     || !(child_meta.is_file() || child_meta.is_dir())
                 {
                     continue;
                 }
-                let name = item.file_name().to_string_lossy().into_owned();
+                let name = file_name.to_string_lossy().into_owned();
                 let child_rel = normalize_entry_path(&format!("{archive_rel}/{name}"))?;
                 children.push((
                     child_path,
                     child_rel,
                     child_meta.is_dir(),
                     if child_meta.is_file() { child_meta.len() } else { 0 },
+                    child_meta.modified().ok(),
                 ));
             }
             children.sort_by(|a, b| a.1.cmp(&b.1));
-            for (child_path, child_rel, is_dir, size) in children.into_iter().rev() {
+            for (child_path, child_rel, is_dir, size, mtime) in children.into_iter().rev() {
                 if is_dir {
-                    stack.push((child_path, child_rel));
+                    stack.push((child_path, child_rel, mtime));
                 } else if seen.insert(child_rel.clone()) {
                     total_bytes = total_bytes.saturating_add(size);
                     entries.push(SourceEntry {
@@ -440,6 +462,7 @@ pub fn collect_sources(
                         archive_path: child_rel,
                         dir: false,
                         size,
+                        mtime,
                     });
                 }
             }
@@ -473,27 +496,42 @@ fn unique_root_name(base: &str, is_dir: bool, seen: &HashSet<String>) -> String 
     format!("{base}-copy")
 }
 
-fn is_same_as_output(candidate: &Path, output_canon: Option<&Path>) -> bool {
-    let Some(output) = output_canon else {
-        return false;
-    };
-    let Some(parent) = candidate.parent().filter(|p| !p.as_os_str().is_empty()) else {
+fn same_filename(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn same_path_eq(a: &Path, b: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn is_same_as_output(
+    candidate: &Path,
+    output_target: Option<&(PathBuf, std::ffi::OsString)>,
+) -> bool {
+    let Some((out_dir, out_name)) = output_target else {
         return false;
     };
     let Some(name) = candidate.file_name() else {
         return false;
     };
-    let Some(dir) = fs::canonicalize(parent).ok() else {
+    if !same_filename(name, out_name) {
+        return false;
+    }
+    let Some(parent) = candidate.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return false;
     };
-    let joined = dir.join(name);
-    if cfg!(any(windows, target_os = "macos")) {
-        joined
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&output.to_string_lossy())
-    } else {
-        joined == output
-    }
+    let Ok(dir) = fs::canonicalize(parent) else {
+        return false;
+    };
+    same_path_eq(&dir, out_dir)
 }
 
 #[cfg(test)]

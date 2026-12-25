@@ -268,7 +268,7 @@ pub fn status_box(s: &AppState, p: Palette) -> El {
     }
     if s.server.scan_active
         && s.remote.scanning
-        && let Some(cur) = s.remote.scan_progress.as_ref().map(|p| p.snapshot_full().current_path).filter(|c| !c.is_empty())
+        && let Some(cur) = s.remote.scan_progress.as_ref().map(|p| p.current_path()).filter(|c| !c.is_empty())
     {
         b = b.child(text(cur).font(fs(11.0)).color(p.text_faint).w_full().truncate_head());
     }

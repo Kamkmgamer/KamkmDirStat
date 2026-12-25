@@ -10,28 +10,33 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Runs `f` once after `d` unless dropped first (Go's `time.AfterFunc` with `Stop`).
+/// Backed by the shared SSH Tokio runtime instead of spawning an OS thread per RPC.
 pub(crate) struct Deadline {
-    _stop: mpsc::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
     fired: Arc<AtomicBool>,
 }
 
 impl Deadline {
     pub(crate) fn new(d: Duration, f: impl FnOnce() + Send + 'static) -> Deadline {
-        let (tx, rx) = mpsc::channel::<()>();
         let fired = Arc::new(AtomicBool::new(false));
         let flag = fired.clone();
-        let _ = std::thread::Builder::new().name("remote-deadline".into()).spawn(move || {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(d) {
-                flag.store(true, Ordering::SeqCst);
-                f();
-            }
+        let task = crate::backend::sshc::rt().spawn(async move {
+            tokio::time::sleep(d).await;
+            flag.store(true, Ordering::SeqCst);
+            f();
         });
-        Deadline { _stop: tx, fired }
+        Deadline { task, fired }
     }
 
     /// Whether the time ran out.
     pub(crate) fn fired(&self) -> bool {
         self.fired.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

@@ -69,6 +69,7 @@ struct ModeState {
 struct SharedControl {
     state: Mutex<ModeState>,
     wake: Condvar,
+    paused: AtomicBool,
     cancelled: Arc<AtomicBool>,
     files_done: AtomicU64,
     files_total: AtomicU64,
@@ -102,6 +103,7 @@ impl JobControl {
                     resumed_at: Some(Instant::now()),
                 }),
                 wake: Condvar::new(),
+                paused: AtomicBool::new(false),
                 cancelled: Arc::new(AtomicBool::new(false)),
                 files_done: AtomicU64::new(0),
                 files_total: AtomicU64::new(0),
@@ -118,6 +120,7 @@ impl JobControl {
                 s.active_elapsed += started.elapsed();
             }
             s.mode = JobMode::Paused;
+            self.inner.paused.store(true, Ordering::Release);
             self.inner.wake.notify_all();
         }
     }
@@ -127,12 +130,14 @@ impl JobControl {
         if s.mode == JobMode::Paused {
             s.mode = JobMode::Running;
             s.resumed_at = Some(Instant::now());
+            self.inner.paused.store(false, Ordering::Release);
             self.inner.wake.notify_all();
         }
     }
 
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
+        self.inner.paused.store(false, Ordering::Release);
         let mut s = self.inner.state.lock().unwrap();
         if let Some(started) = s.resumed_at.take() {
             s.active_elapsed += started.elapsed();
@@ -153,6 +158,9 @@ impl JobControl {
     pub fn check(&self) -> Result<(), ArchiveError> {
         if self.inner.cancelled.load(Ordering::Relaxed) {
             return Err(ArchiveError::Cancelled);
+        }
+        if !self.inner.paused.load(Ordering::Acquire) {
+            return Ok(());
         }
         let mut s = self.inner.state.lock().unwrap();
         while s.mode == JobMode::Paused {

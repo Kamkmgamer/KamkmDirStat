@@ -1136,8 +1136,7 @@ mod tests {
 
         // 5. Full Rune UI frame layout on Storage view (20 runs)
         let mut state = AppState::default();
-        let root = &tree.nodes[tree.root];
-        let (files, nodes, bytes) = (root.files, tree.nodes.len(), root.size);
+        let (files, nodes, bytes) = (tree.files(tree.root), tree.len(), tree.size(tree.root));
         ui::storage_state::set_tree(&mut state, MachineTab::Local, tree, None);
         state.active_tab = ViewTab::Storage;
         let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));

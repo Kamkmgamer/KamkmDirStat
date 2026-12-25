@@ -3,6 +3,7 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -42,6 +43,54 @@ fn json_line<T: Serialize>(out: &mut impl Write, value: &T) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
+fn write_json_str_body(out: &mut impl Write, s: &str) -> io::Result<()> {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: &[u8] = match b {
+            b'"' => b"\\\"",
+            b'\\' => b"\\\\",
+            0x08 => b"\\b",
+            0x0c => b"\\f",
+            b'\n' => b"\\n",
+            b'\r' => b"\\r",
+            b'\t' => b"\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.write_all(&bytes[start..i])?;
+                }
+                write!(out, "\\u{b:04x}")?;
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.write_all(&bytes[start..i])?;
+        }
+        out.write_all(esc)?;
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.write_all(&bytes[start..])?;
+    }
+    Ok(())
+}
+
+fn write_u64_decimal(out: &mut impl Write, mut n: u64) -> io::Result<()> {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.write_all(&buf[i..])
+}
+
 fn read_line<T: DeserializeOwned>(
     input: &mut impl BufRead,
     line: &mut Vec<u8>,
@@ -53,6 +102,109 @@ fn read_line<T: DeserializeOwned>(
     Ok(Some(serde_json::from_slice(line)?))
 }
 
+fn parse_bytes_fast(line: &[u8]) -> Option<u64> {
+    let mut end = line.len();
+    while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+        end -= 1;
+    }
+    if end == 0 || line[end - 1] != b'}' {
+        return None;
+    }
+    end -= 1;
+    let digits_end = end;
+    while end > 0 && line[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    if end == digits_end {
+        return None;
+    }
+    const MARKER: &[u8] = b",\"bytes\":";
+    if end < MARKER.len() || &line[end - MARKER.len()..end] != MARKER {
+        return None;
+    }
+    let mut value = 0u64;
+    for &b in &line[end..digits_end] {
+        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(value)
+}
+
+fn parse_canonical_record_into(line: &[u8], path_out: &mut String) -> Option<u64> {
+    const PREFIX: &[u8] = b"{\"path\":\"";
+    const MARKER: &[u8] = b"\",\"bytes\":";
+    if !line.starts_with(PREFIX) {
+        return None;
+    }
+    let mut end = line.len();
+    while end > 0 && (line[end - 1] == b'\n' || line[end - 1] == b'\r') {
+        end -= 1;
+    }
+    if end == 0 || line[end - 1] != b'}' {
+        return None;
+    }
+    end -= 1;
+    let digits_end = end;
+    while end > 0 && line[end - 1].is_ascii_digit() {
+        end -= 1;
+    }
+    if end == digits_end || end < PREFIX.len() + MARKER.len() {
+        return None;
+    }
+    let marker_start = end - MARKER.len();
+    if &line[marker_start..end] != MARKER {
+        return None;
+    }
+    let mut bytes = 0u64;
+    for &b in &line[end..digits_end] {
+        bytes = bytes.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    let raw = std::str::from_utf8(&line[PREFIX.len()..marker_start]).ok()?;
+    let raw_bytes = raw.as_bytes();
+    path_out.clear();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < raw_bytes.len() {
+        match raw_bytes[i] {
+            b'"' => return None,
+            b'\\' => {
+                if seg_start < i {
+                    path_out.push_str(&raw[seg_start..i]);
+                }
+                let esc = *raw_bytes.get(i + 1)?;
+                let ch = match esc {
+                    b'"' => '"',
+                    b'\\' => '\\',
+                    b'/' => '/',
+                    b'b' => '\x08',
+                    b'f' => '\x0c',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
+                    _ => return None,
+                };
+                path_out.push(ch);
+                i += 2;
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if seg_start < raw_bytes.len() {
+        path_out.push_str(&raw[seg_start..]);
+    }
+    Some(bytes)
+}
+
+fn parse_record_into(line: &[u8], path_out: &mut String) -> io::Result<u64> {
+    if let Some(bytes) = parse_canonical_record_into(line, path_out) {
+        return Ok(bytes);
+    }
+    let rec: Record = serde_json::from_slice(line)?;
+    path_out.clear();
+    path_out.push_str(&rec.path);
+    Ok(rec.bytes)
+}
+
 pub(super) struct Reader {
     input: BufReader<GzDecoder<BufReader<File>>>,
     line: Vec<u8>,
@@ -61,8 +213,11 @@ pub(super) struct Reader {
 
 impl Reader {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let mut input = BufReader::new(GzDecoder::new(BufReader::new(File::open(path)?)));
-        let mut line = Vec::new();
+        let mut input = BufReader::with_capacity(
+            128 * 1024,
+            GzDecoder::new(BufReader::with_capacity(64 * 1024, File::open(path)?)),
+        );
+        let mut line = Vec::with_capacity(256);
         let header = read_line(&mut input, &mut line)?
             .ok_or_else(|| io::Error::other("Empty scan snapshot."))?;
         Ok(Self {
@@ -72,8 +227,60 @@ impl Reader {
         })
     }
 
+    pub fn advance_raw(&mut self) -> io::Result<bool> {
+        self.line.clear();
+        Ok(self.input.read_until(b'\n', &mut self.line)? != 0)
+    }
+
+    pub fn raw_line(&self) -> &[u8] {
+        &self.line
+    }
+
+    #[allow(dead_code)]
     pub fn next(&mut self) -> io::Result<Option<Record>> {
         read_line(&mut self.input, &mut self.line)
+    }
+
+    /// Reads the next record's byte size without allocating or parsing the path string.
+    pub fn next_bytes(&mut self) -> io::Result<Option<u64>> {
+        if !self.advance_raw()? {
+            return Ok(None);
+        }
+        if let Some(bytes) = parse_bytes_fast(&self.line) {
+            return Ok(Some(bytes));
+        }
+        let rec: Record = serde_json::from_slice(&self.line)?;
+        Ok(Some(rec.bytes))
+    }
+
+    /// Advances until a record whose `bytes` is in `sizes` is found, skipping JSON
+    /// path parsing for non-matching lines.
+    pub fn next_if_size_in(
+        &mut self,
+        sizes: &HashSet<u64>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Option<Record>> {
+        loop {
+            cancelled(cancel)?;
+            if !self.advance_raw()? {
+                return Ok(None);
+            }
+            if let Some(bytes) = parse_bytes_fast(&self.line) {
+                if !sizes.contains(&bytes) {
+                    continue;
+                }
+                let mut path = String::new();
+                let parsed_bytes = parse_record_into(&self.line, &mut path)?;
+                return Ok(Some(Record {
+                    path,
+                    bytes: parsed_bytes,
+                }));
+            }
+            let rec: Record = serde_json::from_slice(&self.line)?;
+            if sizes.contains(&rec.bytes) {
+                return Ok(Some(rec));
+            }
+        }
     }
 }
 
@@ -100,53 +307,67 @@ pub(super) fn record(
     let key = Sha256::digest(serde_json::to_vec(&roots)?);
     let folder = base.join(data_encoding::HEXLOWER.encode(&key));
     fs::create_dir_all(&folder)?;
-    let root = &tree.nodes[tree.root];
-    let mut folders: Vec<_> = tree
-        .nodes
-        .iter()
-        .filter(|node| node.is_dir && !node.deleted)
+    let mut folders: Vec<(usize, String)> = (0..tree.len())
+        .filter(|&id| tree.is_dir(id) && !tree.deleted(id))
+        .map(|id| (id, tree.path_of(id)))
         .collect();
     folders.sort_unstable_by(|a, b| {
-        a.full_path
-            .trim_end_matches(tree.separator)
-            .cmp(b.full_path.trim_end_matches(tree.separator))
+        a.1.trim_end_matches(tree.separator)
+            .cmp(b.1.trim_end_matches(tree.separator))
     });
     let header = Header {
         at: chrono::Utc::now().timestamp_millis(),
-        bytes: root.size,
-        files: root.files,
-        incomplete: root.incomplete || errors != 0,
+        bytes: tree.size(tree.root),
+        files: tree.files(tree.root),
+        incomplete: tree.incomplete(tree.root) || errors != 0,
     };
     let mut tmp = tempfile::Builder::new()
         .prefix("scan-")
         .suffix(".tmp")
         .tempfile_in(&folder)?;
     {
-        let mut out = GzEncoder::new(BufWriter::new(tmp.as_file_mut()), Compression::fast());
+        // Buffer uncompressed JSON writes *before* GzEncoder so flate2 compresses 64 KiB
+        // chunks at a time instead of millions of tiny per-token deflate + CRC32 calls.
+        let mut out = BufWriter::with_capacity(
+            64 * 1024,
+            GzEncoder::new(tmp.as_file_mut(), Compression::fast()),
+        );
         json_line(&mut out, &header)?;
-        let mut files = Vec::new();
-        for folder in folders {
+        let mut files: Vec<usize> = Vec::new();
+        let mut escaped_prefix = Vec::<u8>::with_capacity(256);
+        let mut sep_buf = [0u8; 4];
+        let sep_str = tree.separator.encode_utf8(&mut sep_buf);
+        for (folder_id, folder_path) in folders {
             cancelled(cancel)?;
             files.extend(
-                folder
-                    .children
-                    .iter()
-                    .map(|&id| &tree.nodes[id])
-                    .filter(|n| !n.is_dir && !n.deleted),
+                tree.children(folder_id)
+                    .filter(|&id| !tree.is_dir(id) && !tree.deleted(id)),
             );
-            files.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-            for file in files.drain(..) {
-                cancelled(cancel)?;
-                json_line(
-                    &mut out,
-                    &Record {
-                        path: tree.path_of(file.id),
-                        bytes: file.size,
-                    },
-                )?;
+            if files.is_empty() {
+                continue;
+            }
+            files.sort_unstable_by(|&a, &b| tree.name(a).cmp(tree.name(b)));
+            escaped_prefix.clear();
+            if !folder_path.is_empty() {
+                write_json_str_body(&mut escaped_prefix, &folder_path)?;
+                if !folder_path.ends_with(tree.separator) {
+                    write_json_str_body(&mut escaped_prefix, sep_str)?;
+                }
+            }
+            for (idx, file_id) in files.drain(..).enumerate() {
+                if idx & 0x3ff == 0 {
+                    cancelled(cancel)?;
+                }
+                out.write_all(b"{\"path\":\"")?;
+                out.write_all(&escaped_prefix)?;
+                write_json_str_body(&mut out, tree.name(file_id))?;
+                out.write_all(b"\",\"bytes\":")?;
+                write_u64_decimal(&mut out, tree.size(file_id))?;
+                out.write_all(b"}\n")?;
             }
         }
-        out.finish()?.flush()?;
+        let gz = out.into_inner().map_err(io::IntoInnerError::into_error)?;
+        gz.finish()?.flush()?;
     }
     let stem = tmp.path().file_stem().unwrap_or_default().to_string_lossy();
     let path = folder.join(format!("{:016}-{stem}.scan.gz", header.at));
@@ -248,47 +469,72 @@ pub(super) fn compare(
     cancel: &AtomicBool,
 ) -> io::Result<Comparison> {
     let (mut old, mut new) = (Reader::open(&old.path)?, Reader::open(&new.path)?);
-    let (mut before, mut after) = (old.next()?, new.next()?);
+    let mut has_old = old.advance_raw()?;
+    let mut has_new = new.advance_raw()?;
+    let mut old_path = String::with_capacity(256);
+    let mut new_path = String::with_capacity(256);
+    let mut old_bytes = 0u64;
+    let mut new_bytes = 0u64;
+    let mut old_parsed = false;
+    let mut new_parsed = false;
     let mut out = Comparison::default();
-    while before.is_some() || after.is_some() {
+    while has_old || has_new {
         cancelled(cancel)?;
-        let order = match (&before, &after) {
-            (Some(a), Some(b)) => key(&a.path).cmp(&key(&b.path)),
-            (Some(_), None) => Ordering::Less,
+        if has_old && has_new && old.raw_line() == new.raw_line() {
+            has_old = old.advance_raw()?;
+            has_new = new.advance_raw()?;
+            old_parsed = false;
+            new_parsed = false;
+            continue;
+        }
+        if has_old && !old_parsed {
+            old_bytes = parse_record_into(old.raw_line(), &mut old_path)?;
+            old_parsed = true;
+        }
+        if has_new && !new_parsed {
+            new_bytes = parse_record_into(new.raw_line(), &mut new_path)?;
+            new_parsed = true;
+        }
+        let order = match (has_old, has_new) {
+            (true, true) => key(&old_path).cmp(&key(&new_path)),
+            (true, false) => Ordering::Less,
             _ => Ordering::Greater,
         };
         let change = match order {
             Ordering::Less => {
-                let a = before.take().unwrap();
                 out.removed.add(Change {
-                    path: a.path,
-                    before: Some(a.bytes),
+                    path: old_path.clone(),
+                    before: Some(old_bytes),
                     after: None,
                 });
-                before = old.next()?;
+                has_old = old.advance_raw()?;
+                old_parsed = false;
                 continue;
             }
             Ordering::Greater => {
-                let b = after.take().unwrap();
-                after = new.next()?;
-                Change {
-                    path: b.path,
+                let change = Change {
+                    path: new_path.clone(),
                     before: None,
-                    after: Some(b.bytes),
-                }
+                    after: Some(new_bytes),
+                };
+                has_new = new.advance_raw()?;
+                new_parsed = false;
+                change
             }
             Ordering::Equal => {
-                let a = before.take().unwrap();
-                let b = after.take().unwrap();
-                before = old.next()?;
-                after = new.next()?;
-                if a.bytes == b.bytes {
+                let b_old = old_bytes;
+                let b_new = new_bytes;
+                has_old = old.advance_raw()?;
+                has_new = new.advance_raw()?;
+                old_parsed = false;
+                new_parsed = false;
+                if b_old == b_new {
                     continue;
                 }
                 Change {
-                    path: b.path,
-                    before: Some(a.bytes),
-                    after: Some(b.bytes),
+                    path: new_path.clone(),
+                    before: Some(b_old),
+                    after: Some(b_new),
                 }
             }
         };

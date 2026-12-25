@@ -36,23 +36,51 @@ pub(crate) fn empty_recycle_bin() -> Result<(), String> {
     Err("There is no Recycle Bin here.".into())
 }
 
+fn gio_path() -> Option<&'static str> {
+    static GIO: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    GIO.get_or_init(|| super::look_path("gio")).as_deref()
+}
+
 /// Moves p to the Trash: through Finder on macOS, so it can be put back, and with gio, which
 /// follows the freedesktop.org Trash specification, on Linux (or the same specification
 /// implemented in Rust when gio is missing).
 pub(crate) fn move_to_trash(p: &str) -> Result<(), String> {
+    move_many_to_trash(&[p])
+}
+
+/// Moves multiple paths to the Trash in one batched invocation.
+pub(crate) fn move_many_to_trash(paths: &[&str]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     let result = if cfg!(target_os = "macos") {
-        let quoted = p.replace('\\', "\\\\").replace('"', "\\\"");
-        run(Command::new("osascript").arg("-e").arg(format!("tell application \"Finder\" to delete (POSIX file \"{quoted}\" as alias)")))
-    } else if let Some(gio) = super::look_path("gio") {
-        run(Command::new(gio).args(["trash", "--", p]))
+        let items: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                let quoted = p.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("(POSIX file \"{quoted}\" as alias)")
+            })
+            .collect();
+        let script = if items.len() == 1 {
+            format!("tell application \"Finder\" to delete {}", items[0])
+        } else {
+            format!("tell application \"Finder\" to delete {{{}}}", items.join(", "))
+        };
+        run(Command::new("osascript").arg("-e").arg(script))
+    } else if let Some(gio) = gio_path() {
+        let mut cmd = Command::new(gio);
+        cmd.args(["trash", "--"]).args(paths);
+        run(&mut cmd)
     } else {
-        trash::delete(p).map_err(|_| {
+        trash::delete_all(paths).map_err(|_| {
             "Moving to the Trash needs gio, which is part of GLib. Use Delete permanently instead.".to_string()
         })
     };
     result?;
-    if fs::symlink_metadata(p).is_ok() {
-        return Err("It is still there after moving it to the Trash.".into());
+    for &p in paths {
+        if fs::symlink_metadata(p).is_ok() {
+            return Err("It is still there after moving it to the Trash.".into());
+        }
     }
     Ok(())
 }

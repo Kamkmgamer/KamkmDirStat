@@ -7,10 +7,12 @@
 //! [`RenderedTreemap::tops`] so hovering a row of the folder list can outline its block.
 
 use crate::backend::dirview::{MapNode, View};
-use crate::format::{ext_of, format_bytes};
+use crate::format::format_bytes;
 use crate::theme::Palette;
+use rayon::prelude::*;
 use rune::Pixels;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const EXT_PALETTE: [[u8; 3]; 10] = [
     [0x53, 0x9a, 0xf2],
@@ -79,6 +81,8 @@ pub struct RenderedTreemap {
     pub total: u64,
     /// Whether it was drawn with a dark palette.
     pub dark: bool,
+    /// Monotonic revision bumped on every render for UI memoization.
+    pub revision: u64,
 }
 
 impl RenderedTreemap {
@@ -103,10 +107,28 @@ pub fn rgb_color(rgb: [u8; 3]) -> rune::Color {
     rune::Color { r: d(rgb[0]), g: d(rgb[1]), b: d(rgb[2]), a: 1.0 }
 }
 
+/// Lowercased file extension (without the dot) into a stack buffer, matching
+/// [`crate::format::ext_of`] without heap allocation.
+fn ext_str<'a>(name: &str, buf: &'a mut [u8; 11]) -> &'a str {
+    if let Some(i) = name.rfind('.')
+        && i > 0
+        && name.len() - i <= 12
+    {
+        let raw = &name[i + 1..];
+        for (dst, &b) in buf.iter_mut().zip(raw.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        return std::str::from_utf8(&buf[..raw.len()]).unwrap_or("");
+    }
+    ""
+}
+
 /// The swatch colour of a file in the list: its extension's map colour, or the "other" grey.
 pub fn file_color(tm: Option<&RenderedTreemap>, name: &str) -> rune::Color {
+    let mut buf = [0u8; 11];
+    let ext = ext_str(name, &mut buf);
     let rgb = tm
-        .and_then(|t| t.ext_colors.get(&ext_of(name)).copied())
+        .and_then(|t| t.ext_colors.get(ext).copied())
         .unwrap_or(OTHER_TYPE);
     rgb_color(rgb)
 }
@@ -117,7 +139,13 @@ fn size_of(n: &MapNode) -> u64 {
 
 fn collect_ext_totals(n: &MapNode, totals: &mut HashMap<String, u64>) {
     if !n.d {
-        *totals.entry(ext_of(&n.n)).or_insert(0) += size_of(n);
+        let mut buf = [0u8; 11];
+        let ext = ext_str(&n.n, &mut buf);
+        if let Some(total) = totals.get_mut(ext) {
+            *total += size_of(n);
+        } else {
+            totals.insert(ext.to_owned(), size_of(n));
+        }
     }
     for c in &n.c {
         collect_ext_totals(c, totals);
@@ -219,18 +247,11 @@ pub fn render_treemap(
     let map = view.map.as_ref().unwrap_or(&empty);
     let cw = width.max(4) as usize;
     let ch = height.max(4) as usize;
-    let mut data = vec![0u8; cw * ch * 4];
 
     // Palette colours are linear; the pixel buffer holds sRGB bytes.
     let bg_r = srgb_byte(palette.map_bg.r);
     let bg_g = srgb_byte(palette.map_bg.g);
     let bg_b = srgb_byte(palette.map_bg.b);
-    for px in data.chunks_exact_mut(4) {
-        px[0] = bg_r;
-        px[1] = bg_g;
-        px[2] = bg_b;
-        px[3] = 255;
-    }
 
     let mut totals: HashMap<String, u64> = HashMap::new();
     collect_ext_totals(map, &mut totals);
@@ -255,13 +276,13 @@ pub fn render_treemap(
     }
     legend.push(("small items".into(), SMALL_COLOR));
 
-    let ld = (102.0f64).sqrt();
-    let lx = -1.0 / ld;
-    let ly = -1.0 / ld;
-    let lz = 10.0 / ld;
-    let ia = 0.2;
-    let is_ = 1.0 - ia;
-    let bright = 1.22;
+    let ld = (102.0f32).sqrt();
+    let lx = -1.0f32 / ld;
+    let ly = -1.0f32 / ld;
+    let lz = 10.0f32 / ld;
+    let ia = 0.2f32;
+    let is_ = 1.0f32 - ia;
+    let bright = 1.22f32;
 
     let back = [bg_r as f32, bg_g as f32, bg_b as f32];
     let dark = palette.dark;
@@ -279,83 +300,76 @@ pub fn render_treemap(
         ]
     });
 
+    enum PaintOp {
+        Fill {
+            x0: usize,
+            y0: usize,
+            x1: usize,
+            y1: usize,
+            col: [u8; 3],
+        },
+        Cushion {
+            x0: usize,
+            y0: usize,
+            x1: usize,
+            y1: usize,
+            s: [f32; 4],
+            col: [u8; 3],
+        },
+    }
+
+    impl PaintOp {
+        fn y_range(&self) -> (usize, usize) {
+            match *self {
+                Self::Fill { y0, y1, .. } | Self::Cushion { y0, y1, .. } => (y0, y1),
+            }
+        }
+    }
+
     let mut leaves = Vec::new();
     let mut labels = Vec::new();
     let mut tops = HashMap::new();
+    let mut ops: Vec<PaintOp> = Vec::new();
 
     struct Ctx<'a> {
         cw: usize,
         ch: usize,
-        data: &'a mut [u8],
+        ops: &'a mut Vec<PaintOp>,
         ext_colors: &'a HashMap<String, [u8; 3]>,
         bands: [[u8; 3]; 5],
         show_labels: bool,
         sep: char,
         view_id: usize,
-        lx: f64,
-        ly: f64,
-        lz: f64,
-        ia: f64,
-        is_: f64,
-        bright: f64,
         leaves: &'a mut Vec<TreemapLeaf>,
         labels: &'a mut Vec<TreemapLabel>,
         tops: &'a mut HashMap<(bool, String), [f32; 4]>,
     }
 
     impl<'a> Ctx<'a> {
-        fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 3]) {
+        fn clamp_rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<(usize, usize, usize, usize)> {
             let x0 = (x0.round() as isize).clamp(0, self.cw as isize) as usize;
             let x1 = (x1.round() as isize).clamp(0, self.cw as isize) as usize;
             let y0 = (y0.round() as isize).clamp(0, self.ch as isize) as usize;
             let y1 = (y1.round() as isize).clamp(0, self.ch as isize) as usize;
-            if x0 >= x1 || y0 >= y1 {
-                return;
-            }
-            let pixel = [col[0], col[1], col[2], 255];
-            for y in y0..y1 {
-                let start = (y * self.cw + x0) * 4;
-                let end = (y * self.cw + x1) * 4;
-                for px in self.data[start..end].chunks_exact_mut(4) {
-                    px.copy_from_slice(&pixel);
-                }
+            (x0 < x1 && y0 < y1).then_some((x0, y0, x1, y1))
+        }
+
+        fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 3]) {
+            if let Some((x0, y0, x1, y1)) = self.clamp_rect(x0, y0, x1, y1) {
+                self.ops.push(PaintOp::Fill { x0, y0, x1, y1, col });
             }
         }
 
         fn paint_cushion(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, s: [f64; 4], col: [u8; 3]) {
-            let x0 = (x0.round() as isize).clamp(0, self.cw as isize) as usize;
-            let x1 = (x1.round() as isize).clamp(0, self.cw as isize) as usize;
-            let y0 = (y0.round() as isize).clamp(0, self.ch as isize) as usize;
-            let y1 = (y1.round() as isize).clamp(0, self.ch as isize) as usize;
-            if x0 >= x1 || y0 >= y1 {
-                return;
-            }
-            let r_bright = col[0] as f64 * self.bright;
-            let g_bright = col[1] as f64 * self.bright;
-            let b_bright = col[2] as f64 * self.bright;
-            let nx_start = -(2.0 * s[0] * (x0 as f64 + 0.5) + s[2]);
-            let nx_step = -2.0 * s[0];
-            let lx = self.lx;
-            let ly = self.ly;
-            let lz = self.lz;
-            let ia = self.ia;
-            let is_ = self.is_;
-            for y in y0..y1 {
-                let ny = -(2.0 * s[1] * (y as f64 + 0.5) + s[3]);
-                let ny_ly_lz = ny * ly + lz;
-                let ny2_p1 = ny * ny + 1.0;
-                let mut nx = nx_start;
-                let start = (y * self.cw + x0) * 4;
-                let end = (y * self.cw + x1) * 4;
-                for px in self.data[start..end].chunks_exact_mut(4) {
-                    let c = ((nx * lx + ny_ly_lz) / (nx * nx + ny2_p1).sqrt()).clamp(0.0, 1.0);
-                    let p = is_ * c + ia;
-                    px[0] = (r_bright * p).clamp(0.0, 255.0) as u8;
-                    px[1] = (g_bright * p).clamp(0.0, 255.0) as u8;
-                    px[2] = (b_bright * p).clamp(0.0, 255.0) as u8;
-                    px[3] = 255;
-                    nx += nx_step;
-                }
+            if let Some((x0, y0, x1, y1)) = self.clamp_rect(x0, y0, x1, y1) {
+                self.ops.push(PaintOp::Cushion {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    s: [s[0] as f32, s[1] as f32, s[2] as f32, s[3] as f32],
+                    col,
+                });
             }
         }
 
@@ -418,7 +432,8 @@ pub fn render_treemap(
                 let col = if n.d {
                     FOLDER_COLOR
                 } else {
-                    self.ext_colors.get(&ext_of(&n.n)).copied().unwrap_or(OTHER_TYPE)
+                    let mut buf = [0u8; 11];
+                    self.ext_colors.get(ext_str(&n.n, &mut buf)).copied().unwrap_or(OTHER_TYPE)
                 };
                 self.paint_cushion(x0, y0, x1, y1, s, col);
                 self.leaves.push(TreemapLeaf {
@@ -506,18 +521,12 @@ pub fn render_treemap(
         let mut ctx = Ctx {
             cw,
             ch,
-            data: &mut data,
+            ops: &mut ops,
             ext_colors: &ext_colors,
             bands,
             show_labels,
             sep,
             view_id: view.id,
-            lx,
-            ly,
-            lz,
-            ia,
-            is_,
-            bright,
             leaves: &mut leaves,
             labels: &mut labels,
             tops: &mut tops,
@@ -525,8 +534,102 @@ pub fn render_treemap(
         ctx.place(Some(map), size_of(map), 0.0, 0.0, cw as f32, ch as f32, [0.0; 4], 0.38, "", view.id, true, 0);
     }
 
+    let bg_pixel = [bg_r, bg_g, bg_b, 255];
+    let mut data = vec![0u8; cw * ch * 4];
+    let init_band = |band_buf: &mut [u8]| {
+        for px in band_buf.chunks_exact_mut(4) {
+            px.copy_from_slice(&bg_pixel);
+        }
+    };
+    let paint_op = |op: &PaintOp, band_y0: usize, band_y1: usize, band_buf: &mut [u8]| {
+        match *op {
+            PaintOp::Fill { x0, y0, x1, y1, col } => {
+                let ry0 = y0.max(band_y0);
+                let ry1 = y1.min(band_y1);
+                if ry0 >= ry1 {
+                    return;
+                }
+                let pixel = [col[0], col[1], col[2], 255];
+                for y in ry0..ry1 {
+                    let row_off = (y - band_y0) * cw;
+                    let start = (row_off + x0) * 4;
+                    let end = (row_off + x1) * 4;
+                    for px in band_buf[start..end].chunks_exact_mut(4) {
+                        px.copy_from_slice(&pixel);
+                    }
+                }
+            }
+            PaintOp::Cushion { x0, y0, x1, y1, s, col } => {
+                let ry0 = y0.max(band_y0);
+                let ry1 = y1.min(band_y1);
+                if ry0 >= ry1 {
+                    return;
+                }
+                let r_bright = col[0] as f32 * bright;
+                let g_bright = col[1] as f32 * bright;
+                let b_bright = col[2] as f32 * bright;
+                let nx_start = -(2.0 * s[0] * (x0 as f32 + 0.5) + s[2]);
+                let nx_step = -2.0 * s[0];
+                for y in ry0..ry1 {
+                    let ny = -(2.0 * s[1] * (y as f32 + 0.5) + s[3]);
+                    let ny_ly_lz = ny * ly + lz;
+                    let ny2_p1 = ny * ny + 1.0;
+                    let mut nx = nx_start;
+                    let row_off = (y - band_y0) * cw;
+                    let start = (row_off + x0) * 4;
+                    let end = (row_off + x1) * 4;
+                    for px in band_buf[start..end].chunks_exact_mut(4) {
+                        let c = ((nx * lx + ny_ly_lz) / (nx * nx + ny2_p1).sqrt()).clamp(0.0, 1.0);
+                        let p = is_ * c + ia;
+                        px[0] = (r_bright * p).clamp(0.0, 255.0) as u8;
+                        px[1] = (g_bright * p).clamp(0.0, 255.0) as u8;
+                        px[2] = (b_bright * p).clamp(0.0, 255.0) as u8;
+                        px[3] = 255;
+                        nx += nx_step;
+                    }
+                }
+            }
+        }
+    };
+
+    if cw * ch >= 64 * 1024 && ops.len() >= 4 {
+        let threads = rayon::current_num_threads().max(1);
+        let band_rows = ch.div_ceil(threads * 2).clamp(16, 128);
+        let num_bands = ch.div_ceil(band_rows);
+        let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); num_bands];
+        for (idx, op) in ops.iter().enumerate() {
+            let (y0, y1) = op.y_range();
+            if y0 < y1 {
+                let b0 = y0 / band_rows;
+                let b1 = ((y1 - 1) / band_rows).min(num_bands - 1);
+                for bucket in &mut buckets[b0..=b1] {
+                    bucket.push(idx as u32);
+                }
+            }
+        }
+        let band_bytes = band_rows * cw * 4;
+        data.par_chunks_mut(band_bytes)
+            .enumerate()
+            .for_each(|(bi, band_buf)| {
+                let band_y0 = bi * band_rows;
+                let band_y1 = band_y0 + band_buf.len() / (cw * 4);
+                init_band(band_buf);
+                for &idx in &buckets[bi] {
+                    paint_op(&ops[idx as usize], band_y0, band_y1, band_buf);
+                }
+            });
+    } else {
+        init_band(&mut data);
+        for op in &ops {
+            paint_op(op, 0, ch, &mut data);
+        }
+    }
+
     let pixels = Pixels::new();
     pixels.set(width.max(4), height.max(4), data);
+
+    static TREEMAP_REV: AtomicU64 = AtomicU64::new(1);
+    let revision = TREEMAP_REV.fetch_add(1, Ordering::Relaxed);
 
     RenderedTreemap {
         width: width.max(4),
@@ -539,6 +642,7 @@ pub fn render_treemap(
         tops,
         total: view.size.max(0) as u64,
         dark: palette.dark,
+        revision,
     }
 }
 
@@ -576,5 +680,14 @@ mod tests {
         let hit = tm.hit((x0 + x1) / 2.0, (y0 + y1) / 2.0).map(|i| tm.leaves[i].name.clone());
         assert_eq!(hit.as_deref(), Some("big.iso"));
         assert_eq!(tm.legend.last().map(|l| l.0.as_str()), Some("small items"));
+        // Zero-alloc extension lookup matches case-insensitively and handles edge cases.
+        let rgba = |c: rune::Color| (c.r, c.g, c.b, c.a);
+        assert_eq!(rgba(file_color(Some(&tm), "VIDEO.MP4")), rgba(rgb_color(tm.ext_colors["mp4"])));
+        assert_eq!(rgba(file_color(Some(&tm), "noext")), rgba(rgb_color(OTHER_TYPE)));
+        assert_eq!(rgba(file_color(Some(&tm), "file.verylongextension")), rgba(rgb_color(OTHER_TYPE)));
+        for sample in ["a.MP4", "noext", ".hidden", "trail.", "x.abcdefghijk", "x.abcdefghijkl", "doc.CAFÉ"] {
+            let mut buf = [0u8; 11];
+            assert_eq!(ext_str(sample, &mut buf), crate::format::ext_of(sample));
+        }
     }
 }

@@ -5,6 +5,7 @@ use crate::theme::{self, Palette};
 use crate::ui::state::{AppState, ConfirmAction, MachineTab, ViewTab};
 use crate::ui::{fs, fs_bold, fs_medium, h_div, icons, storage_state as storage, tool};
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, row, text, text_input};
+use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -14,6 +15,21 @@ pub enum ProtoFilter {
     All,
     Tcp,
     Udp,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FilterCacheKey {
+    revision: u64,
+    entries_len: usize,
+    listening_only: bool,
+    proto: ProtoFilter,
+    query: String,
+}
+
+struct FilterCache {
+    key: FilterCacheKey,
+    listening_count: usize,
+    filtered: Arc<Vec<usize>>,
 }
 
 #[derive(Default)]
@@ -27,6 +43,7 @@ pub struct PortsDialog {
     pub error: Option<String>,
     pub seq: u64,
     pub revision: u64,
+    filter_cache: RefCell<Option<FilterCache>>,
 }
 
 /// Opens the Open Ports & Connections inspector and refreshes the live table.
@@ -95,9 +112,45 @@ fn inspect_port_process(s: &mut AppState, pid: u32) {
     crate::ui::processes::select(s, pid);
 }
 
-fn matches_entry(
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    if needle.len() > h.len() {
+        return false;
+    }
+    h.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn format_u32_stack(mut n: u32, buf: &mut [u8; 10]) -> &[u8] {
+    if n == 0 {
+        buf[9] = b'0';
+        return &buf[9..];
+    }
+    let mut pos = 10;
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[pos..]
+}
+
+fn matches_entry_words(
     entry: &PortEntry,
-    query: &str,
+    words: &[&[u8]],
     listening_only: bool,
     proto: ProtoFilter,
 ) -> bool {
@@ -110,23 +163,73 @@ fn matches_entry(
         ProtoFilter::Udp if !entry.proto.starts_with("UDP") => return false,
         _ => {}
     }
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
+    if words.is_empty() {
         return true;
     }
-    let local_port = entry.local_port.to_string();
-    let remote_port = entry.remote_port.to_string();
-    let pid = entry.pid.to_string();
-    q.split_whitespace().all(|word| {
-        local_port.contains(word)
-            || remote_port.contains(word)
+    let mut lp_buf = [0u8; 10];
+    let mut rp_buf = [0u8; 10];
+    let mut pid_buf = [0u8; 10];
+    let local_port = format_u32_stack(u32::from(entry.local_port), &mut lp_buf);
+    let remote_port = format_u32_stack(u32::from(entry.remote_port), &mut rp_buf);
+    let pid = format_u32_stack(entry.pid, &mut pid_buf);
+    words.iter().all(|&word| {
+        bytes_contain(local_port, word)
+            || bytes_contain(remote_port, word)
             || pid == word
-            || entry.proto.to_ascii_lowercase().contains(word)
-            || entry.state.to_ascii_lowercase().contains(word)
-            || entry.local_addr.to_ascii_lowercase().contains(word)
-            || entry.remote_addr.to_ascii_lowercase().contains(word)
-            || entry.process.to_ascii_lowercase().contains(word)
+            || contains_ascii_ci(entry.proto, word)
+            || contains_ascii_ci(entry.state, word)
+            || contains_ascii_ci(&entry.local_addr, word)
+            || contains_ascii_ci(&entry.remote_addr, word)
+            || contains_ascii_ci(&entry.process, word)
     })
+}
+
+#[cfg(test)]
+fn matches_entry(
+    entry: &PortEntry,
+    query: &str,
+    listening_only: bool,
+    proto: ProtoFilter,
+) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    let words: Vec<&[u8]> = q.split_whitespace().map(str::as_bytes).collect();
+    matches_entry_words(entry, &words, listening_only, proto)
+}
+
+fn cached_filtered(d: &PortsDialog) -> (usize, Arc<Vec<usize>>) {
+    {
+        let cache = d.filter_cache.borrow();
+        if let Some(c) = cache.as_ref()
+            && c.key.revision == d.revision
+            && c.key.entries_len == d.entries.len()
+            && c.key.listening_only == d.listening_only
+            && c.key.proto == d.proto
+            && c.key.query == d.filter.text
+        {
+            return (c.listening_count, Arc::clone(&c.filtered));
+        }
+    }
+
+    let listening_count = d.entries.iter().filter(|e| e.is_listening()).count();
+    let q = d.filter.text.trim().to_ascii_lowercase();
+    let words: Vec<&[u8]> = q.split_whitespace().map(str::as_bytes).collect();
+    let filtered = Arc::new(
+        (0..d.entries.len())
+            .filter(|&i| matches_entry_words(&d.entries[i], &words, d.listening_only, d.proto))
+            .collect(),
+    );
+    *d.filter_cache.borrow_mut() = Some(FilterCache {
+        key: FilterCacheKey {
+            revision: d.revision,
+            entries_len: d.entries.len(),
+            listening_only: d.listening_only,
+            proto: d.proto,
+            query: d.filter.text.clone(),
+        },
+        listening_count,
+        filtered: Arc::clone(&filtered),
+    });
+    (listening_count, filtered)
 }
 
 fn state_badge(state: &'static str, p: Palette) -> El {
@@ -163,13 +266,8 @@ pub fn view(s: &AppState, p: Palette) -> Option<El> {
         return None;
     }
 
-    let listening_count = d.entries.iter().filter(|e| e.is_listening()).count();
     let total_count = d.entries.len();
-    let filtered: Arc<Vec<usize>> = Arc::new(
-        (0..d.entries.len())
-            .filter(|&i| matches_entry(&d.entries[i], &d.filter.text, d.listening_only, d.proto))
-            .collect(),
-    );
+    let (listening_count, filtered) = cached_filtered(d);
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (d.revision, d.listening_only, d.proto, &d.filter.text, p.cache_key()).hash(&mut hasher);

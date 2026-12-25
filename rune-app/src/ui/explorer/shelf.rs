@@ -114,6 +114,7 @@ pub(super) fn set_tag(s: &mut AppState, paths: &[String], tag: Option<&str>) {
         }
     }
     s.save_prefs();
+    s.explorer.tags_revision = s.explorer.tags_revision.wrapping_add(1);
     s.explorer.revision += 1;
     if parse_tag_filter(&s.explorer.query).0.is_some() {
         reorder(s);
@@ -173,10 +174,15 @@ pub(super) fn stage_selected(s: &mut AppState) {
 /// Adds paths to the Shelf (deduplicating normalized paths) and reveals the Shelf bar.
 pub(super) fn stage_paths(s: &mut AppState, paths: Vec<PathBuf>) {
     let shelf = &mut s.explorer.shelf;
+    let mut seen: std::collections::HashSet<PathBuf> = shelf
+        .items
+        .iter()
+        .map(|p| normalize_local_path(p))
+        .collect();
     let mut added = 0usize;
     for path in paths {
         let norm = normalize_local_path(&path);
-        if !shelf.items.iter().any(|p| normalize_local_path(p) == norm) {
+        if seen.insert(norm) {
             shelf.items.push(path);
             added += 1;
         }
@@ -262,7 +268,9 @@ pub(super) fn bar(s: &AppState, p: Palette) -> Option<El> {
                 .truncate(),
         );
     } else {
-        for (idx, path) in shelf.items.iter().enumerate() {
+        const MAX_VISIBLE_CHIPS: usize = 40;
+        let visible = shelf.items.len().min(MAX_VISIBLE_CHIPS);
+        for (idx, path) in shelf.items.iter().take(visible).enumerate() {
             let label = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -297,6 +305,24 @@ pub(super) fn bar(s: &AppState, p: Palette) -> Option<El> {
                                 }
                             })
                             .child(icons::close_x(10.0, p.text_muted)),
+                    ),
+            );
+        }
+        if shelf.items.len() > visible {
+            let extra = shelf.items.len() - visible;
+            chips = chips.child(
+                row()
+                    .key("shelf-item-overflow")
+                    .h(24.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .fill(p.surface_raised)
+                    .border(1.0, p.border)
+                    .child(
+                        text(format!("+{extra} more"))
+                            .font(fs_medium(11.5))
+                            .color(p.text_muted),
                     ),
             );
         }

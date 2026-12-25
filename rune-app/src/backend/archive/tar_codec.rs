@@ -6,7 +6,7 @@ use super::paths::{SafeDestRoot, collect_sources, matches_selection, normalize_e
 use super::preview::{ArchivePreview, classify_preview, max_bytes_for};
 use super::{
     ArchiveError, ArchiveFormat, ArchiveInfo, ArchiveItem, ArchiveResult, CompressionLevel,
-    VerifyResult, build_result,
+    VerifyResult, build_result, clamped_buf_cap, copy_buffered,
 };
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -20,7 +20,7 @@ const IO_BUF: usize = 256 * 1024;
 
 pub fn inspect(path: &Path, format: ArchiveFormat) -> Result<ArchiveInfo, ArchiveError> {
     let items = match format {
-        ArchiveFormat::Tar => read_tar_items(BufReader::with_capacity(IO_BUF, File::open(path)?))?,
+        ArchiveFormat::Tar => read_tar_items_seek(BufReader::with_capacity(IO_BUF, File::open(path)?))?,
         ArchiveFormat::TarGz => read_tar_items(GzDecoder::new(BufReader::with_capacity(
             IO_BUF,
             File::open(path)?,
@@ -65,37 +65,56 @@ pub fn inspect(path: &Path, format: ArchiveFormat) -> Result<ArchiveInfo, Archiv
     ArchiveInfo::from_items(path, format, items)
 }
 
+fn collect_tar_entry(
+    entry: &tar::Entry<'_, impl Read>,
+    items: &mut Vec<ArchiveItem>,
+) -> Result<(), ArchiveError> {
+    let kind = entry.header().entry_type();
+    if matches!(kind, EntryType::Symlink | EntryType::Link) {
+        return Ok(());
+    }
+    let raw_path = entry.path()?.to_string_lossy().into_owned();
+    if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
+        return Ok(());
+    }
+    let Ok(norm) = normalize_entry_path(&raw_path) else {
+        return Ok(());
+    };
+    if norm.is_empty() {
+        return Ok(());
+    }
+    let size = entry.header().size().unwrap_or(0);
+    let modified = entry.header().mtime().ok().map(|t| t as i64);
+    items.push(ArchiveItem::new(
+        &norm,
+        kind.is_dir(),
+        size,
+        None,
+        modified,
+        false,
+        Some("TAR".into()),
+        None,
+    )?);
+    Ok(())
+}
+
 fn read_tar_items<R: Read>(reader: R) -> Result<Vec<ArchiveItem>, ArchiveError> {
     let mut archive = Archive::new(reader);
     let mut items = Vec::new();
     for entry_res in archive.entries()? {
         let entry = entry_res?;
-        let kind = entry.header().entry_type();
-        if matches!(kind, EntryType::Symlink | EntryType::Link) {
-            continue;
-        }
-        let raw_path = entry.path()?.to_string_lossy().into_owned();
-        if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
-            continue;
-        }
-        let Ok(norm) = normalize_entry_path(&raw_path) else {
-            continue;
-        };
-        if norm.is_empty() {
-            continue;
-        }
-        let size = entry.header().size().unwrap_or(0);
-        let modified = entry.header().mtime().ok().map(|t| t as i64);
-        items.push(ArchiveItem::new(
-            &norm,
-            kind.is_dir(),
-            size,
-            None,
-            modified,
-            false,
-            Some("TAR".into()),
-            None,
-        )?);
+        collect_tar_entry(&entry, &mut items)?;
+    }
+    Ok(items)
+}
+
+/// Seeks past file payloads in uncompressed `.tar` archives instead of reading every byte.
+fn read_tar_items_seek<R: Read + Seek>(reader: R) -> Result<Vec<ArchiveItem>, ArchiveError> {
+    let mut archive = Archive::new(reader);
+    let mut items = Vec::new();
+    for entry_res in archive.entries_with_seek()? {
+        let entry = entry_res?;
+        collect_tar_entry(&entry, &mut items)?;
     }
     Ok(items)
 }
@@ -143,7 +162,7 @@ pub fn extract(
             control.inc_files(1);
             Ok(build_result(dest_dir.to_path_buf(), format, control))
         }
-        ArchiveFormat::Tar => extract_tar_stream(
+        ArchiveFormat::Tar => extract_tar_seek(
             BufReader::with_capacity(IO_BUF, File::open(archive_path)?),
             dest_dir,
             &safe_root,
@@ -186,6 +205,54 @@ pub fn extract(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn extract_one_tar_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    safe_root: &SafeDestRoot,
+    selected: &[String],
+    overwrite: bool,
+    budget: &ByteBudget,
+    control: &JobControl,
+    buf: &mut [u8],
+) -> Result<(), ArchiveError> {
+    let raw_path = entry.path()?.to_string_lossy().into_owned();
+    if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
+        return Ok(());
+    }
+    let kind = entry.header().entry_type();
+    if matches!(kind, EntryType::Symlink | EntryType::Link) {
+        if let Ok(Some(link_target)) = entry.link_name() {
+            let target_str = link_target.to_string_lossy();
+            safe_root.validate_link_target(&raw_path, &target_str, kind == EntryType::Link)?;
+        }
+        return Ok(());
+    }
+
+    let norm = normalize_entry_path(&raw_path)?;
+    if norm.is_empty() || !matches_selection(&norm, selected) {
+        return Ok(());
+    }
+    let target = safe_root.resolve(&raw_path)?;
+    control.set_current(&norm);
+
+    if kind.is_dir() {
+        safe_root.ensure_dir(&target)?;
+        return Ok(());
+    }
+    if !kind.is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = target.parent() {
+        safe_root.ensure_dir(parent)?;
+    }
+    let out_file = open_extract_file(&target, overwrite)?;
+    let mut writer = MeteredWriter::new(out_file, control.clone(), Some(budget.clone()));
+    copy_buffered(entry, &mut writer, buf)?;
+    writer.flush()?;
+    control.inc_files(1);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_tar_stream<R: Read>(
     reader: R,
     dest_dir: &Path,
@@ -197,48 +264,49 @@ fn extract_tar_stream<R: Read>(
     control: &JobControl,
 ) -> Result<ArchiveResult, ArchiveError> {
     let mut archive = Archive::new(reader);
+    let mut buf = vec![0u8; IO_BUF];
     for entry_res in archive.entries()? {
         control.check()?;
         let mut entry = entry_res?;
-        let raw_path = entry.path()?.to_string_lossy().into_owned();
-        if raw_path.is_empty() || raw_path == "." || raw_path == "./" {
-            continue;
-        }
-        let kind = entry.header().entry_type();
-        if matches!(kind, EntryType::Symlink | EntryType::Link) {
-            if let Ok(Some(link_target)) = entry.link_name() {
-                let target_str = link_target.to_string_lossy();
-                safe_root.validate_link_target(&raw_path, &target_str, kind == EntryType::Link)?;
-            }
-            continue;
-        }
+        extract_one_tar_entry(
+            &mut entry,
+            safe_root,
+            selected,
+            overwrite,
+            budget,
+            control,
+            &mut buf,
+        )?;
+    }
 
-        let norm = normalize_entry_path(&raw_path)?;
-        if norm.is_empty() || !matches_selection(&norm, selected) {
-            continue;
-        }
-        let target = safe_root.resolve(&raw_path)?;
-        control.set_current(&norm);
+    Ok(build_result(dest_dir.to_path_buf(), format, control))
+}
 
-        if kind.is_dir() {
-            safe_root.ensure_dir(&target)?;
-            continue;
-        }
-        if !kind.is_file() {
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            safe_root.ensure_dir(parent)?;
-        }
-        let out_file = open_extract_file(&target, overwrite)?;
-        let mut writer = MeteredWriter::new(
-            BufWriter::with_capacity(IO_BUF, out_file),
-            control.clone(),
-            Some(budget.clone()),
-        );
-        io::copy(&mut entry, &mut writer)?;
-        writer.flush()?;
-        control.inc_files(1);
+#[allow(clippy::too_many_arguments)]
+fn extract_tar_seek<R: Read + Seek>(
+    reader: R,
+    dest_dir: &Path,
+    safe_root: &SafeDestRoot,
+    format: ArchiveFormat,
+    selected: &[String],
+    overwrite: bool,
+    budget: &ByteBudget,
+    control: &JobControl,
+) -> Result<ArchiveResult, ArchiveError> {
+    let mut archive = Archive::new(reader);
+    let mut buf = vec![0u8; IO_BUF];
+    for entry_res in archive.entries_with_seek()? {
+        control.check()?;
+        let mut entry = entry_res?;
+        extract_one_tar_entry(
+            &mut entry,
+            safe_root,
+            selected,
+            overwrite,
+            budget,
+            control,
+            &mut buf,
+        )?;
     }
 
     Ok(build_result(dest_dir.to_path_buf(), format, control))
@@ -292,7 +360,7 @@ fn create_inner(
 
             let out_file = BufWriter::with_capacity(IO_BUF, File::create(output)?);
             let mut reader = MeteredReader::new(
-                BufReader::with_capacity(IO_BUF, File::open(src)?),
+                BufReader::with_capacity(clamped_buf_cap(total, IO_BUF), File::open(src)?),
                 control.clone(),
             );
             if format == ArchiveFormat::Gz {
@@ -362,11 +430,16 @@ fn write_tar_sources<W: Write>(
             header.set_metadata(&meta);
             header.set_size(size);
             header.set_cksum();
-            let mut reader = MeteredReader::new(
-                BufReader::with_capacity(IO_BUF, file).take(size),
-                control.clone(),
-            );
-            builder.append_data(&mut header, &item.archive_path, &mut reader)?;
+            if size == 0 {
+                builder.append_data(&mut header, &item.archive_path, io::empty())?;
+            } else {
+                let cap = clamped_buf_cap(size, IO_BUF);
+                let mut reader = MeteredReader::new(
+                    BufReader::with_capacity(cap, file).take(size),
+                    control.clone(),
+                );
+                builder.append_data(&mut header, &item.archive_path, &mut reader)?;
+            }
             control.inc_files(1);
         }
     }
@@ -479,7 +552,8 @@ pub fn preview(
             let dec = GzDecoder::new(BufReader::with_capacity(IO_BUF, File::open(archive_path)?));
             let mut buf = Vec::new();
             dec.take((cap + 1) as u64).read_to_end(&mut buf)?;
-            Ok(classify_preview(entry_path, &buf, buf.len() as u64))
+            let total = buf.len() as u64;
+            Ok(classify_preview(entry_path, buf, total))
         }
         ArchiveFormat::Zst => {
             let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(
@@ -488,9 +562,10 @@ pub fn preview(
             ))?;
             let mut buf = Vec::new();
             dec.take((cap + 1) as u64).read_to_end(&mut buf)?;
-            Ok(classify_preview(entry_path, &buf, buf.len() as u64))
+            let total = buf.len() as u64;
+            Ok(classify_preview(entry_path, buf, total))
         }
-        ArchiveFormat::Tar => preview_tar_stream(
+        ArchiveFormat::Tar => preview_tar_seek(
             BufReader::with_capacity(IO_BUF, File::open(archive_path)?),
             entry_path,
             cap,
@@ -534,7 +609,34 @@ fn preview_tar_stream<R: Read>(
             let total = entry.header().size().unwrap_or(0);
             let mut buf = Vec::new();
             entry.take((cap + 1) as u64).read_to_end(&mut buf)?;
-            return Ok(classify_preview(&norm, &buf, total));
+            return Ok(classify_preview(&norm, buf, total));
+        }
+    }
+    Err(ArchiveError::EntryNotFound(entry_path.to_owned()))
+}
+
+fn preview_tar_seek<R: Read + Seek>(
+    reader: R,
+    entry_path: &str,
+    cap: usize,
+) -> Result<ArchivePreview, ArchiveError> {
+    let wanted = normalize_entry_path(entry_path)?;
+    let mut archive = Archive::new(reader);
+    for entry_res in archive.entries_with_seek()? {
+        let entry = entry_res?;
+        let raw_path = entry.path()?.to_string_lossy().into_owned();
+        if let Ok(norm) = normalize_entry_path(&raw_path)
+            && norm == wanted
+        {
+            if entry.header().entry_type().is_dir() {
+                return Err(ArchiveError::InvalidInput(
+                    "Directories cannot be previewed.".into(),
+                ));
+            }
+            let total = entry.header().size().unwrap_or(0);
+            let mut buf = Vec::new();
+            entry.take((cap + 1) as u64).read_to_end(&mut buf)?;
+            return Ok(classify_preview(&norm, buf, total));
         }
     }
     Err(ArchiveError::EntryNotFound(entry_path.to_owned()))

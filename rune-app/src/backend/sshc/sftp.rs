@@ -5,7 +5,7 @@ use super::session::Session;
 use super::{CANCELLED, block_on_cancellable, rt};
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
-use std::io::{Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -75,43 +75,53 @@ impl Session {
 
     /// Opens an SFTP channel, aborting with [`CANCELLED`] if `cancel` is set while waiting.
     pub fn sftp_cancellable(&self, cancel: Option<&AtomicBool>) -> Result<Sftp, String> {
-        block_on_cancellable(cancel, async {
-            let mut channel = self.open_channel().await?;
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|e| format!("sftp: {e}"))?;
-            // Wait for the server's answer, so a server that refuses SFTP fails at once
-            // instead of after the SFTP init timeout.
-            let answer = async {
-                loop {
-                    match channel.wait().await {
-                        Some(russh::ChannelMsg::Success) => return Ok(()),
-                        Some(russh::ChannelMsg::Failure) => return Err(SFTP_REFUSED.to_string()),
-                        Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
-                            return Err(SFTP_REFUSED.to_string());
-                        }
-                        Some(_) => {}
+        block_on_cancellable(cancel, self.sftp_async())
+    }
+
+    /// Async implementation of [`Session::sftp`], usable from inside the shared Tokio runtime.
+    pub(crate) async fn sftp_async(&self) -> Result<Sftp, String> {
+        let mut channel = self.open_channel().await?;
+        channel
+            .request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| format!("sftp: {e}"))?;
+        // Wait for the server's answer, so a server that refuses SFTP fails at once
+        // instead of after the SFTP init timeout.
+        let answer = async {
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Success) => return Ok(()),
+                    Some(russh::ChannelMsg::Failure) => return Err(SFTP_REFUSED.to_string()),
+                    Some(russh::ChannelMsg::Eof | russh::ChannelMsg::Close) | None => {
+                        return Err(SFTP_REFUSED.to_string());
                     }
-                }
-            };
-            match tokio::time::timeout(SUBSYSTEM_TIMEOUT, answer).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    let _ = channel.close().await;
-                    return Err(e);
-                }
-                Err(_) => {
-                    let _ = channel.close().await;
-                    return Err("sftp: the server did not answer the SFTP request in time".into());
+                    Some(_) => {}
                 }
             }
-            let sftp = SftpSession::new(channel.into_stream())
-                .await
-                .map_err(|e| format!("sftp: {e}"))?;
-            sftp.set_timeout(60);
-            Ok(Sftp { inner: Arc::new(sftp), _session: self.clone() })
-        })
+        };
+        match tokio::time::timeout(SUBSYSTEM_TIMEOUT, answer).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let _ = channel.close().await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = channel.close().await;
+                return Err("sftp: the server did not answer the SFTP request in time".into());
+            }
+        }
+        let cfg = russh_sftp::client::Config {
+            max_packet_len: 262_144,
+            max_concurrent_reads: 64,
+            max_concurrent_writes: 64,
+            max_write_packet_len: 131_072,
+            request_timeout_secs: 60,
+        };
+        let sftp = SftpSession::new_with_config(channel.into_stream(), cfg)
+            .await
+            .map_err(|e| format!("sftp: {e}"))?;
+        sftp.set_timeout(60);
+        Ok(Sftp { inner: Arc::new(sftp), _session: self.clone() })
     }
 }
 
@@ -124,7 +134,12 @@ impl Sftp {
 
     /// Lists a folder.
     pub fn read_dir(&self, path: &str) -> Result<Vec<RemoteEntry>, String> {
-        let entries = rt().block_on(self.inner.read_dir(path)).map_err(|e| e.to_string())?;
+        rt().block_on(self.read_dir_async(path))
+    }
+
+    /// Async directory listing that multiplexes safely over one SFTP channel.
+    pub(crate) async fn read_dir_async(&self, path: &str) -> Result<Vec<RemoteEntry>, String> {
+        let entries = self.inner.read_dir(path).await.map_err(|e| e.to_string())?;
         Ok(entries
             .map(|e| {
                 let s = stat_of(&e.metadata());
@@ -158,7 +173,24 @@ impl Sftp {
         progress: &mut dyn FnMut(u64, u64),
         cancel: &AtomicBool,
     ) -> Result<u64, String> {
-        let result = self.copy_to_local(remote, progress, cancel, || std::fs::File::create(local));
+        let result = self.copy_to_local(remote, None, progress, cancel, || std::fs::File::create(local));
+        if result.is_err() {
+            let _ = std::fs::remove_file(local);
+        }
+        result
+    }
+
+    /// Like [`Sftp::download`], reusing an already-fetched [`RemoteStat`] to avoid an
+    /// extra `fstat` round trip.
+    pub fn download_with_stat(
+        &self,
+        remote: &str,
+        local: &Path,
+        stat: &RemoteStat,
+        progress: &mut dyn FnMut(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        let result = self.copy_to_local(remote, Some(stat), progress, cancel, || std::fs::File::create(local));
         if result.is_err() {
             let _ = std::fs::remove_file(local);
         }
@@ -194,7 +226,7 @@ impl Sftp {
             return Err("Choose a regular remote file.".into());
         }
         let temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-        let done = self.copy_to_local(remote, progress, cancel, || temp.reopen())?;
+        let done = self.copy_to_local(remote, Some(&stat), progress, cancel, || temp.reopen())?;
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
@@ -205,21 +237,33 @@ impl Sftp {
     fn copy_to_local(
         &self,
         remote: &str,
+        known_stat: Option<&RemoteStat>,
         progress: &mut dyn FnMut(u64, u64),
         cancel: &AtomicBool,
         open_output: impl FnOnce() -> std::io::Result<std::fs::File>,
     ) -> Result<u64, String> {
+        if let Some(st) = known_stat
+            && st.kind != FileKind::File
+        {
+            return Err("Choose a regular remote file.".into());
+        }
         block_on_cancellable(Some(cancel), async {
             let mut file = self.inner.open(remote).await.map_err(|e| e.to_string())?;
             let result = async {
-                let meta = file.metadata().await.ok();
-                if let Some(m) = &meta
-                    && stat_of(m).kind != FileKind::File
-                {
-                    return Err("Choose a regular remote file.".into());
-                }
-                let total = meta.and_then(|m| m.size).unwrap_or(0);
-                let mut out = open_output().map_err(|e| e.to_string())?;
+                let total = match known_stat {
+                    Some(st) => st.size,
+                    None => {
+                        let meta = file.metadata().await.ok();
+                        if let Some(m) = &meta
+                            && stat_of(m).kind != FileKind::File
+                        {
+                            return Err("Choose a regular remote file.".into());
+                        }
+                        meta.and_then(|m| m.size).unwrap_or(0)
+                    }
+                };
+                let raw_out = open_output().map_err(|e| e.to_string())?;
+                let mut out = BufWriter::with_capacity(1024 * 1024, raw_out);
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut done = 0u64;
                 progress(0, total);
@@ -256,12 +300,13 @@ impl Sftp {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED.into());
         }
-        let mut input = open_regular_local(local)?;
-        let metadata = input.metadata().map_err(|e| e.to_string())?;
+        let raw_input = open_regular_local(local)?;
+        let metadata = raw_input.metadata().map_err(|e| e.to_string())?;
         if !metadata.is_file() {
             return Err("Choose a regular local file.".into());
         }
         let total = metadata.len();
+        let mut input = BufReader::with_capacity(1024 * 1024, raw_input);
         let created = AtomicBool::new(false);
         let result = block_on_cancellable(Some(cancel), async {
             if cancel.load(Ordering::Relaxed) {
@@ -315,6 +360,10 @@ impl Sftp {
     /// Closes this SFTP channel (clones then fail).
     pub fn close(&self) {
         let _ = rt().block_on(self.inner.close());
+    }
+
+    pub(crate) async fn close_async(&self) {
+        let _ = self.inner.close().await;
     }
 }
 

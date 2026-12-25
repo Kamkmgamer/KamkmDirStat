@@ -41,7 +41,7 @@ pub use crate::backend::cleanup_rules::{
     WorktreeCandidate, docker_bytes, plan_cleanup, worktree_git_dir,
 };
 use crate::backend::cleanup_rules::{
-    DOCKER_CONTAINERS_ID, docker_items, recycle_bin_item, worktree_busy_default, worktree_entries,
+    DOCKER_CONTAINERS_ID, docker_items, installer_item, recycle_bin_item, worktree_busy_default, worktree_entries,
 };
 
 #[cfg(windows)]
@@ -129,7 +129,12 @@ fn clean_rest(rest: &str) -> String {
     if rooted {
         s.push(SEP);
     }
-    s.push_str(&out.join(&SEP.to_string()));
+    for (i, seg) in out.iter().enumerate() {
+        if i > 0 {
+            s.push(SEP);
+        }
+        s.push_str(seg);
+    }
     if s.is_empty() {
         s.push('.');
     }
@@ -184,16 +189,36 @@ pub fn is_drive_root(p: &str) -> bool {
 /// Whether two paths name the same place: exactly on Linux, ignoring case elsewhere.
 pub fn same_path(a: &str, b: &str) -> bool {
     let (a, b) = (clean_path(a), clean_path(b));
-    if cfg!(target_os = "linux") { a == b } else { a.to_lowercase() == b.to_lowercase() }
+    if cfg!(target_os = "linux") {
+        a == b
+    } else if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b || a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 /// Whether two names in a folder are the same: exactly on Linux, ignoring case elsewhere.
 pub fn same_name(a: &str, b: &str) -> bool {
-    if cfg!(target_os = "linux") { a == b } else { a == b || a.to_lowercase() == b.to_lowercase() }
+    if cfg!(target_os = "linux") {
+        a == b
+    } else if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b || a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 fn rel_eq(a: &str, b: &str) -> bool {
-    if IS_WINDOWS { a.to_lowercase() == b.to_lowercase() } else { a == b }
+    if IS_WINDOWS {
+        if a.is_ascii() && b.is_ascii() {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b || a.to_lowercase() == b.to_lowercase()
+        }
+    } else {
+        a == b
+    }
 }
 
 /// The volume name and the segments of a clean path.
@@ -220,17 +245,18 @@ pub fn is_inside(p: &str, parent: &str) -> bool {
 
 /// The scanned folders of a tree: its root, or each drive under "This PC".
 pub fn scan_roots(tree: &ScanTree) -> Vec<String> {
-    let Some(root) = tree.nodes.get(tree.root) else {
+    if tree.root >= tree.len() {
         return Vec::new();
-    };
-    if is_abs(&root.full_path) && !root.full_path.contains('\0') {
-        return vec![clean_path(&root.full_path)];
     }
-    root.children
-        .iter()
-        .filter_map(|&c| tree.nodes.get(c))
-        .filter(|n| n.is_dir && is_abs(&n.full_path))
-        .map(|n| clean_path(&n.full_path))
+    let root_path = tree.path_of(tree.root);
+    if is_abs(&root_path) && !root_path.contains('\0') {
+        return vec![clean_path(&root_path)];
+    }
+    tree.children(tree.root)
+        .filter(|&c| tree.is_dir(c))
+        .map(|c| tree.path_of(c))
+        .filter(|p| is_abs(p))
+        .map(|p| clean_path(&p))
         .collect()
 }
 
@@ -245,7 +271,7 @@ pub fn check_removable(tree: &ScanTree, id: usize) -> Result<(), String> {
     if !tree.is_local {
         return Err(REMOTE_REFUSED.into());
     }
-    if !tree.nodes.get(id).is_some_and(|n| !n.deleted) {
+    if id >= tree.len() || tree.deleted(id) {
         return Err("That item is not in the scan results.".into());
     }
     let path = tree.path_of(id);
@@ -258,6 +284,16 @@ pub fn check_removable(tree: &ScanTree, id: usize) -> Result<(), String> {
 /// Refuses anything outside the scanned folders, the scanned folders and drives themselves,
 /// and anything reached through a link or junction, whose target is not ours.
 pub fn check_removable_path(roots: &[String], p: &str) -> Result<(), String> {
+    check_removable_path_cached(roots, p, None)
+}
+
+/// Like [`check_removable_path`], optionally reusing a set of already-verified non-link
+/// ancestor directories across multi-item batches to avoid O(items * depth) metadata syscalls.
+pub(crate) fn check_removable_path_cached(
+    roots: &[String],
+    p: &str,
+    mut verified_dirs: Option<&mut std::collections::HashSet<PathBuf>>,
+) -> Result<(), String> {
     if p.is_empty() || !is_abs(p) || clean_path(p) != p {
         return Err(format!("\"{p}\" is not a full path."));
     }
@@ -285,11 +321,17 @@ pub fn check_removable_path(roots: &[String], p: &str) -> Result<(), String> {
             return Err(format!("\"{p}\" is not a plain path."));
         }
         cur.push(seg);
+        if verified_dirs.as_deref().is_some_and(|set| set.contains(&cur)) {
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&cur) else {
             return Err(format!("{p} is no longer there."));
         };
         if !meta.is_dir() || platform::is_link(&cur, &meta) {
             return Err(format!("{p} is reached through a link and was left alone."));
+        }
+        if let Some(set) = verified_dirs.as_deref_mut() {
+            set.insert(cur.clone());
         }
     }
     if !exists_no_follow(p) {
@@ -486,6 +528,9 @@ impl RecycleBin for SystemRecycleBin {
 pub type WorktreeBusyFn = Arc<dyn Fn(&str, &AtomicBool) -> String + Send + Sync>;
 pub type TrashFn = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+static SYSTEM_TRASH: std::sync::LazyLock<TrashFn> =
+    std::sync::LazyLock::new(|| Arc::new(platform::move_to_trash));
+
 /// Everything Clean up and Delete ask of the machine. [`CleanupEnv::system`] is the real
 /// machine; tests replace parts of it.
 #[derive(Clone)]
@@ -518,11 +563,16 @@ impl CleanupEnv {
             runner: Arc::new(SystemRunner),
             recycle_bin: Arc::new(SystemRecycleBin),
             worktree_busy: None,
-            trash: Arc::new(platform::move_to_trash),
+            trash: SYSTEM_TRASH.clone(),
             open_docker_app: Arc::new(crate::backend::cleanup_rules::open_docker_app),
             docker_poll: Duration::from_secs(3),
             detach: !cfg!(test),
         }
+    }
+
+    /// True when `trash` has not been replaced by a custom test hook.
+    pub(crate) fn is_system_trash(&self) -> bool {
+        Arc::ptr_eq(&self.trash, &SYSTEM_TRASH)
     }
 
     /// Why the worktree at `dir` should be kept, or "" when it can go.
@@ -575,7 +625,7 @@ pub struct CleanupReport {
 
 /// Something that identifies a scan, to notice when it changed since Clean up looked at it.
 pub(crate) fn scan_key(tree: &ScanTree) -> String {
-    format!("{}|{}", scan_roots(tree).join("|"), tree.nodes.len())
+    format!("{}|{}", scan_roots(tree).join("|"), tree.len())
 }
 
 impl CleanupReport {
@@ -729,6 +779,9 @@ pub fn analyze_cleanup(tree: &ScanTree) -> Result<CleanupReport, String> {
 /// Bin about its size. Returns `Err("Stopped.")` when `cancel` was set.
 pub fn finish_cleanup(plan: CleanupPlan, env: &CleanupEnv, cancel: &AtomicBool) -> Result<CleanupReport, String> {
     let mut items = plan.entries;
+    if let Some(inst) = installer_item(&plan.installers, cancel) {
+        items.push(inst);
+    }
     items.extend(worktree_entries(env, &plan.worktrees, cancel));
     let docker = docker_items(env, cancel);
     items.extend(docker.items);
@@ -854,17 +907,101 @@ pub fn run_cleanup_with(selection: CleanupSelection, progress: &CleanupProgress,
     progress.done.store(0, Ordering::Relaxed);
     progress.freed.store(0, Ordering::Relaxed);
     let mut out = CleanupOutcome::default();
+    let mut verified_dirs = std::collections::HashSet::new();
     for item in &mut items {
         item.freed = 0;
         item.failed.clear();
         let mut kept = Vec::new();
-        for mut t in std::mem::take(&mut item.targets) {
+        let targets = std::mem::take(&mut item.targets);
+        // Batch stopped Docker container removals (`docker rm <id1> <id2> ...`) so clearing
+        // dozens or hundreds of containers spawns O(N/64) processes instead of O(N).
+        if item.id == DOCKER_CONTAINERS_ID
+            && targets.len() > 1
+            && targets.iter().all(|t| {
+                t.kind == TargetKind::RunDocker
+                    && t.args.len() == 2
+                    && t.args[0] == "rm"
+                    && t.program == targets[0].program
+            })
+        {
+            const DOCKER_RM_BATCH: usize = 64;
+            let mut iter = targets.into_iter().peekable();
+            while iter.peek().is_some() {
+                if progress.is_cancelled() {
+                    kept.extend(iter);
+                    break;
+                }
+                let batch: Vec<CleanTarget> = iter.by_ref().take(DOCKER_RM_BATCH).collect();
+                progress.set_current(&batch[0].path);
+                let mut args = Vec::with_capacity(1 + batch.len());
+                args.push("rm".to_string());
+                for t in &batch {
+                    args.push(t.args[1].clone());
+                }
+                let run_res = env.runner.run(
+                    &batch[0].program,
+                    &args,
+                    Duration::from_secs(30 * 60),
+                    &progress.cancelled,
+                );
+                match run_res {
+                    Ok(o) if o.success => {
+                        for t in batch {
+                            item.freed += t.size;
+                            out.freed += t.size;
+                            progress.freed.fetch_add(t.size, Ordering::Relaxed);
+                            progress.done.fetch_add(t.size, Ordering::Relaxed);
+                            out.cleared += 1;
+                        }
+                    }
+                    Ok(o) => {
+                        // `docker rm` prints each removed container ID on stdout even when
+                        // another container in the batch failed.
+                        let removed_ids: std::collections::HashSet<&str> =
+                            o.stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                        let batch_err = o.first_line();
+                        for t in batch {
+                            if removed_ids.contains(t.args[1].as_str()) {
+                                item.freed += t.size;
+                                out.freed += t.size;
+                                progress.freed.fetch_add(t.size, Ordering::Relaxed);
+                                progress.done.fetch_add(t.size, Ordering::Relaxed);
+                                out.cleared += 1;
+                            } else {
+                                progress.done.fetch_add(t.size, Ordering::Relaxed);
+                                let e = format!("{}: {batch_err}", t.path);
+                                if item.failed.len() < 20 {
+                                    item.failed.push(e.clone());
+                                }
+                                out.errors.push(e);
+                                kept.push(t);
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        for t in batch {
+                            progress.done.fetch_add(t.size, Ordering::Relaxed);
+                            let e = format!("{}: {err_msg}", t.path);
+                            if item.failed.len() < 20 {
+                                item.failed.push(e.clone());
+                            }
+                            out.errors.push(e);
+                            kept.push(t);
+                        }
+                    }
+                }
+            }
+            item.targets = kept;
+            item.finish();
+            continue;
+        }
+        for mut t in targets {
             if progress.is_cancelled() {
                 kept.push(t);
                 continue;
             }
             progress.set_current(&t.path);
-            let (freed, res) = clear_target(&roots, &t, env, &progress.cancelled);
+            let (freed, res) = clear_target_cached(&roots, &t, env, &progress.cancelled, Some(&mut verified_dirs));
             collect_removed(&t, &mut out.removed);
             item.freed += freed;
             out.freed += freed;
@@ -900,6 +1037,42 @@ fn collect_removed(t: &CleanTarget, out: &mut Vec<RemovedNode>) {
     match t.kind {
         TargetKind::RunDocker => {}
         TargetKind::RemoveContents | TargetKind::EmptyBin => {
+            if t.children.len() > 1 && is_abs(&t.path) {
+                // One directory listing replaces N sequential `symlink_metadata` syscalls.
+                match fs::read_dir(&t.path) {
+                    Ok(rd) => {
+                        let mut alive = std::collections::HashSet::new();
+                        for entry in rd.flatten() {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            alive.insert(if cfg!(target_os = "linux") { name } else { name.to_lowercase() });
+                        }
+                        for (id, p) in &t.children {
+                            let present = Path::new(p)
+                                .file_name()
+                                .map(|n| {
+                                    let s = n.to_string_lossy();
+                                    if cfg!(target_os = "linux") {
+                                        alive.contains(s.as_ref())
+                                    } else {
+                                        alive.contains(&s.to_lowercase())
+                                    }
+                                })
+                                .unwrap_or_else(|| exists_no_follow(p));
+                            if !present {
+                                out.push(RemovedNode { node_id: *id, path: p.clone() });
+                            }
+                        }
+                        return;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        for (id, p) in &t.children {
+                            out.push(RemovedNode { node_id: *id, path: p.clone() });
+                        }
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
             for (id, p) in &t.children {
                 if !exists_no_follow(p) {
                     out.push(RemovedNode { node_id: *id, path: p.clone() });
@@ -921,10 +1094,10 @@ fn collect_removed(t: &CleanTarget, out: &mut Vec<RemovedNode>) {
 pub fn apply_removed(tree: &mut ScanTree, removed: &[RemovedNode]) -> usize {
     let mut n = 0;
     for r in removed {
-        let ok = tree
-            .nodes
-            .get(r.node_id)
-            .is_some_and(|node| !node.deleted && r.node_id != tree.root && same_path(&tree.path_of(r.node_id), &r.path));
+        let ok = r.node_id < tree.len()
+            && !tree.deleted(r.node_id)
+            && r.node_id != tree.root
+            && same_path(&tree.path_of(r.node_id), &r.path);
         if ok {
             tree.mark_deleted(r.node_id);
             n += 1;
@@ -966,6 +1139,16 @@ pub fn execute_cleanup(items: &[CleanItem], tree: &mut ScanTree) -> (u64, usize,
 
 /// Removes one target and returns the bytes it freed.
 pub(crate) fn clear_target(roots: &[String], t: &CleanTarget, env: &CleanupEnv, cancel: &AtomicBool) -> (u64, Result<(), String>) {
+    clear_target_cached(roots, t, env, cancel, None)
+}
+
+fn clear_target_cached(
+    roots: &[String],
+    t: &CleanTarget,
+    env: &CleanupEnv,
+    cancel: &AtomicBool,
+    verified_dirs: Option<&mut std::collections::HashSet<PathBuf>>,
+) -> (u64, Result<(), String>) {
     match t.kind {
         TargetKind::RunDocker => {
             return match env.runner.run(&t.program, &t.args, Duration::from_secs(30 * 60), cancel) {
@@ -982,7 +1165,7 @@ pub(crate) fn clear_target(roots: &[String], t: &CleanTarget, env: &CleanupEnv, 
         }
         _ => {}
     }
-    if let Err(e) = check_removable_path(roots, &t.path) {
+    if let Err(e) = check_removable_path_cached(roots, &t.path, verified_dirs) {
         return (0, Err(e));
     }
     match t.kind {
@@ -1226,23 +1409,18 @@ fn first_left(p: &Path) -> Option<PathBuf> {
 
 /// How much of a target was freed, from what is left of it.
 pub(crate) fn size_gone(path: &str, size: u64) -> u64 {
-    if !exists_no_follow(path) {
+    let p = Path::new(path);
+    let Ok(meta) = fs::symlink_metadata(p) else {
         return size;
-    }
-    let mut left = 0u64;
-    let mut stack = vec![PathBuf::from(path)];
-    while let Some(cur) = stack.pop() {
-        let Ok(meta) = fs::symlink_metadata(&cur) else {
-            continue;
-        };
-        if meta.is_dir() && !platform::is_link(&cur, &meta) {
-            if let Ok(rd) = fs::read_dir(&cur) {
-                stack.extend(rd.flatten().map(|e| e.path()));
-            }
-        } else if meta.is_file() {
-            left += meta.len();
-        }
-    }
+    };
+    let left = if meta.is_dir() && !platform::is_link(p, &meta) {
+        let never = AtomicBool::new(false);
+        crate::backend::explorer::summary(p, &never).0
+    } else if meta.is_file() {
+        meta.len()
+    } else {
+        0
+    };
     size.saturating_sub(left)
 }
 
@@ -1361,10 +1539,9 @@ pub(crate) mod test_util {
     pub fn node(t: &ScanTree, names: &[&str]) -> usize {
         let mut id = t.root;
         for n in names {
-            id = *t.nodes[id]
-                .children
-                .iter()
-                .find(|&&c| t.nodes[c].name == *n && !t.nodes[c].deleted)
+            id = t
+                .children(id)
+                .find(|&c| t.name(c) == *n && !t.deleted(c))
                 .unwrap_or_else(|| panic!("{n} not found"));
         }
         id
@@ -1372,8 +1549,11 @@ pub(crate) mod test_util {
 
     /// The names a folder of the scan lists, sorted.
     pub fn names(t: &ScanTree, id: usize) -> Vec<String> {
-        let mut v: Vec<String> =
-            t.nodes[id].children.iter().filter(|&&c| !t.nodes[c].deleted).map(|&c| t.nodes[c].name.clone()).collect();
+        let mut v: Vec<String> = t
+            .children(id)
+            .filter(|&c| !t.deleted(c))
+            .map(|c| t.name(c).to_string())
+            .collect();
         v.sort();
         v
     }
@@ -1628,7 +1808,7 @@ mod tests {
 
         let mut tree = scan(&root);
         let code_a = node(&tree, &["Users", "me", "code", "a"]);
-        let (before_size, before_files) = (tree.nodes[tree.root].size, tree.nodes[tree.root].files);
+        let (before_size, before_files) = (tree.size(tree.root), tree.files(tree.root));
         let mut st = find(&tree, &env);
         let ids: Vec<String> = ["node_modules folders", "Temporary files"]
             .iter()
@@ -1656,9 +1836,8 @@ mod tests {
         assert_eq!(apply_removed(&mut tree, &out.removed), 3);
         assert_eq!(names(&tree, code_a), vec!["index.js".to_string()]);
         assert!(names(&tree, node(&tree, &["Users", "me", "AppData", "Local", "Temp"])).is_empty());
-        let root_node = &tree.nodes[tree.root];
-        assert_eq!(before_size - root_node.size, 1200);
-        assert_eq!(before_files - root_node.files, 3);
+        assert_eq!(before_size - tree.size(tree.root), 1200);
+        assert_eq!(before_files - tree.files(tree.root), 3);
         // Looking again does not offer what is gone.
         let st = find(&tree, &env);
         assert!(named(&st, "node_modules folders").is_none());
@@ -2125,5 +2304,51 @@ The file does not get smaller when Docker frees space inside it, so clearing Doc
             assert_eq!(docker_bytes(s), Some(want), "{s}");
         }
         assert_eq!(docker_bytes("n/a"), None);
+    }
+
+    #[test]
+    fn stopped_containers_batch_rm_and_attribute_partial_failures() {
+        struct PartialDocker(Mutex<Vec<Vec<String>>>);
+        impl CommandRunner for PartialDocker {
+            fn look_path(&self, p: &str) -> Option<String> {
+                (p == "docker").then(|| "docker".into())
+            }
+            fn run(&self, _: &str, args: &[String], _: Duration, _: &AtomicBool) -> Result<CommandOutput, String> {
+                self.0.lock().unwrap().push(args.to_vec());
+                match args[0].as_str() {
+                    "system" => Ok(CommandOutput { success: true, stdout: "Containers\t30kB\n".into(), ..Default::default() }),
+                    "ps" => Ok(CommandOutput {
+                        success: true,
+                        stdout: "aaa111\tc1\timg\t10kB\nbbb222\tc2\timg\t20kB\nccc333\tc3\timg\t5kB\n".into(),
+                        ..Default::default()
+                    }),
+                    "rm" => Ok(CommandOutput {
+                        success: false,
+                        stdout: "aaa111\nccc333\n".into(),
+                        stderr: "Error response from daemon: container bbb222 is running\n".into(),
+                        status: "exit status 1".into(),
+                    }),
+                    _ => Ok(CommandOutput { success: true, ..Default::default() }),
+                }
+            }
+        }
+        let (_dir, root, _home, mut env) = world();
+        let docker = Arc::new(PartialDocker(Mutex::new(Vec::new())));
+        env.runner = docker.clone();
+        let mut st = find(&scan(&root), &env);
+        st.items.iter_mut().find(|i| i.id == DOCKER_CONTAINERS_ID).unwrap().toggle();
+        docker.0.lock().unwrap().clear();
+        let sel = st.selection(&[DOCKER_CONTAINERS_ID.to_string()]).unwrap();
+        let out = run_cleanup_with(sel, &CleanupProgress::default(), &env);
+        let calls = docker.0.lock().unwrap();
+        assert_eq!(calls.len(), 1, "all 3 containers should be batched into one docker rm call: {calls:?}");
+        assert_eq!(calls[0][0], "rm");
+        assert_eq!(calls[0].len(), 4);
+        assert_eq!(out.cleared, 2);
+        assert_eq!(out.freed, 15_000);
+        assert_eq!(out.errors.len(), 1);
+        assert!(out.errors[0].contains("c2 (img)"));
+        assert_eq!(out.items[0].targets.len(), 1);
+        assert_eq!(out.items[0].targets[0].path, "c2 (img)");
     }
 }

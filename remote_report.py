@@ -1,5 +1,7 @@
+import array
 import bisect
 import collections
+import gc
 import gzip
 import heapq
 import json
@@ -19,9 +21,9 @@ import time
 # Folders are Node objects. Files are (size, name) tuples in their folder's children, which
 # is much cheaper with hundreds of thousands of files; the helpers below read either.
 class Node:
-    __slots__ = ('name', 'parent', 'directory', 'size', 'files', 'children', 'incomplete', 'id')
+    __slots__ = ('name', 'parent', 'directory', 'size', 'own_size', 'files', 'children', 'incomplete', 'id')
     def __init__(self, name, parent=None):
-        self.name, self.parent, self.directory, self.size = name, parent, True, 0
+        self.name, self.parent, self.directory, self.size, self.own_size = name, parent, True, 0, 0
         self.files, self.children, self.incomplete, self.id = 0, [], False, 0
 
 
@@ -51,24 +53,33 @@ def folder_view(dirs, index):
         trail.append({'id': p.id, 'name': p.name})
         p = p.parent
     entries = []
+    entries_size = 0
     for child in node.children[:500]:
         if child.__class__ is Node:
+            entries_size += child.size
             entries.append({'name': child.name, 'size': child.size, 'dir': True,
                             'id': child.id, 'files': child.files, 'incomplete': child.incomplete})
         else:
+            entries_size += child[0]
             entries.append({'name': child[1], 'size': child[0], 'dir': False, 'id': 0, 'files': 1, 'incomplete': False})
     map_root = {'n': node.name, 's': node.size, 'd': True, 'i': node.id}
     queue = collections.deque([(node, map_root)])
     threshold, budget = max(node.size // 4000, 1), 12000
     while queue:
         current, mapped = queue.popleft()
-        children, other = [], 0
+        children_total = current.size - current.own_size
+        if budget <= 0:
+            if children_total > 0:
+                mapped['o'] = children_total
+            continue
+        children, shown, other = [], 0, 0
         for child in current.children:
             folder = child.__class__ is Node
             size = child.size if folder else child[0]
             if size < threshold or budget <= 0:
-                other += size
-                continue
+                other = children_total - shown
+                break
+            shown += size
             budget -= 1
             if folder:
                 item = {'n': child.name, 's': size, 'd': True, 'i': child.id}
@@ -79,12 +90,14 @@ def folder_view(dirs, index):
             children.append(item)
         if children:
             mapped['c'] = children
-        if other:
+        if other > 0:
             mapped['o'] = other
+    more_count = max(0, len(node.children) - 500)
+    more_size = (node.size - node.own_size) - entries_size if more_count else 0
     return {'id': index, 'trail': trail[::-1], 'size': node.size, 'files': node.files,
             'items': len(node.children), 'incomplete': node.incomplete, 'entries': entries,
-            'moreCount': max(0, len(node.children) - 500),
-            'moreSize': sum(entry_size(child) for child in node.children[500:]), 'map': map_root}
+            'moreCount': more_count,
+            'moreSize': more_size, 'map': map_root}
 
 
 # Search, for when the native scanner cannot run. It follows internal/search in the app:
@@ -100,6 +113,7 @@ for kind, names in (('images', 'jpg jpeg jpe jfif png gif bmp webp tif tiff heic
     for e in names.split():
         KINDS[e] = kind
 SEPARATORS = set(" _-.()[]{}/\\,+&'~@#=")
+SEPARATORS_BYTES = frozenset(b" _-.()[]{}/\\,+&'~@#=")
 
 
 def file_ext(name):
@@ -109,36 +123,106 @@ def file_ext(name):
 
 class SearchIndex:
     def __init__(self, dirs):
-        self.dirs = dirs
-        names, self.parents, self.sizes, self.ids, self.exts = [], [], [], [], []
-        types = {}
-        for d in dirs:
-            for c in d.children:
-                folder = c.__class__ is Node
-                name = c.name if folder else c[1]
-                size = c.size if folder else c[0]
-                names.append(name)
-                self.parents.append(d.id)
-                self.sizes.append(size)
-                self.ids.append(c.id if folder else -1)
-                if folder:
-                    self.exts.append(None)
-                else:
-                    e = file_ext(name)
-                    self.exts.append(e)
-                    t = types.get(e)
-                    if t is None:
-                        t = types[e] = {'ext': e, 'kind': KINDS.get(e, 'other'), 'files': 0, 'size': 0}
-                    t['files'] += 1
-                    t['size'] += size
-        self.names = names
-        self.blob = '\0'.join(names)
-        self.starts, at = [], 0
-        for name in names:
-            self.starts.append(at)
-            at += len(name) + 1
-        self.types = sorted(types.values(), key=lambda t: (-t['size'], t['ext']))
-        self.paths = {}
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            self.dirs = dirs
+            names = []
+            parents = array.array('I')
+            sizes = array.array('Q')
+            ids = array.array('i')
+            ext_ids = array.array('I')
+            starts = array.array('I')
+            dir_ids = array.array('I')
+            ext_to_id = {}
+            id_to_ext = [None]
+            id_to_kind = [None]
+            types = {}
+            by_ext = {}
+            file_count = file_size = dir_count = dir_size = 0
+            max_file_sz = -1
+            max_file = None
+            chunks = []
+            chunk = bytearray(b'\0')
+            at = 1
+            chunk_limit = 4 * 1024 * 1024
+            for d in dirs:
+                d_id = d.id
+                for c in d.children:
+                    idx = len(names)
+                    folder = c.__class__ is Node
+                    name = c.name if folder else c[1]
+                    size = c.size if folder else c[0]
+                    names.append(name)
+                    starts.append(at)
+                    lb = name.lower().encode('utf-8')
+                    chunk.extend(lb)
+                    chunk.append(0)
+                    at += len(lb) + 1
+                    if len(chunk) >= chunk_limit:
+                        chunks.append(bytes(chunk))
+                        chunk.clear()
+                    parents.append(d_id)
+                    sizes.append(size)
+                    ids.append(c.id if folder else -1)
+                    if folder:
+                        ext_ids.append(0)
+                        dir_ids.append(idx)
+                        dir_count += 1
+                        dir_size += size
+                    else:
+                        e = file_ext(name)
+                        eid = ext_to_id.get(e)
+                        if eid is None:
+                            eid = len(id_to_ext)
+                            ext_to_id[e] = eid
+                            id_to_ext.append(e)
+                            k = KINDS.get(e, 'other')
+                            id_to_kind.append(k)
+                            t = types[e] = {'ext': e, 'kind': k, 'files': 0, 'size': 0}
+                            by_ext[eid] = array.array('I', [idx])
+                        else:
+                            by_ext[eid].append(idx)
+                            t = types[e]
+                        ext_ids.append(eid)
+                        file_count += 1
+                        file_size += size
+                        if size > max_file_sz:
+                            max_file_sz = size
+                            max_file = (size, -idx, idx)
+                        t['files'] += 1
+                        t['size'] += size
+            starts.append(at)
+            if chunk:
+                chunks.append(bytes(chunk))
+            del chunk
+            self.names = names
+            self.parents = parents
+            self.sizes = sizes
+            self.ids = ids
+            self.ext_ids = ext_ids
+            self.ext_to_id = ext_to_id
+            self.id_to_ext = id_to_ext
+            self.id_to_kind = id_to_kind
+            self.blob = b''.join(chunks)
+            del chunks
+            self.starts = starts
+            self.by_ext = by_ext
+            self.dir_ids = dir_ids
+            self.type_map = types
+            self.types = sorted(types.values(), key=lambda t: (-t['size'], t['ext']))
+            self.file_count = file_count
+            self.file_size = file_size
+            self.dir_count = dir_count
+            self.dir_size = dir_size
+            self._max_file = max_file
+            self._top_files = None
+            self._top_dirs = None
+            self.paths = {}
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+        gc.collect()
 
     def path(self, folder):
         p = self.paths.get(folder)
@@ -154,6 +238,35 @@ class SearchIndex:
             self.paths[folder] = p
         return p
 
+    def _top_from_indices(self, indices_iter, limit):
+        sizes = self.sizes
+        heap = []
+        heappush = heapq.heappush
+        heapreplace = heapq.heapreplace
+        for i in indices_iter:
+            item = (sizes[i], -i, i)
+            if len(heap) < limit:
+                heappush(heap, item)
+            elif item > heap[0]:
+                heapreplace(heap, item)
+        heap.sort(reverse=True)
+        return heap
+
+    def _matching_ext_ids(self, exts, want_kind):
+        ext_to_id = self.ext_to_id
+        id_to_kind = self.id_to_kind
+        selected = []
+        if exts:
+            for e in exts:
+                eid = ext_to_id.get(e)
+                if eid is not None and (not want_kind or id_to_kind[eid] == want_kind):
+                    selected.append(eid)
+        elif want_kind:
+            for eid in range(1, len(id_to_kind)):
+                if id_to_kind[eid] == want_kind:
+                    selected.append(eid)
+        return selected
+
     def search(self, q):
         text = q.get('text') or ''
         if not isinstance(text, str):
@@ -167,38 +280,186 @@ class SearchIndex:
         files_ok = kind != 'folders'
         want_kind = kind if kind not in ('', 'all', 'files', 'folders') else None
 
-        def accept(i):
-            e = self.exts[i]
-            if e is None:
-                return dirs_ok
-            if not files_ok or (want_kind and KINDS.get(e) != want_kind):
-                return False
-            return not exts or e in exts
+        n_entries = len(self.names)
+        best = []
+        total = 0
+        total_size = 0
 
-        if words:
-            patterns = [re.compile('[^\0]*?'.join(re.escape(ch) for ch in w), re.IGNORECASE) for w in words]
-            candidates, last = [], -1
-            for m in patterns[0].finditer(self.blob):
-                i = bisect.bisect_right(self.starts, m.start()) - 1
-                if i != last:
-                    candidates.append(i)
-                    last = i
-            for p in patterns[1:]:
-                candidates = [i for i in candidates if p.search(self.names[i])]
-        else:
-            candidates = range(len(self.names))
-        hits, total, total_size = [], 0, 0
-        for i in candidates:
-            if not accept(i):
-                continue
-            total += 1
-            total_size += self.sizes[i]
-            if by_size:
-                hits.append((self.sizes[i], -i, i))
+        if any('\0' in w for w in words):
+            pass
+        elif not words:
+            if not files_ok:
+                # kind == 'folders'
+                if dirs_ok:
+                    total = self.dir_count
+                    total_size = self.dir_size
+                    if self._top_dirs is None:
+                        self._top_dirs = self._top_from_indices(self.dir_ids, 5000)
+                    best = self._top_dirs[:limit]
+            elif not exts and not want_kind:
+                # Unfiltered files (including RemoteTree::types with limit=1)
+                total = self.file_count
+                total_size = self.file_size
+                if limit == 1:
+                    best = [self._max_file] if self._max_file is not None else []
+                else:
+                    if self._top_files is None:
+                        ext_ids = self.ext_ids
+                        self._top_files = self._top_from_indices(
+                            (i for i in range(n_entries) if ext_ids[i] != 0), 5000
+                        )
+                    best = self._top_files[:limit]
             else:
-                hits.append((self.score(self.names[i], words), -len(self.names[i]), self.sizes[i], -i, i))
+                selected_eids = self._matching_ext_ids(exts, want_kind)
+                if selected_eids:
+                    type_map = self.type_map
+                    id_to_ext = self.id_to_ext
+                    by_ext = self.by_ext
+                    for eid in selected_eids:
+                        t = type_map[id_to_ext[eid]]
+                        total += t['files']
+                        total_size += t['size']
+                    sizes = self.sizes
+                    heappush = heapq.heappush
+                    heapreplace = heapq.heapreplace
+                    for eid in selected_eids:
+                        for i in by_ext[eid]:
+                            item = (sizes[i], -i, i)
+                            if len(best) < limit:
+                                heappush(best, item)
+                            elif item > best[0]:
+                                heapreplace(best, item)
+                    best.sort(reverse=True)
+        else:
+            ordered = sorted(words, key=len, reverse=True)
+            ordered_chars = [tuple(ch.encode('utf-8') for ch in w) for w in ordered]
+            words_bytes = [w.encode('utf-8') for w in words]
+            words_ascii = all(w.isascii() for w in words)
+            blob = self.blob
+            starts = self.starts
+            names = self.names
+            sizes = self.sizes
+            score_slice = self._score_slice
+
+            def subseq_all(s, toks_chars):
+                for chs in toks_chars:
+                    pos = 0
+                    for cb in chs:
+                        pos = s.find(cb, pos)
+                        if pos < 0:
+                            return False
+                        pos += len(cb)
+                return True
+
+            # When a selective category/extension/folder filter narrows candidates to <= 12.5%
+            # of the tree, scan only those buckets directly instead of the full filename blob.
+            buckets = None
+            if not files_ok:
+                buckets = [self.dir_ids] if dirs_ok else []
+            elif exts or want_kind:
+                selected_eids = self._matching_ext_ids(exts, want_kind)
+                bucket_count = sum(len(self.by_ext[eid]) for eid in selected_eids)
+                if bucket_count <= n_entries // 8:
+                    buckets = [self.by_ext[eid] for eid in selected_eids]
+
+            heappush = heapq.heappush
+            heapreplace = heapq.heapreplace
+            if buckets is not None:
+                for bucket in buckets:
+                    for i in bucket:
+                        s = blob[starts[i]:starts[i + 1] - 1]
+                        if not subseq_all(s, ordered_chars):
+                            continue
+                        total += 1
+                        sz = sizes[i]
+                        total_size += sz
+                        if by_size:
+                            item = (sz, -i, i)
+                        else:
+                            item = (score_slice(s, words, words_bytes, words_ascii), -len(names[i]), sz, -i, i)
+                        if len(best) < limit:
+                            heappush(best, item)
+                        elif item > best[0]:
+                            heapreplace(best, item)
+                best.sort(reverse=True)
+            else:
+                first = ordered[0]
+                ext_ids = self.ext_ids
+                id_to_kind = self.id_to_kind
+                want_ext_ids = {self.ext_to_id[e] for e in exts if e in self.ext_to_id} if exts else None
+                bisect_right = bisect.bisect_right
+
+                if first.isascii():
+                    first_b = first.encode('ascii')
+                    rest_chars = ordered_chars[1:]
+                    # Entry-anchored negated-class regex cannot backtrack (strictly O(|blob|)),
+                    # and matches at most once per filename entry.
+                    if len(first_b) == 1:
+                        pat = re.compile(re.escape(first_b) + b'[^\0]*')
+                        offset = 0
+                    else:
+                        pat = re.compile(b'\0' + b''.join(b'[^\0' + re.escape(bytes([b])) + b']*' + re.escape(bytes([b])) for b in first_b))
+                        offset = 1
+
+                    for m in pat.finditer(blob):
+                        i = bisect_right(starts, m.start() + offset) - 1
+                        eid = ext_ids[i]
+                        if eid == 0:
+                            if not dirs_ok:
+                                continue
+                        else:
+                            if not files_ok or (want_kind and id_to_kind[eid] != want_kind):
+                                continue
+                            if want_ext_ids is not None and eid not in want_ext_ids:
+                                continue
+                        s = blob[starts[i]:starts[i + 1] - 1]
+                        if rest_chars and not subseq_all(s, rest_chars):
+                            continue
+                        total += 1
+                        sz = sizes[i]
+                        total_size += sz
+                        if by_size:
+                            item = (sz, -i, i)
+                        else:
+                            item = (score_slice(s, words, words_bytes, words_ascii), -len(names[i]), sz, -i, i)
+                        if len(best) < limit:
+                            heappush(best, item)
+                        elif item > best[0]:
+                            heapreplace(best, item)
+                else:
+                    # Non-ASCII query: anchor on the first multi-byte UTF-8 character in `first`
+                    # via C-level bytes.find (UTF-8 is self-synchronizing, so multi-byte matches
+                    # only align on true code point boundaries), jumping straight to starts[i + 1]
+                    # so each entry is checked at most once.
+                    anchor = next(ch for ch in first if not ch.isascii()).encode('utf-8')
+                    pos = blob.find(anchor, 1)
+                    while pos >= 0:
+                        i = bisect_right(starts, pos) - 1
+                        next_pos = starts[i + 1]
+                        eid = ext_ids[i]
+                        if eid == 0:
+                            ok = dirs_ok
+                        else:
+                            ok = files_ok and (not want_kind or id_to_kind[eid] == want_kind) and (want_ext_ids is None or eid in want_ext_ids)
+                        if ok:
+                            s = blob[starts[i]:next_pos - 1]
+                            if subseq_all(s, ordered_chars):
+                                total += 1
+                                sz = sizes[i]
+                                total_size += sz
+                                if by_size:
+                                    item = (sz, -i, i)
+                                else:
+                                    item = (score_slice(s, words, words_bytes, words_ascii), -len(names[i]), sz, -i, i)
+                                if len(best) < limit:
+                                    heappush(best, item)
+                                elif item > best[0]:
+                                    heapreplace(best, item)
+                        pos = blob.find(anchor, next_pos)
+                best.sort(reverse=True)
+
         result = []
-        for h in heapq.nlargest(limit, hits):
+        for h in best:
             i = h[-1]
             name = self.names[i]
             hit = {'name': name, 'path': self.path(self.parents[i]), 'size': self.sizes[i], 'parent': self.parents[i]}
@@ -214,6 +475,90 @@ class SearchIndex:
         return out
 
     @staticmethod
+    def _score_str(lower, words):
+        total = 0
+        seps = SEPARATORS
+        for w in words:
+            at = lower.find(w)
+            if at >= 0:
+                while at >= 0:
+                    if at == 0 or lower[at - 1] in seps:
+                        total += 16 * len(w) + 24 + (20 if at == 0 else 16)
+                        break
+                    at = lower.find(w, at + 1)
+                else:
+                    total += 16 * len(w) + 24
+                continue
+            pos = 0
+            start = -1
+            prev = -1
+            gaps = 0
+            matched = 0
+            for ch in w:
+                p = lower.find(ch, pos)
+                if p < 0:
+                    break
+                if start < 0:
+                    start = p
+                elif p - prev > 1:
+                    gaps += 1
+                prev = p
+                pos = p + 1
+                matched += 1
+            if matched:
+                sc = 16 * matched
+                if start == 0:
+                    sc += 20
+                elif lower[start - 1] in seps:
+                    sc += 16
+                sc -= 3 * gaps + (prev - start + 1 - matched)
+                total += sc
+        return total
+
+    @classmethod
+    def _score_slice(cls, s, words, words_bytes, words_ascii):
+        if words_ascii and s.isascii():
+            total = 0
+            seps = SEPARATORS_BYTES
+            for wb in words_bytes:
+                at = s.find(wb)
+                if at >= 0:
+                    while at >= 0:
+                        if at == 0 or s[at - 1] in seps:
+                            total += 16 * len(wb) + 24 + (20 if at == 0 else 16)
+                            break
+                        at = s.find(wb, at + 1)
+                    else:
+                        total += 16 * len(wb) + 24
+                    continue
+                pos = 0
+                start = -1
+                prev = -1
+                gaps = 0
+                matched = 0
+                for b in wb:
+                    p = s.find(b, pos)
+                    if p < 0:
+                        break
+                    if start < 0:
+                        start = p
+                    elif p - prev > 1:
+                        gaps += 1
+                    prev = p
+                    pos = p + 1
+                    matched += 1
+                if matched:
+                    sc = 16 * matched
+                    if start == 0:
+                        sc += 20
+                    elif s[start - 1] in seps:
+                        sc += 16
+                    sc -= 3 * gaps + (prev - start + 1 - matched)
+                    total += sc
+            return total
+        return cls._score_str(s.decode('utf-8'), words)
+
+    @staticmethod
     def find(lower, word):
         # An exact occurrence at a word start, then anywhere; else the letters in order.
         at, first = lower.find(word), -1
@@ -221,32 +566,22 @@ class SearchIndex:
             if first < 0:
                 first = at
             if at == 0 or lower[at - 1] in SEPARATORS:
-                return list(range(at, at + len(word))), True
+                return range(at, at + len(word)), True
             at = lower.find(word, at + 1)
         if first >= 0:
-            return list(range(first, first + len(word))), True
-        pos, j = [], 0
-        for k, ch in enumerate(lower):
-            if j < len(word) and ch == word[j]:
-                pos.append(k)
-                j += 1
+            return range(first, first + len(word)), True
+        pos = []
+        idx = 0
+        for ch in word:
+            p = lower.find(ch, idx)
+            if p < 0:
+                break
+            pos.append(p)
+            idx = p + 1
         return pos, False
 
     def score(self, name, words):
-        lower, total = name.lower(), 0
-        for w in words:
-            pos, exact = self.find(lower, w)
-            if not pos:
-                continue
-            s = 16 * len(pos) + (24 if exact else 0)
-            start = pos[0]
-            if start == 0:
-                s += 20
-            elif lower[start - 1] in SEPARATORS:
-                s += 16
-            s -= 3 * sum(1 for a, b in zip(pos, pos[1:]) if b - a > 1) + (pos[-1] - pos[0] + 1 - len(pos))
-            total += s
-        return total
+        return self._score_str(name.lower(), words)
 
     def positions(self, name, words):
         lower = name.lower()
@@ -274,7 +609,7 @@ def run():
         return
     print('SSE2 gzip', flush=True)
     root = Node(root_path)
-    dirs, stack, rels, by_path, seen = [root], [root], [''], {'': root}, set()
+    dirs, stack, seen = [root], [root], set()
     errors, error_paths = [], []
     error_count, bad = 0, 0
     progress = {'mode': 'remote', 'files': 0, 'directories': 0, 'entries': 0, 'bytes': 0}
@@ -311,109 +646,136 @@ def run():
     last_report = time.monotonic()
     send({'type': 'progress', 'progress': progress})
     try:
-        pending = b''
-        entries = files = directories = total = 0
-        max_blocks = (2**63 - 1) // 512
-        decode = bytes.decode
-        while True:
-            chunk = proc.stdout.read1(256 * 1024)
-            if not chunk:
-                break
-            records = (pending + chunk).split(b'\0')
-            pending = records.pop()
-            # The hot loop: one find record each, so it avoids function calls and objects
-            # for files. Records are "<type> <blocks> <depth> <name>", or for files with
-            # several hard links "h <dev:inode> <blocks> <depth> <name>".
-            for raw in records:
-                try:
-                    if raw[:1] == b'h':
-                        kind, inode, blocks, depth, name = raw.split(b' ', 4)
-                    else:
-                        kind, blocks, depth, name = raw.split(b' ', 3)
-                        inode = None
-                    blocks, depth = int(blocks), int(depth)
-                except ValueError:
-                    bad += 1
-                    continue
-                if blocks < 0 or blocks > max_blocks or depth < 0 or depth > 4096 or not name or (depth and b'/' in name):
-                    bad += 1
-                    continue
-                entries += 1
-                size = blocks * 512
-                if depth == 0:
-                    if kind == b'd':
-                        root.size += size
-                        total += size
-                    continue
-                if depth > len(stack):
-                    bad += 1
-                    continue
-                if len(stack) > depth:
-                    del stack[depth:]
-                    del rels[depth:]
-                if kind == b'l':
-                    continue
-                parent = stack[-1]
-                name = decode(name, 'utf-8', 'replace')
-                if kind == b'd':
-                    node = Node(name, parent)
-                    node.size = size
-                    node.id = len(dirs)
-                    dirs.append(node)
-                    parent.children.append(node)
-                    relative = rels[-1] + '/' + name if rels[-1] else name
-                    stack.append(node)
-                    rels.append(relative)
-                    by_path[relative] = node
-                    directories += 1
-                else:
-                    if inode is not None:
-                        if inode in seen:
-                            size = 0
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            pending = b''
+            entries = files = directories = total = 0
+            max_blocks = (2**63 - 1) // 512
+            decode = bytes.decode
+            while True:
+                chunk = proc.stdout.read1(256 * 1024)
+                if not chunk:
+                    break
+                records = (pending + chunk).split(b'\0')
+                pending = records.pop()
+                # The hot loop: one find record each, so it avoids function calls and objects
+                # for files. Records are "<type> <blocks> <depth> <name>", or for files with
+                # several hard links "h <dev:inode> <blocks> <depth> <name>".
+                for raw in records:
+                    try:
+                        if raw[:1] == b'h':
+                            kind, inode, blocks, depth, name = raw.split(b' ', 4)
                         else:
-                            seen.add(inode)
-                    parent.children.append((size, name))
-                    parent.files += 1
-                    parent.size += size
-                    files += 1
-                total += size
-            now = time.monotonic()
-            if now - last_report >= 0.75:
-                progress.update(entries=entries, files=files, directories=directories, bytes=total)
-                send({'type': 'progress', 'progress': progress})
-                last_report = now
-        progress.update(entries=entries, files=files, directories=directories, bytes=total)
-        if pending:
-            bad += 1
-        code = proc.wait()
-        error_reader.join()
-        if bad:
-            error_count += 1
-            errors.append(str(bad) + ' unreadable entries in the server listing')
-        if code and not error_count:
-            error_count += 1
-            errors.append('The server listing ended with exit status ' + str(code))
-        for p in error_paths:
-            if p == root_path:
-                rel = ''
-            elif p.startswith(root_path.rstrip('/') + '/'):
-                rel = p[len(root_path.rstrip('/')) + 1:]
-            else:
-                continue
-            while rel not in by_path:
-                rel = rel.rsplit('/', 1)[0] if '/' in rel else ''
-            node = by_path[rel]
-            while node is not None and not node.incomplete:
-                node.incomplete = True
-                node = node.parent
-        if error_count:
-            root.incomplete = True
-        # Children precede parents in this reverse pass, so each subtree is summed once.
-        for node in reversed(dirs):
-            node.children.sort(key=sort_key)
-            if node.parent is not None:
-                node.parent.size += node.size
-                node.parent.files += node.files
+                            kind, blocks, depth, name = raw.split(b' ', 3)
+                            inode = None
+                        blocks, depth = int(blocks), int(depth)
+                    except ValueError:
+                        bad += 1
+                        continue
+                    if blocks < 0 or blocks > max_blocks or depth < 0 or depth > 4096 or not name or (depth and b'/' in name):
+                        bad += 1
+                        continue
+                    entries += 1
+                    size = blocks * 512
+                    if depth == 0:
+                        if kind == b'd':
+                            root.size += size
+                            root.own_size += size
+                            total += size
+                        continue
+                    if depth > len(stack):
+                        bad += 1
+                        continue
+                    if len(stack) > depth:
+                        del stack[depth:]
+                    if kind == b'l':
+                        continue
+                    parent = stack[-1]
+                    name = decode(name, 'utf-8', 'replace')
+                    if kind == b'd':
+                        node = Node(name, parent)
+                        node.size = size
+                        node.own_size = size
+                        node.id = len(dirs)
+                        dirs.append(node)
+                        parent.children.append(node)
+                        stack.append(node)
+                        directories += 1
+                    else:
+                        if inode is not None:
+                            if inode in seen:
+                                size = 0
+                            else:
+                                seen.add(inode)
+                        parent.children.append((size, name))
+                        parent.files += 1
+                        parent.size += size
+                        files += 1
+                    total += size
+                now = time.monotonic()
+                if now - last_report >= 0.75:
+                    progress.update(entries=entries, files=files, directories=directories, bytes=total)
+                    send({'type': 'progress', 'progress': progress})
+                    last_report = now
+            progress.update(entries=entries, files=files, directories=directories, bytes=total)
+            if pending:
+                bad += 1
+            code = proc.wait()
+            error_reader.join()
+            if bad:
+                error_count += 1
+                errors.append(str(bad) + ' unreadable entries in the server listing')
+            if code and not error_count:
+                error_count += 1
+                errors.append('The server listing ended with exit status ' + str(code))
+            if error_paths:
+                prefix = root_path.rstrip('/') + '/'
+                prefix_len = len(prefix)
+                child_maps = {}
+                for p in error_paths:
+                    if p == root_path:
+                        rel = ''
+                    elif p.startswith(prefix):
+                        rel = p[prefix_len:]
+                    else:
+                        continue
+                    node = root
+                    if rel:
+                        for part in rel.split('/'):
+                            if not part:
+                                continue
+                            cmap = child_maps.get(node.id)
+                            if cmap is None:
+                                cmap = {c.name: c for c in node.children if c.__class__ is Node}
+                                child_maps[node.id] = cmap
+                            nxt = cmap.get(part)
+                            if nxt is None:
+                                break
+                            node = nxt
+                    while node is not None and not node.incomplete:
+                        node.incomplete = True
+                        node = node.parent
+                child_maps.clear()
+                del child_maps
+            if error_count:
+                root.incomplete = True
+            # Children precede parents in this reverse pass, so each subtree is summed once.
+            for node in reversed(dirs):
+                node.children.sort(key=sort_key)
+                if node.parent is not None:
+                    node.parent.size += node.size
+                    node.parent.files += node.files
+            seen.clear()
+            del seen
+            error_paths.clear()
+            del error_paths
+            stack.clear()
+            del stack
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+        gc.collect()
         send({'type': 'done', 'view': folder_view(dirs, 0), 'progress': progress,
               'errors': errors, 'errorCount': error_count, 'features': ['search']})
         index = None

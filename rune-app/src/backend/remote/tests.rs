@@ -122,7 +122,7 @@ fn shell_quote_and_find_script() {
     assert!(script.contains(r"p='/a'\''b'") && script.contains(" -xdev "), "{script}");
     assert!(!find_script("/", false).contains("-xdev"));
     // The script is Go's, byte for byte.
-    let want = "LC_ALL=C; export LC_ALL\np='/srv'\nif [ ! -d \"$p\" ]; then echo 'SSE1 notdir'; exit 0; fi\nif ! find \"$p\" -maxdepth 0 -printf '' >/dev/null 2>&1; then echo 'SSE1 nofind'; exit 0; fi\nn=\nscan() { find -H \"$p\" \\( -type f -links +1 -printf 'h %D:%i %b %d %f\\0' \\) -o -printf '%y %b %d %f\\0'; }\nif command -v zstd >/dev/null 2>&1; then echo \"SSE1 zstd $n\"; scan | zstd -9 -q -c\nelif command -v gzip >/dev/null 2>&1; then echo \"SSE1 gzip $n\"; scan | gzip -6\nelse echo \"SSE1 plain $n\"; scan; fi\n";
+    let want = "LC_ALL=C; export LC_ALL\np='/srv'\nif [ ! -d \"$p\" ]; then echo 'SSE1 notdir'; exit 0; fi\nif ! find \"$p\" -maxdepth 0 -printf '' >/dev/null 2>&1; then echo 'SSE1 nofind'; exit 0; fi\nn=\nscan() { find -H \"$p\" \\( -type f -links +1 -printf 'h %D:%i %b %d %f\\0' \\) -o -printf '%y %b %d %f\\0'; }\nif command -v zstd >/dev/null 2>&1; then echo \"SSE1 zstd $n\"; scan | zstd -3 -q -c\nelif command -v gzip >/dev/null 2>&1; then echo \"SSE1 gzip $n\"; scan | gzip -3\nelse echo \"SSE1 plain $n\"; scan; fi\n";
     assert_eq!(find_script("/srv", false), want);
 }
 

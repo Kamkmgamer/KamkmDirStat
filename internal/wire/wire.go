@@ -10,7 +10,21 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+	"sync"
 )
+
+type frameEncoder struct {
+	buf bytes.Buffer
+	gz  *gzip.Writer
+}
+
+var encoderPool = sync.Pool{
+	New: func() any {
+		e := &frameEncoder{}
+		e.gz, _ = gzip.NewWriterLevel(io.Discard, 3)
+		return e
+	},
+}
 
 // Write sends v as one message.
 func Write(dst io.Writer, v any) error {
@@ -18,13 +32,32 @@ func Write(dst io.Writer, v any) error {
 	if err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	buf.Write(make([]byte, 4))
-	z, _ := gzip.NewWriterLevel(&buf, 3)
-	z.Write(data)
-	z.Close()
-	frame := buf.Bytes()
+	e := encoderPool.Get().(*frameEncoder)
+	e.buf.Reset()
+	e.buf.Write([]byte{0, 0, 0, 0})
+	e.gz.Reset(&e.buf)
+	_, werr := e.gz.Write(data)
+	cerr := e.gz.Close()
+	if werr != nil {
+		if e.buf.Cap() > 4<<20 {
+			e.buf = bytes.Buffer{}
+		}
+		encoderPool.Put(e)
+		return werr
+	}
+	if cerr != nil {
+		if e.buf.Cap() > 4<<20 {
+			e.buf = bytes.Buffer{}
+		}
+		encoderPool.Put(e)
+		return cerr
+	}
+	frame := e.buf.Bytes()
 	binary.BigEndian.PutUint32(frame, uint32(len(frame)-4))
 	_, err = dst.Write(frame)
+	if e.buf.Cap() > 4<<20 {
+		e.buf = bytes.Buffer{}
+	}
+	encoderPool.Put(e)
 	return err
 }

@@ -42,12 +42,12 @@ pub fn max_bytes_for(entry_path: &str) -> usize {
     }
 }
 
-pub fn classify_preview(entry_path: &str, data: &[u8], total_size: u64) -> ArchivePreview {
+pub fn classify_preview(entry_path: &str, data: Vec<u8>, total_size: u64) -> ArchivePreview {
     let ext = extension_lower(entry_path);
     if is_preview_image_ext(&ext) {
         if data.len() <= MAX_IMAGE_BYTES && total_size <= MAX_IMAGE_BYTES as u64 {
             return ArchivePreview::Image {
-                bytes: data.to_vec(),
+                bytes: data,
                 extension: ext,
                 total_size,
             };
@@ -64,15 +64,18 @@ pub fn classify_preview(entry_path: &str, data: &[u8], total_size: u64) -> Archi
     let has_nul = probe.contains(&0);
     if !has_nul {
         let cap = data.len().min(MAX_TEXT_BYTES);
-        let slice = &data[..cap];
         let truncated = total_size > cap as u64 || data.len() > cap;
-        if let Ok(utf8) = std::str::from_utf8(slice) {
+        if std::str::from_utf8(&data[..cap]).is_ok() {
+            let mut bytes = data;
+            bytes.truncate(cap);
+            let content = String::from_utf8(bytes).expect("validated UTF-8 slice");
             return ArchivePreview::Text {
-                content: utf8.to_owned(),
+                content,
                 truncated,
                 total_size,
             };
         }
+        let slice = &data[..cap];
         let non_text = slice
             .iter()
             .filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B))
@@ -127,4 +130,52 @@ fn hex_dump(bytes: &[u8]) -> String {
         out.push('|');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moves_image_buffer_without_cloning_and_caps_oversized_images() {
+        let payload = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let ptr = payload.as_ptr();
+        match classify_preview("dir/pic.PNG", payload, 8) {
+            ArchivePreview::Image {
+                bytes,
+                extension,
+                total_size,
+            } => {
+                assert_eq!(bytes.as_ptr(), ptr);
+                assert_eq!(extension, "png");
+                assert_eq!(total_size, 8);
+            }
+            other => panic!("expected image preview, got {other:?}"),
+        }
+
+        let oversized = classify_preview("dir/big.jpg", vec![0xFF; 32], (MAX_IMAGE_BYTES + 1) as u64);
+        assert!(matches!(oversized, ArchivePreview::Binary { .. }));
+    }
+
+    #[test]
+    fn moves_utf8_text_and_detects_binary() {
+        let text_buf = b"hello archive".to_vec();
+        let ptr = text_buf.as_ptr();
+        match classify_preview("notes.txt", text_buf, 13) {
+            ArchivePreview::Text {
+                content,
+                truncated,
+                total_size,
+            } => {
+                assert_eq!(content.as_ptr(), ptr);
+                assert_eq!(content, "hello archive");
+                assert!(!truncated);
+                assert_eq!(total_size, 13);
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+
+        let bin = classify_preview("data.bin", vec![0, 1, 2, 3], 4);
+        assert!(matches!(bin, ArchivePreview::Binary { .. }));
+    }
 }

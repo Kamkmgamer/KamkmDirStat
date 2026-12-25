@@ -627,8 +627,7 @@ pub fn scanning_text(sc: &ScanStatus) -> String {
 
 /// The share of the scan done, for the side panel's bar.
 pub fn scanning_pc(s: &AppState) -> Option<u32> {
-    let m = s.server.machine.as_ref()?;
-    scan_pc(&m.status().scan.progress)
+    s.server.machine.as_ref()?.scan_pc()
 }
 
 fn took_text(secs: f64) -> String {
@@ -795,26 +794,19 @@ pub fn search(
                 Ok(seq) => seq,
                 Err(e) => return (Err(e), None, 0.0),
             };
-            loop {
-                let r = m.search_status();
-                if r.seq >= seq {
-                    let res = match r.result {
-                        Some(res) if r.seq == seq => Ok(res),
-                        Some(_) => Err(String::new()), // replaced by a newer search
-                        None => Err(r.error),
-                    };
-                    let types = match (&res, want_types) {
-                        (Ok(res), true) if res.types.is_empty() => m.tree().and_then(|t| t.types(TYPE_LIMIT).ok()),
-                        _ => None,
-                    };
-                    return (res, types, started.elapsed().as_secs_f64() * 1000.0);
-                }
-                // The UI started a newer search: this one is no longer wanted.
-                if seqs.load(Ordering::Relaxed) != mine {
-                    return (Err(String::new()), None, 0.0);
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            let Some(r) = m.wait_search(seq, || seqs.load(Ordering::Relaxed) != mine) else {
+                return (Err(String::new()), None, 0.0);
+            };
+            let res = match r.result {
+                Some(res) if r.seq == seq => Ok(res),
+                Some(_) => Err(String::new()), // replaced by a newer search
+                None => Err(r.error),
+            };
+            let types = match (&res, want_types) {
+                (Ok(res), true) if res.types.is_empty() => m.tree().and_then(|t| t.types(TYPE_LIMIT).ok()),
+                _ => None,
+            };
+            (res, types, started.elapsed().as_secs_f64() * 1000.0)
         },
         move |s, (res, types, ms)| done(s, res, types, ms),
     );

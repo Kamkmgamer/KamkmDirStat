@@ -21,32 +21,48 @@ pub fn detect_format(path: &Path) -> Result<ArchiveFormat, ArchiveError> {
     detect_by_extension(path)
 }
 
+#[inline]
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
 pub fn detect_by_extension(path: &Path) -> Result<ArchiveFormat, ArchiveError> {
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        return Ok(ArchiveFormat::TarGz);
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        if ends_with_ignore_ascii_case(name, ".tar.gz")
+            || ends_with_ignore_ascii_case(name, ".tgz")
+        {
+            return Ok(ArchiveFormat::TarGz);
+        }
+        if ends_with_ignore_ascii_case(name, ".tar.zst")
+            || ends_with_ignore_ascii_case(name, ".tzst")
+            || ends_with_ignore_ascii_case(name, ".tar.zstd")
+        {
+            return Ok(ArchiveFormat::TarZst);
+        }
     }
-    if name.ends_with(".tar.zst") || name.ends_with(".tzst") || name.ends_with(".tar.zstd") {
-        return Ok(ArchiveFormat::TarZst);
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        if ext.eq_ignore_ascii_case("zip") {
+            return Ok(ArchiveFormat::Zip);
+        }
+        if ext.eq_ignore_ascii_case("7z") {
+            return Ok(ArchiveFormat::SevenZ);
+        }
+        if ext.eq_ignore_ascii_case("rar") {
+            return Ok(ArchiveFormat::Rar);
+        }
+        if ext.eq_ignore_ascii_case("tar") {
+            return Ok(ArchiveFormat::Tar);
+        }
+        if ext.eq_ignore_ascii_case("gz") {
+            return Ok(ArchiveFormat::Gz);
+        }
+        if ext.eq_ignore_ascii_case("zst") || ext.eq_ignore_ascii_case("zstd") {
+            return Ok(ArchiveFormat::Zst);
+        }
     }
-    match path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("zip") => Ok(ArchiveFormat::Zip),
-        Some("7z") => Ok(ArchiveFormat::SevenZ),
-        Some("rar") => Ok(ArchiveFormat::Rar),
-        Some("tar") => Ok(ArchiveFormat::Tar),
-        Some("gz") => Ok(ArchiveFormat::Gz),
-        Some("zst") | Some("zstd") => Ok(ArchiveFormat::Zst),
-        _ => Err(ArchiveError::UnsupportedFormat(path.display().to_string())),
-    }
+    Err(ArchiveError::UnsupportedFormat(path.display().to_string()))
 }
 
 fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, ArchiveError> {
@@ -84,9 +100,9 @@ fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, ArchiveError> {
 
     // GZIP stream: distinguish .tar.gz from single-file .gz without reopening the file
     if bytes.starts_with(&[0x1F, 0x8B]) {
-        let lower = file_name_lower(path);
-        if lower.ends_with(".tar.gz")
-            || lower.ends_with(".tgz")
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if ends_with_ignore_ascii_case(name, ".tar.gz")
+            || ends_with_ignore_ascii_case(name, ".tgz")
             || (file.seek(SeekFrom::Start(0)).is_ok()
                 && stream_has_tar_header(&mut flate2::read::GzDecoder::new(&mut file)))
         {
@@ -97,10 +113,10 @@ fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, ArchiveError> {
 
     // Zstandard frame: distinguish .tar.zst from single-file .zst without reopening the file
     if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        let lower = file_name_lower(path);
-        if lower.ends_with(".tar.zst")
-            || lower.ends_with(".tzst")
-            || lower.ends_with(".tar.zstd")
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        if ends_with_ignore_ascii_case(name, ".tar.zst")
+            || ends_with_ignore_ascii_case(name, ".tzst")
+            || ends_with_ignore_ascii_case(name, ".tar.zstd")
             || (file.seek(SeekFrom::Start(0)).is_ok()
                 && zstd::stream::read::Decoder::new(&mut file)
                     .ok()
@@ -117,13 +133,6 @@ fn detect_by_magic(path: &Path) -> Result<Option<ArchiveFormat>, ArchiveError> {
     }
 
     Ok(None)
-}
-
-fn file_name_lower(path: &Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
 }
 
 fn stream_has_tar_header<R: Read>(reader: &mut R) -> bool {
@@ -175,7 +184,6 @@ pub fn archive_stem(path: &Path) -> String {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("archive");
-    let lower = name.to_ascii_lowercase();
     for suffix in [
         ".tar.zstd",
         ".tar.zst",
@@ -190,7 +198,7 @@ pub fn archive_stem(path: &Path) -> String {
         ".zst",
         ".gz",
     ] {
-        if lower.ends_with(suffix) && name.len() > suffix.len() {
+        if ends_with_ignore_ascii_case(name, suffix) && name.len() > suffix.len() {
             return name[..name.len() - suffix.len()].to_owned();
         }
     }
@@ -198,4 +206,29 @@ pub fn archive_stem(path: &Path) -> String {
         .and_then(|s| s.to_str())
         .unwrap_or("archive")
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_extensions_case_insensitively() {
+        assert_eq!(detect_by_extension(Path::new("a.ZIP")).unwrap(), ArchiveFormat::Zip);
+        assert_eq!(detect_by_extension(Path::new("a.7Z")).unwrap(), ArchiveFormat::SevenZ);
+        assert_eq!(detect_by_extension(Path::new("a.Rar")).unwrap(), ArchiveFormat::Rar);
+        assert_eq!(detect_by_extension(Path::new("a.TAR")).unwrap(), ArchiveFormat::Tar);
+        assert_eq!(detect_by_extension(Path::new("a.tar.GZ")).unwrap(), ArchiveFormat::TarGz);
+        assert_eq!(detect_by_extension(Path::new("a.TGZ")).unwrap(), ArchiveFormat::TarGz);
+        assert_eq!(detect_by_extension(Path::new("a.tar.ZST")).unwrap(), ArchiveFormat::TarZst);
+        assert_eq!(detect_by_extension(Path::new("a.TAR.ZSTD")).unwrap(), ArchiveFormat::TarZst);
+        assert_eq!(detect_by_extension(Path::new("a.TZST")).unwrap(), ArchiveFormat::TarZst);
+        assert_eq!(detect_by_extension(Path::new("a.gz")).unwrap(), ArchiveFormat::Gz);
+        assert_eq!(detect_by_extension(Path::new("a.ZST")).unwrap(), ArchiveFormat::Zst);
+        assert_eq!(detect_by_extension(Path::new("a.zstd")).unwrap(), ArchiveFormat::Zst);
+        assert!(detect_by_extension(Path::new("plain.txt")).is_err());
+        assert!(detect_by_extension(Path::new(".zip")).is_err());
+        assert_eq!(archive_stem(Path::new("backup.TAR.ZST")), "backup");
+        assert_eq!(archive_stem(Path::new("архив.TAR.GZ")), "архив");
+    }
 }

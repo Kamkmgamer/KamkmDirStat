@@ -15,6 +15,7 @@
 //! picture is cut into squares, and only the squares on the circle's edge change from frame to
 //! frame, and the ring is drawn as short straight lines, each in the few tiles it crosses.
 
+use crate::settings::Renderer;
 use crate::ui::state::AppState;
 use rune::{Color, CaptureError, Cx, El, FramePixels, Pixels, Shape, Tx, canvas, el};
 use std::cell::Cell;
@@ -68,8 +69,8 @@ struct Run {
     eased: f32,
 }
 
-/// The picture of the old look: cut into squares, or whole when the screen's scale would put
-/// the squares' edges between pixels.
+/// The picture of the old look: whole on the GPU (or when the screen's scale would put the
+/// squares' edges between pixels), and cut into squares on the CPU renderer.
 enum Old {
     Whole(Pixels),
     Squares(Vec<Square>),
@@ -249,9 +250,13 @@ fn captured(s: &mut AppState, id: u64, shot: Result<FramePixels, CaptureError>, 
         return;
     }
     let origin = p.origin.unwrap_or([size.0 / 2.0, size.1 / 2.0]);
-    let old = match squares(shot.width, shot.height, shot.scale, &shot.rgba) {
-        Some(squares) => Old::Squares(squares),
-        None => Old::Whole(Pixels::from_shared(shot.width, shot.height, shot.rgba)),
+    let old = if s.preferences.running_renderer == Renderer::Cpu {
+        match squares(shot.width, shot.height, shot.scale, &shot.rgba) {
+            Some(squares) => Old::Squares(squares),
+            None => Old::Whole(Pixels::from_shared(shot.width, shot.height, shot.rgba)),
+        }
+    } else {
+        Old::Whole(Pixels::from_shared(shot.width, shot.height, shot.rgba))
     };
     s.reveal.run = Some(Run {
         origin,
@@ -556,5 +561,28 @@ mod tests {
         captured(&mut s, id, shot(200, 100), &mut tx);
         assert_eq!(s.settings.theme, "mono");
         assert!(s.reveal.run.is_some());
+    }
+
+    #[test]
+    fn gpu_renderer_keeps_whole_frame_while_cpu_splits_into_squares() {
+        let mut tx = Tx::default();
+        for renderer in [Renderer::Gpu, Renderer::Auto] {
+            let mut s = AppState::default();
+            s.preferences.running_renderer = renderer;
+            s.reveal.enabled = true;
+            s.reveal.window.set((200.0, 100.0));
+            change(&mut s, &mut tx, |s| s.settings.theme = "ocean".into());
+            let id = s.reveal.seq;
+            captured(&mut s, id, shot(200, 100), &mut tx);
+            assert!(matches!(s.reveal.run.as_ref().map(|r| &r.old), Some(Old::Whole(_))));
+        }
+        let mut s = AppState::default();
+        s.preferences.running_renderer = Renderer::Cpu;
+        s.reveal.enabled = true;
+        s.reveal.window.set((200.0, 100.0));
+        change(&mut s, &mut tx, |s| s.settings.theme = "ocean".into());
+        let id = s.reveal.seq;
+        captured(&mut s, id, shot(200, 100), &mut tx);
+        assert!(matches!(s.reveal.run.as_ref().map(|r| &r.old), Some(Old::Squares(sq)) if !sq.is_empty()));
     }
 }

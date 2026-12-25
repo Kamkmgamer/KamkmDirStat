@@ -1006,7 +1006,6 @@ pub(super) fn dialog_view(s: &AppState, p: Palette) -> Option<El> {
             for (tid, label, hex) in shelf::TAGS {
                 let active = current.as_deref() == Some(tid);
                 let color = theme::hex_color(hex);
-                let target_paths = paths.clone();
                 swatches = swatches.child(
                     row()
                         .key(format!("tag-pick-{tid}"))
@@ -1022,14 +1021,16 @@ pub(super) fn dialog_view(s: &AppState, p: Palette) -> Option<El> {
                         .border(if active { 2.0 } else { 1.0 }, if active { color } else { p.border })
                         .hover(p.hover)
                         .on_press(move |s: &mut AppState| {
-                            shelf::set_tag(s, &target_paths, Some(tid));
-                            s.explorer.tools.dialog = None;
+                            if let Some(ToolDialog::TagPicker { paths, .. }) =
+                                s.explorer.tools.dialog.take()
+                            {
+                                shelf::set_tag(s, &paths, Some(tid));
+                            }
                         })
                         .child(el().size(10.0, 10.0).radius(5.0).fill(color))
                         .child(text(label).font(fs_medium(12.5)).color(p.text)),
                 );
             }
-            let clear_paths = paths.clone();
             let content = col()
                 .w_full()
                 .padding(18.0)
@@ -1064,9 +1065,12 @@ pub(super) fn dialog_view(s: &AppState, p: Palette) -> Option<El> {
                 .py(12.0)
                 .justify_between()
                 .fill(p.surface)
-                .child(secondary_btn("tag-clear", "Clear tag", true, p, move |s| {
-                    shelf::set_tag(s, &clear_paths, None);
-                    s.explorer.tools.dialog = None;
+                .child(secondary_btn("tag-clear", "Clear tag", true, p, |s| {
+                    if let Some(ToolDialog::TagPicker { paths, .. }) =
+                        s.explorer.tools.dialog.take()
+                    {
+                        shelf::set_tag(s, &paths, None);
+                    }
                 }))
                 .child(secondary_btn("tag-cancel", "Cancel", true, p, close));
             Some(modal_shell(

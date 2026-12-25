@@ -12,10 +12,12 @@
 #![allow(dead_code)]
 
 use crate::backend::cleanup::{
-    CleanupEnv, REMOTE_REFUSED, RemovedNode, check_removable, check_removable_path, clean_path, exists_no_follow,
-    remove_tree, scan_roots,
+    CleanupEnv, REMOTE_REFUSED, RemovedNode, check_removable_path_cached, clean_path,
+    exists_no_follow, platform, remove_tree, scan_roots,
 };
 use crate::backend::tree::ScanTree;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -57,20 +59,30 @@ pub fn prepare_delete(tree: &ScanTree, ids: &[usize]) -> Result<DeleteJob, Strin
     if ids.is_empty() {
         return Err("Choose a file or folder inside the scan to delete.".into());
     }
+    let roots = scan_roots(tree);
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::with_capacity(ids.len());
     for &id in ids {
-        check_removable(tree, id)?;
-        let n = &tree.nodes[id];
+        if id >= tree.len() || tree.deleted(id) {
+            return Err("That item is not in the scan results.".into());
+        }
+        let raw_path = tree.path_of(id);
+        if raw_path.is_empty() {
+            return Err("Choose a file or folder inside the scan to delete.".into());
+        }
+        let path = clean_path(&raw_path);
+        check_removable_path_cached(&roots, &path, Some(&mut verified_dirs))?;
+        let is_dir = tree.is_dir(id);
         items.push(DeleteItem {
             node_id: Some(id),
-            name: n.name.clone(),
-            path: clean_path(&tree.path_of(id)),
-            size: n.size,
-            files: if n.is_dir { n.files } else { 1 },
-            is_dir: n.is_dir,
+            name: tree.name(id).to_string(),
+            path,
+            size: tree.size(id),
+            files: if is_dir { tree.files(id) } else { 1 },
+            is_dir,
         });
     }
-    Ok(DeleteJob { roots: scan_roots(tree), items })
+    Ok(DeleteJob { roots, items })
 }
 
 /// Progress of [`delete`], shared with the UI thread.
@@ -130,6 +142,89 @@ pub fn delete_with(job: &DeleteJob, permanent: bool, progress: &DeleteProgress, 
     progress.total_bytes.store(job.total(), Ordering::Relaxed);
     let mut out = DeleteOutcome::default();
     let never = AtomicBool::new(false);
+    let mut verified_dirs: HashSet<PathBuf> = HashSet::new();
+
+    // When moving many items to the real Recycle Bin / Trash, batch into chunks of 128 so
+    // Windows (`SHFileOperationW`), Linux (`gio trash`), and macOS (Finder) execute one
+    // transaction per chunk instead of spawning a shell transaction / subprocess per file.
+    if !permanent && env.is_system_trash() && job.items.len() > 1 {
+        const TRASH_BATCH: usize = 128;
+        for chunk in job.items.chunks(TRASH_BATCH) {
+            if progress.is_cancelled() {
+                out.cancelled = true;
+                break;
+            }
+            if let Ok(mut c) = progress.current.lock() {
+                *c = chunk[0].name.clone();
+            }
+            let mut valid: Vec<&DeleteItem> = Vec::with_capacity(chunk.len());
+            for it in chunk {
+                match check_removable_path_cached(&job.roots, &it.path, Some(&mut verified_dirs)) {
+                    Ok(()) => valid.push(it),
+                    Err(e) => {
+                        if !exists_no_follow(&it.path) {
+                            if let Some(id) = it.node_id {
+                                out.removed.push(RemovedNode { node_id: id, path: it.path.clone() });
+                            }
+                            out.deleted.push(it.path.clone());
+                        } else {
+                            out.errors.push(e);
+                        }
+                        progress.done_items.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            if valid.is_empty() {
+                continue;
+            }
+            let batch_paths: Vec<&str> = valid.iter().map(|it| it.path.as_str()).collect();
+            let batch_ok = platform::move_many_to_trash(&batch_paths).is_ok();
+            for it in valid {
+                if !exists_no_follow(&it.path) {
+                    if let Some(id) = it.node_id {
+                        out.removed.push(RemovedNode { node_id: id, path: it.path.clone() });
+                    }
+                    out.deleted.push(it.path.clone());
+                    out.freed += it.size;
+                    progress.freed.fetch_add(it.size, Ordering::Relaxed);
+                    progress.done_items.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                if batch_ok {
+                    out.errors.push(format!("It is still there after moving it to the {}.", bin_name()));
+                    progress.done_items.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                // Batch failed: fall back to per-item trash so remaining valid items succeed and
+                // each failing item gets its exact error message.
+                let res = match (env.trash)(&it.path) {
+                    Ok(()) if exists_no_follow(&it.path) => {
+                        Err(format!("It is still there after moving it to the {}.", bin_name()))
+                    }
+                    Ok(()) => Ok(it.size),
+                    Err(e) => Err(e),
+                };
+                if !exists_no_follow(&it.path) {
+                    if let Some(id) = it.node_id {
+                        out.removed.push(RemovedNode { node_id: id, path: it.path.clone() });
+                    }
+                    out.deleted.push(it.path.clone());
+                    let freed = *res.as_ref().unwrap_or(&0);
+                    out.freed += freed;
+                    progress.freed.fetch_add(freed, Ordering::Relaxed);
+                } else if let Err(e) = res {
+                    out.errors.push(e);
+                }
+                progress.done_items.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if let Ok(mut c) = progress.current.lock() {
+            c.clear();
+        }
+        progress.finished.store(true, Ordering::Relaxed);
+        return out;
+    }
+
     for it in &job.items {
         if progress.is_cancelled() {
             out.cancelled = true;
@@ -139,7 +234,7 @@ pub fn delete_with(job: &DeleteJob, permanent: bool, progress: &DeleteProgress, 
             *c = it.name.clone();
         }
         // The disk may have changed since the item was checked.
-        let mut res = check_removable_path(&job.roots, &it.path).map(|_| 0u64);
+        let mut res = check_removable_path_cached(&job.roots, &it.path, Some(&mut verified_dirs)).map(|_| 0u64);
         if res.is_ok() {
             res = if permanent {
                 let (freed, r) = remove_tree(&it.path, it.size, &never, env.detach);

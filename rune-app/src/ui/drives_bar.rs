@@ -117,7 +117,6 @@ pub fn hit_row(stw: &StorageWs, i: usize, h: &Hit, p: Palette) -> El {
         .on_press(move |s: &mut AppState| ds::reveal(s, i));
     let size = if h.dir { String::new() } else { format_bytes(h.size.max(0) as u64) };
     row()
-        .key(crate::ui::storage_state::hit_key(i))
         .role("row")
         .label(h.name.clone())
         .w_full()

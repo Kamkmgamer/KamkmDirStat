@@ -17,9 +17,11 @@ use crate::ui::storage_state::{self as st, FindScope, ItemRef, SortKey, StorageW
 use crate::ui::treemap::{LeafKind, RenderedTreemap, file_color, rgb_color};
 use crate::ui::{drives_bar, drives_state, fs, fs_medium};
 use rune::{
-    Align, Color, Cursor, El, Phase, PointerButton, PointerEvent, PointerPress, ScrollSpec, TextStyle, Tx, col,
-    el, row, text, text_input,
+    Align, Color, Cursor, El, GrowthSpec, Phase, PointerButton, PointerEvent, PointerPress,
+    ScrollSpec, TextStyle, Tx, col, el, row, text, text_input,
 };
+use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 
 mod duplicates;
 pub(super) mod insights;
@@ -400,10 +402,63 @@ fn folder_listing(s: &AppState, p: Palette) -> El {
         .child(th("th-files", "Files", Some(C_FILES - 24.0), arrow(SortKey::Files), p).on_press(|s: &mut AppState| st::sort_by(s, SortKey::Files)));
 
     let total = v.size.max(0) as u64;
-    let tm = stw.treemap.as_ref();
+    let count = if stw.sorted_order.len() == v.entries.len() {
+        stw.sorted_order.len()
+    } else {
+        v.entries.len()
+    };
+    let mut ver_hash = std::collections::hash_map::DefaultHasher::new();
+    (
+        s.machine_tab as u8,
+        stw.view_id,
+        stw.sorted_rev,
+        stw.sort_key as u8,
+        stw.sort_desc,
+        stw.selected.as_deref(),
+        stw.flash.as_deref(),
+        stw.treemap.as_ref().map(|t| t.dark),
+        p.cache_key(),
+    )
+        .hash(&mut ver_hash);
+    let version = ver_hash.finish();
+
     let mut rows = col().w_full();
-    for entry in stw.sorted_entries() {
-        rows = rows.child(entry_row(stw, &entry, total, tm, p)).child(rule(p));
+    if count > 0 {
+        rows = rows.child(
+            col()
+                .w_full()
+                .growth(GrowthSpec::default())
+                .virtual_rows_version(version)
+                .virtual_overscan(0.5, 0.2)
+                .virtual_rows(
+                    count,
+                    ROW_H,
+                    |s: &AppState, i| {
+                        let stw = sw(s);
+                        let Some(v) = &stw.view else {
+                            return Cow::Borrowed("");
+                        };
+                        let idx = stw.sorted_order.get(i).copied().unwrap_or(i);
+                        match v.entries.get(idx) {
+                            Some(e) => Cow::Owned(st::row_key(&e.name)),
+                            None => Cow::Borrowed(""),
+                        }
+                    },
+                    move |s: &AppState, i| {
+                        let stw = sw(s);
+                        let Some(v) = &stw.view else { return el() };
+                        let idx = stw.sorted_order.get(i).copied().unwrap_or(i);
+                        let Some(entry) = v.entries.get(idx) else { return el() };
+                        let p = s.current_palette();
+                        let total = v.size.max(0) as u64;
+                        col()
+                            .w_full()
+                            .h(ROW_H)
+                            .child(entry_row(stw, entry, total, stw.treemap.as_ref(), p))
+                            .child(rule(p))
+                    },
+                ),
+        );
     }
     if v.more_count > 0 {
         rows = rows.child(more_row(
@@ -466,7 +521,6 @@ fn entry_row(stw: &StorageWs, entry: &Entry, total: u64, tm: Option<&RenderedTre
     let menu_item = item.clone();
     let open_item = item.clone();
     row()
-        .key(st::row_key(&entry.name))
         .role("row")
         .label(entry.name.clone())
         .w_full()
@@ -728,15 +782,50 @@ fn search_panel(s: &AppState, p: Palette) -> El {
         .child(th("th-hit-size", "Size", Some(C_SIZE), sort_mark("size"), p).on_press(|s: &mut AppState| st::set_find_sort(s, "size")))
         .child(el().w(C_ACT));
 
-    let tm = stw.treemap.as_ref();
     let mut list = col().w_full();
     if let Some(r) = &stw.search {
-        let drives = r.scope == FindScope::Drives;
-        for (i, h) in r.result.hits.iter().enumerate() {
-            let row = if drives { drives_bar::hit_row(stw, i, h, p) } else { hit_row(stw, i, h, tm, p) };
-            list = list.child(row).child(rule(p));
-        }
         let shown = r.result.hits.len();
+        if shown > 0 {
+            let mut ver_hash = std::collections::hash_map::DefaultHasher::new();
+            (
+                s.machine_tab as u8,
+                r.scope == FindScope::Drives,
+                r.result.total,
+                r.result.total_size,
+                shown,
+                r.text.as_str(),
+                r.result.hits.first().map(|h| (h.name.as_str(), h.size, h.parent)),
+                stw.search_selected,
+                stw.treemap.as_ref().map(|t| t.dark),
+                p.cache_key(),
+            )
+                .hash(&mut ver_hash);
+            let version = ver_hash.finish();
+            list = list.child(
+                col()
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows_version(version)
+                    .virtual_overscan(0.5, 0.2)
+                    .virtual_rows(
+                        shown,
+                        ROW_H,
+                        |_: &AppState, i| Cow::Owned(st::hit_key(i)),
+                        |s: &AppState, i| {
+                            let stw = sw(s);
+                            let Some(r) = &stw.search else { return el() };
+                            let Some(h) = r.result.hits.get(i) else { return el() };
+                            let p = s.current_palette();
+                            let row = if r.scope == FindScope::Drives {
+                                drives_bar::hit_row(stw, i, h, p)
+                            } else {
+                                hit_row(stw, i, h, stw.treemap.as_ref(), p)
+                            };
+                            col().w_full().h(ROW_H).child(row).child(rule(p))
+                        },
+                    ),
+            );
+        }
         if r.result.total > shown {
             list = list.child(more_row(
                 format!("{} more not shown. Type more of the name to narrow the list.", format_count(r.result.total - shown)),
@@ -780,7 +869,6 @@ fn hit_row(stw: &StorageWs, i: usize, h: &Hit, tm: Option<&RenderedTreemap>, p: 
             st::flush_scroll(s, tx);
         });
     row()
-        .key(st::hit_key(i))
         .role("row")
         .label(h.name.clone())
         .w_full()
@@ -1217,7 +1305,7 @@ fn map_body(stw: &StorageWs, p: Palette) -> El {
             let w = sw_mut(s);
             if w.map_size != size {
                 w.map_size = size;
-                st::rerender_maps(s);
+                st::rerender_active_map(s);
             }
         })
         .on_pointer_move_local(|s: &mut AppState, ev: PointerEvent, _| {
@@ -1264,30 +1352,55 @@ fn map_body(stw: &StorageWs, p: Palette) -> El {
         });
 
     let Some(tm) = &stw.treemap else { return canvas_box };
-    canvas_box = canvas_box.child(el().w_full().h_full().pixels(&tm.pixels));
-    if tm.leaves.is_empty() {
-        canvas_box = canvas_box.child(
-            el().w_full().h_full().absolute(0.0, 0.0).center().child(text("Nothing to draw in this folder.").font(fs(12.5)).color(p.text_muted)),
-        );
-    }
+    // Memoize the treemap bitmap and up to 80 label elements so pointer moves only
+    // rebuild the lightweight hover border and tooltip.
+    let base = rune::memo(
+        "treemap-base",
+        (tm.width, tm.height, tm.dark, tm.revision, p.cache_key()),
+        || {
+            let mut layer = el().w_full().h_full().child(el().w_full().h_full().pixels(&tm.pixels));
+            if tm.leaves.is_empty() {
+                layer = layer.child(
+                    el().w_full().h_full().absolute(0.0, 0.0).center().child(
+                        text("Nothing to draw in this folder.")
+                            .font(fs(12.5))
+                            .color(p.text_muted),
+                    ),
+                );
+            }
 
-    let band_text = if tm.dark { Color { r: 0.82, g: 0.83, b: 0.85, a: 1.0 } } else { Color { r: 0.012, g: 0.013, b: 0.015, a: 1.0 } };
-    let shadow = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.62 };
-    for (i, l) in tm.labels.iter().take(80).enumerate() {
-        let w = l.w.max(20.0);
-        if l.is_file {
-            canvas_box = canvas_box.child(text(l.text.clone()).font(fs(11.0)).color(shadow).w(w).truncate().absolute(l.x + 1.0, l.y + 1.0));
-        }
-        canvas_box = canvas_box.child(
-            text(l.text.clone())
-                .key(format!("tml-{i}"))
-                .font(fs(11.0))
-                .color(if l.is_file { Color::WHITE } else { band_text })
-                .w(w)
-                .truncate()
-                .absolute(l.x, l.y),
-        );
-    }
+            let band_text = if tm.dark {
+                Color { r: 0.82, g: 0.83, b: 0.85, a: 1.0 }
+            } else {
+                Color { r: 0.012, g: 0.013, b: 0.015, a: 1.0 }
+            };
+            let shadow = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.62 };
+            for (i, l) in tm.labels.iter().take(80).enumerate() {
+                let w = l.w.max(20.0);
+                if l.is_file {
+                    layer = layer.child(
+                        text(l.text.clone())
+                            .font(fs(11.0))
+                            .color(shadow)
+                            .w(w)
+                            .truncate()
+                            .absolute(l.x + 1.0, l.y + 1.0),
+                    );
+                }
+                layer = layer.child(
+                    text(l.text.clone())
+                        .key(format!("tml-{i}"))
+                        .font(fs(11.0))
+                        .color(if l.is_file { Color::WHITE } else { band_text })
+                        .w(w)
+                        .truncate()
+                        .absolute(l.x, l.y),
+                );
+            }
+            layer
+        },
+    );
+    canvas_box = canvas_box.child(base);
 
     // The outline: the block under the pointer, or the block of the hovered list row.
     let outline = stw
