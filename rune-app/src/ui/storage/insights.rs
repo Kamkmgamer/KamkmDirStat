@@ -75,6 +75,46 @@ impl State {
     }
 }
 
+/// Updates the in-memory exact-duplicates list after one copy was moved to trash so the user
+/// can keep cleaning up remaining duplicates without re-hashing the whole scan.
+pub(in crate::ui) fn remove_trashed_duplicate(s: &mut AppState, path: &str) {
+    let state = &mut s.local.storage.insights;
+    let Some(result) = state.duplicates.as_mut() else {
+        return;
+    };
+    let mut removed_group_idx: Option<usize> = None;
+    for (idx, group) in result.groups.iter_mut().enumerate() {
+        let before = group.copies.len();
+        group.copies.retain(|copy| copy.path != path);
+        if group.copies.len() != before {
+            if group.copies.len() < 2 {
+                removed_group_idx = Some(idx);
+            } else {
+                let single = group.copies.iter().filter(|copy| copy.links == 1).count();
+                group.recoverable = group
+                    .bytes
+                    .saturating_mul(single.min(group.copies.len() - 1) as u64);
+            }
+            break;
+        }
+    }
+    if let Some(idx) = removed_group_idx {
+        result.groups.remove(idx);
+        if let Some(open_idx) = state.group {
+            if open_idx == idx {
+                state.group = None;
+                state.page = 0;
+            } else if open_idx > idx {
+                state.group = Some(open_idx - 1);
+            }
+        }
+    }
+    result.recoverable = result
+        .groups
+        .iter()
+        .fold(0u64, |acc, g| acc.saturating_add(g.recoverable));
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         if let Some(cancel) = self.preparing.take() {
@@ -524,7 +564,7 @@ fn timeline(state: &State, current: &Snapshot, p: Palette) -> El {
     content
 }
 
-fn duplicate_groups(state: &State, current: &Snapshot, p: Palette) -> El {
+fn duplicate_groups(state: &State, current: &Snapshot, can_trash: bool, p: Palette) -> El {
     let mut content = col().grow(1.0).min_h(0.0);
     if state.cancel.is_none() {
         let label = if state.duplicates.is_some() {
@@ -602,6 +642,9 @@ fn duplicate_groups(state: &State, current: &Snapshot, p: Palette) -> El {
         {
             let reveal_path = copy.path.clone();
             let copy_path = copy.path.clone();
+            let trash_path = copy.path.clone();
+            let copy_bytes = group.bytes;
+            let allow_trash = can_trash && group.copies.len() > 1;
             let mut line = row().w_full().h(38.0).px(12.0).gap(8.0).center_y().child(
                 text(copy.path.clone())
                     .grow(1.0)
@@ -618,20 +661,27 @@ fn duplicate_groups(state: &State, current: &Snapshot, p: Palette) -> El {
                         .color(p.text_muted),
                 );
             }
-            rows = rows
+            line = line
                 .child(
-                    line.child(
-                        btn_sm(&format!("dup-copy-{index}"), None, "Copy path", false, p)
-                            .on_press_tx(move |_: &mut AppState, tx: &mut Tx| {
-                                tx.copy(copy_path.clone())
-                            }),
-                    )
-                    .child(
-                        btn_sm(&format!("dup-reveal-{index}"), None, "Reveal", false, p)
-                            .on_press(move |s: &mut AppState| reveal(s, reveal_path.clone())),
-                    ),
+                    btn_sm(&format!("dup-copy-{index}"), None, "Copy path", false, p)
+                        .on_press_tx(move |_: &mut AppState, tx: &mut Tx| {
+                            tx.copy(copy_path.clone())
+                        }),
                 )
-                .child(rule(p));
+                .child(
+                    btn_sm(&format!("dup-reveal-{index}"), None, "Reveal", false, p)
+                        .on_press(move |s: &mut AppState| reveal(s, reveal_path.clone())),
+                );
+            if allow_trash {
+                line = line.child(
+                    btn_sm(&format!("dup-trash-{index}"), None, "Trash", false, p)
+                        .help("Move this duplicate copy to trash (keeps other copies)")
+                        .on_press(move |s: &mut AppState| {
+                            st::ask_trash_duplicate(s, trash_path.clone(), copy_bytes);
+                        }),
+                );
+            }
+            rows = rows.child(line).child(rule(p));
         }
     } else {
         total = result.groups.len();
@@ -752,9 +802,10 @@ pub(super) fn view(s: &AppState, p: Palette) -> El {
         ));
     }
     if let Some(current) = &state.current {
+        let can_trash = !sw(s).meta.demo && !s.storage_ui.deleting;
         body = body.child(match state.mode {
             Mode::Timeline => timeline(state, current, p),
-            Mode::Duplicates => duplicate_groups(state, current, p),
+            Mode::Duplicates => duplicate_groups(state, current, can_trash, p),
         });
     }
     body

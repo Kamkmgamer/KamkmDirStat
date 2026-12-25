@@ -1,4 +1,5 @@
 use super::snapshots::{Reader, Snapshot, cancelled};
+use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -202,48 +203,73 @@ pub(super) fn find(snapshot: &Snapshot, cancel: &AtomicBool) -> io::Result<Dupli
         }
     }
     sizes.retain(|_, repeated| *repeated);
-    let mut fingerprints = HashMap::<_, Vec<Candidate>>::new();
-    let mut seen = HashSet::new();
-    let (mut left, mut right) = (vec![0; BUFFER], vec![0; BUFFER]);
+    let mut sample_inputs = Vec::new();
     let mut input = Reader::open(&snapshot.path)?;
     while let Some(entry) = input.next()? {
         cancelled(cancel)?;
-        if !sizes.contains_key(&entry.bytes) {
-            continue;
+        if sizes.contains_key(&entry.bytes) {
+            sample_inputs.push((entry.path, entry.bytes));
         }
-        match sample(&entry.path, entry.bytes, &mut left) {
+    }
+    drop(sizes);
+
+    // Parallel head+tail sampling; IndexedParallelIterator::collect preserves exact snapshot
+    // order so hard-link deduplication (`seen`) remains completely deterministic.
+    let sampled_rows: Vec<(String, u64, io::Result<(Stamp, [u8; 32])>)> = sample_inputs
+        .into_par_iter()
+        .map_init(
+            || vec![0u8; SAMPLE],
+            |buf, (path, bytes)| {
+                let res = cancelled(cancel).and_then(|()| sample(&path, bytes, buf));
+                (path, bytes, res)
+            },
+        )
+        .collect();
+    cancelled(cancel)?;
+
+    let mut fingerprints = HashMap::<_, Vec<Candidate>>::new();
+    let mut seen = HashSet::new();
+    for (path, bytes, res) in sampled_rows {
+        match res {
             Ok((stamp, hash)) if seen.insert(stamp.id) => {
                 fingerprints
-                    .entry((entry.bytes, hash))
+                    .entry((bytes, hash))
                     .or_default()
-                    .push(Candidate {
-                        path: entry.path,
-                        stamp,
-                    });
+                    .push(Candidate { path, stamp });
             }
             Ok(_) => out.aliases += 1,
             Err(_) => out.skipped += 1,
         }
     }
     drop(seen);
-    drop(sizes);
+
+    let (mut left, mut right) = (vec![0; BUFFER], vec![0; BUFFER]);
     for ((bytes, sampled), candidates) in fingerprints {
         cancelled(cancel)?;
         if candidates.len() < 2 {
             continue;
         }
         let mut buckets = HashMap::<_, Vec<Candidate>>::new();
-        for candidate in candidates {
-            let hash = if bytes <= 2 * SAMPLE as u64 {
-                Ok(sampled)
-            } else {
-                fingerprint(&candidate, &mut left, cancel)
-            };
-            match hash {
-                Ok(hash) => buckets.entry(hash).or_default().push(candidate),
-                Err(_) => out.skipped += 1,
-            }
+        if bytes <= 2 * SAMPLE as u64 {
+            buckets.insert(sampled, candidates);
+        } else {
+            let hashed: Vec<(Candidate, io::Result<[u8; 32]>)> = candidates
+                .into_par_iter()
+                .map_init(
+                    || vec![0u8; BUFFER],
+                    |buf, candidate| {
+                        let hash = fingerprint(&candidate, buf, cancel);
+                        (candidate, hash)
+                    },
+                )
+                .collect();
             cancelled(cancel)?;
+            for (candidate, hash) in hashed {
+                match hash {
+                    Ok(hash) => buckets.entry(hash).or_default().push(candidate),
+                    Err(_) => out.skipped += 1,
+                }
+            }
         }
         for mut bucket in buckets.into_values().filter(|items| items.len() > 1) {
             bucket.sort_unstable_by(|a, b| a.path.cmp(&b.path));

@@ -134,6 +134,17 @@ pub struct ExplorerMacro {
     pub view: ExplorerView,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerSession {
+    pub name: String,
+    pub tabs: Vec<String>,
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdatePolicy {
     Off,
@@ -213,6 +224,10 @@ pub struct Settings {
     pub thumbnails: bool,
     #[serde(default)]
     pub explorer_macros: BTreeMap<u8, ExplorerMacro>,
+    #[serde(default)]
+    pub file_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub explorer_sessions: Vec<ExplorerSession>,
     #[serde(default)]
     pub mode: AppearanceMode,
     #[serde(default = "default_theme_id")]
@@ -355,6 +370,8 @@ impl Default for Settings {
             explorer_view: ExplorerView::default(),
             thumbnails: true,
             explorer_macros: BTreeMap::new(),
+            file_tags: BTreeMap::new(),
+            explorer_sessions: Vec::new(),
             mode: AppearanceMode::System,
             theme: default_theme_id(),
             custom_themes: Vec::new(),
@@ -759,6 +776,24 @@ mod tests {
         assert_eq!(s.history_metric, "cpu");
         assert_eq!(s.last_target, "local");
         assert!(s.window.is_none());
+        assert!(s.file_tags.is_empty());
+        assert!(s.explorer_sessions.is_empty());
+    }
+
+    #[test]
+    fn file_tags_and_explorer_sessions_round_trip() {
+        let mut s = Settings::default();
+        s.file_tags.insert("c:\\work\\notes.txt".into(), "blue".into());
+        s.explorer_sessions.push(ExplorerSession {
+            name: "Dev".into(),
+            tabs: vec!["C:\\Projects".into(), "C:\\Docs".into()],
+            active: 1,
+            split: Some("C:\\Exports".into()),
+        });
+        let raw = serde_json::to_vec(&s).unwrap();
+        let restored = parse_settings(&raw).unwrap();
+        assert_eq!(restored.file_tags.get("c:\\work\\notes.txt").map(String::as_str), Some("blue"));
+        assert_eq!(restored.explorer_sessions, s.explorer_sessions);
     }
 
     #[test]

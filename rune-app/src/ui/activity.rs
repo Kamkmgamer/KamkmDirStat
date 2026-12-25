@@ -978,8 +978,9 @@ fn card(s: &AppState, id: &'static str, sample: &Arc<MonitorSample>, priv_: &str
     let dims = (r.w.to_bits(), r.h.to_bits());
     let metadata = hello.map(|h| (h.platform.as_str(), h.cpu_model.as_str()));
     let graph_version = matches!(id, "tile-cpu" | "tile-mem" | "tile-gpu" | "tile-net" | "cpu").then_some(graphs.version);
+    let local = s.machine_tab == MachineTab::Local;
     memo(id, (version, dims, metadata, priv_, graphs.palette, graph_version, hover_version), || {
-        card_content(id, sample, priv_, r, p, hello, graphs, hover)
+        card_content(id, sample, priv_, local, r, p, hello, graphs, hover)
     })
 }
 
@@ -987,6 +988,7 @@ fn card_content(
     id: &'static str,
     sample: &MonitorSample,
     priv_: &str,
+    local: bool,
     r: Rect,
     p: Palette,
     hello: Option<&crate::backend::monitor::MonitorHello>,
@@ -1223,7 +1225,11 @@ fn card_content(
                     );
                 }
             }
-            panel(icons::net(15.0, p.text_faint), "Network interfaces", None, None, body.scroll(ScrollSpec::default()), p)
+            let ports_btn = local.then(|| {
+                small_btn("btn-open-ports".into(), "Ports & connections", true, false, p)
+                    .on_press(crate::ui::ports::open)
+            });
+            panel(icons::net(15.0, p.text_faint), "Network interfaces", None, ports_btn, body.scroll(ScrollSpec::default()), p)
         }
         _ => el(),
     }

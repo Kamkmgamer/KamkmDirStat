@@ -189,7 +189,13 @@ fn toolbar(s: &AppState, p: Palette, width: f32) -> El {
             }
             let mut part = row().gap(6.0).px(5.0).py(2.0).center_y().radius(4.0).min_w(0.0);
             if i == 0 {
-                let ic = if local { icons::drive(16.0, p.text_faint) } else { icons::server(16.0, p.text_faint) };
+                let ic = if stw.meta.archive_path.is_some() {
+                    icons::archive(16.0, p.accent_text)
+                } else if local {
+                    icons::drive(16.0, p.text_faint)
+                } else {
+                    icons::server(16.0, p.text_faint)
+                };
                 part = part.child(ic);
             }
             part = part.child(text(c.name.clone()).font(title_font).color(if last { p.text } else { p.text_muted }).truncate());
@@ -280,6 +286,20 @@ fn toolbar(s: &AppState, p: Palette, width: f32) -> El {
         } else {
             up.on_press(st::go_up)
         });
+        if let Some(arch) = stw.meta.archive_path.clone() {
+            right = right.child(
+                btn_sm(
+                    "btn-open-archive-explorer",
+                    Some(icons::archive(15.0, p.accent_text)),
+                    "Browse archive",
+                    false,
+                    p,
+                )
+                .on_press(move |s: &mut AppState| {
+                    crate::ui::explorer::open_archive(s, arch.clone());
+                }),
+            );
+        }
         if st::clean_available(s) {
             right = right.child(
                 btn_sm("btn-cleanup", Some(icons::broom(15.0, p.text)), "Clean up", stw.clean_on(), p).on_press(|s: &mut AppState| {

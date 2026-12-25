@@ -30,6 +30,12 @@ const ACTIONS: &[Action] = &[
     ("keys", "Customize shortcuts", ""),
     ("updates", "Manage updates", ""),
     ("drives", "Refresh drives", ""),
+    ("ports", "Inspect open ports and connections", ""),
+    ("compare", "Compare folders in split pane", ""),
+    ("compress", "Compress selected Explorer items…", ""),
+    ("insights", "Open Storage Insights (timeline & duplicates)", ""),
+    ("sessions", "Explorer tab sessions", ""),
+    ("shelf", "Toggle Explorer Shelf", ""),
     ("balanced", "Use Balanced profile", ""),
     ("performance", "Use Performance profile", ""),
     ("saver", "Use Power saver profile", ""),
@@ -83,6 +89,24 @@ fn run_action(s: &mut AppState, id: &str) -> bool {
         "history" => s.set_tab(ViewTab::History),
         "events" => s.set_tab(ViewTab::Events),
         "drives" => s.refresh_drives(),
+        "ports" => super::ports::open(s),
+        "compare" => super::explorer::run_folder_compare(s),
+        "compress" => super::explorer::compress_selected(s),
+        "insights" => {
+            s.machine_tab = crate::ui::state::MachineTab::Local;
+            s.set_tab(ViewTab::Storage);
+            if super::storage::insights::available(s) {
+                super::storage::insights::toggle(s);
+            } else {
+                super::storage_state::toast(s, "Scan a drive or folder first to open Storage Insights.");
+            }
+        }
+        "sessions" => super::explorer::open_sessions_dialog(s),
+        "shelf" => {
+            s.machine_tab = crate::ui::state::MachineTab::Local;
+            s.set_tab(ViewTab::Explorer);
+            super::explorer::toggle_shelf(s);
+        }
         "sidebar" => {
             s.settings.sidebar_open = !s.settings.sidebar_open;
             s.save_prefs();
@@ -201,6 +225,7 @@ fn record(s: &mut AppState, id: &str, e: &KeyEvent) {
         "Ctrl+F",
         "Ctrl+Shift+N",
         "Ctrl+Shift+C",
+        "Ctrl+Shift+S",
         "Ctrl+Shift+T",
         "Ctrl+Shift+1",
         "Ctrl+Shift+2",
@@ -232,6 +257,8 @@ pub fn capture(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         || s.storage_ui.confirm.is_some()
         || s.act.confirm.is_some()
         || s.popup_request.is_some()
+        || s.ports.open
+        || super::explorer::dialog_open(s)
         || s.explorer.media_showing()
     {
         return None;

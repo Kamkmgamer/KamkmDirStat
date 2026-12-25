@@ -35,7 +35,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent) -> bool {
 
 /// Whether a dialog is open, which keeps the shortcuts for the views underneath quiet.
 fn dialog_open(s: &AppState) -> bool {
-    s.confirm.is_some() || s.act.confirm.is_some() || s.appearance_open || s.popup_request.is_some()
+    s.confirm.is_some()
+        || s.act.confirm.is_some()
+        || s.appearance_open
+        || s.popup_request.is_some()
+        || s.ports.open
+        || super::explorer::dialog_open(s)
 }
 
 /// Ctrl+1 to Ctrl+5 switch tabs: Storage, Activity, History, Events, Explorer. Ctrl+comma opens
