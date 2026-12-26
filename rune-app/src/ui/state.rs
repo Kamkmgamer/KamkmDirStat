@@ -158,6 +158,7 @@ pub struct AppState {
     pub preferences: super::preferences::Preferences,
     pub commands: super::commands::Commands,
     pub ports: super::ports::PortsDialog,
+    pub terminal: super::terminal::TerminalState,
     pub processes: super::processes::Processes,
     pub fps: super::fps::Fps,
     pub theme_pane: crate::ui::theme_edit::ThemePane,
@@ -175,6 +176,9 @@ pub struct AppState {
     pub drives_ui: crate::ui::drives_state::DrivesUi,
     /// Background mode: the window hidden in the notification area (see `crate::shell`).
     pub shell: crate::shell::ShellState,
+    /// Bumped whenever any non-terminal `ui::poll` hook reports a change, so memoized workspace
+    /// frames during terminal resize drags always refresh live when underlying app data changes.
+    pub(super) workspace_poll_rev: u64,
 }
 
 impl Default for AppState {
@@ -254,6 +258,7 @@ impl AppState {
             preferences: Default::default(),
             commands: Default::default(),
             ports: Default::default(),
+            terminal: Default::default(),
             processes: Default::default(),
             fps: Default::default(),
             theme_pane: Default::default(),
@@ -266,6 +271,7 @@ impl AppState {
             server: Default::default(),
             drives_ui: Default::default(),
             shell: Default::default(),
+            workspace_poll_rev: 0,
         }
     }
 

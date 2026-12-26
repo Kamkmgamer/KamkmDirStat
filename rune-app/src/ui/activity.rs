@@ -767,7 +767,7 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
 
     let mut actions = row().gap(5.0).center_y();
     if ws.monitor_sample.is_some() {
-        actions = actions.child(chart_controls(s, p, content_width < 665.0));
+        actions = actions.child(chart_controls(s, p));
     }
     let elevated_known = hello.map(|h| h.privilege != "none").unwrap_or(s.is_elevated);
     if cfg!(windows) && local && !elevated_known && (hello.is_none() || on_windows(hello)) {
@@ -921,24 +921,17 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
         .child(content.scroll(ScrollSpec::default()).key("act-scroll").grow(1.0).min_h(0.0))
 }
 
-fn chart_controls(s: &AppState, p: Palette, compact: bool) -> El {
+fn chart_controls(s: &AppState, p: Palette) -> El {
     let paused = s.act.paused_graph.as_ref().is_some_and(|(machine, _)| *machine == s.machine_tab);
-    let action = |key, label, icon| {
-        let btn = icon_btn(key, label, icon, p);
-        if compact { btn } else {
-            btn.w_fit().px(10.0).gap(6.0).border(1.0, p.border).fill(p.surface)
-                .child(text(label.to_owned()).font(fs_medium(12.0)).color(p.text))
-        }
-    };
     let pause = if paused { svg_icon("M4 2.5 13 8 4 13.5Z", 15.0, 1.5, p.accent_text) }
         else { icons::pause(15.0, p.text_muted) };
-    row().center_y().gap(6.0)
-        .child(action("chart-pause", if paused { "Resume charts" } else { "Pause charts" }, pause)
+    row().center_y().gap(5.0)
+        .child(icon_btn("chart-pause", if paused { "Resume charts" } else { "Pause charts" }, pause, p)
             .checked(paused)
-            .help(if paused { "Return to the live last minute" } else { "Freeze the last minute of charts. Readings and history stay live." })
+            .help(if paused { "Resume charts — return to the live last minute" } else { "Pause charts — freeze the last minute of charts. Readings and history stay live." })
             .on_press(|s: &mut AppState| s.toggle_activity_charts()))
-        .child(action("chart-history", "History", icons::history(15.0, p.text_muted))
-            .help("Explore recorded readings and change the time range")
+        .child(icon_btn("chart-history", "History", icons::history(15.0, p.text_muted), p)
+            .help("History — explore recorded readings and change the time range")
             .on_press(|s: &mut AppState| s.set_tab(crate::ui::state::ViewTab::History)))
 }
 

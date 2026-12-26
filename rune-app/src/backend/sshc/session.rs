@@ -254,6 +254,54 @@ impl Session {
         })
     }
 
+    /// Opens an interactive PTY shell (`xterm-256color`) on the remote server.
+    pub fn shell_pty(&self, cols: u32, rows: u32) -> Result<SshPtyChannel, String> {
+        rt().block_on(async {
+            let channel = self.open_channel().await?;
+            let (read, write) = channel.split();
+            let shared = Arc::new(ExecShared {
+                state: Mutex::new(ExecState::default()),
+                done: Condvar::new(),
+                cancel: Notify::new(),
+                cancelled: AtomicBool::new(false),
+                writer: write,
+            });
+            let (tx, rx) = mpsc::channel(128);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            rt().spawn(pump(read, shared.clone(), tx, reply_tx));
+            if let Err(e) = shared
+                .writer
+                .request_pty(false, "xterm-256color", cols.max(2), rows.max(1), 0, 0, &[])
+                .await
+            {
+                shared.cancel();
+                return Err(format!("ssh: could not allocate a PTY: {e}"));
+            }
+            if let Err(e) = shared.writer.request_shell(true).await {
+                shared.cancel();
+                return Err(format!("ssh: could not start an interactive shell: {e}"));
+            }
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, reply_rx).await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    shared.cancel();
+                    return Err("ssh: remote shell request was refused".into());
+                }
+                Ok(Err(_)) => return Err("ssh: the server closed the shell session".into()),
+                Err(_) => {
+                    shared.cancel();
+                    return Err("ssh: the server did not start the shell in time".into());
+                }
+            }
+            let guard = Arc::new(ExecGuard(shared.clone(), self.clone()));
+            Ok(SshPtyChannel {
+                stdout: ExecStdout { rx, buf: Bytes::new(), _guard: guard.clone() },
+                shared,
+                _guard: guard,
+            })
+        })
+    }
+
     /// Runs `command` to the end, feeding it `stdin` if given, and returns its output.
     pub fn run(&self, command: &str, stdin: Option<&[u8]>) -> Result<Output, String> {
         let mut ch = self.exec(command)?;
@@ -612,5 +660,65 @@ impl Drop for ExecStdin {
                 let _ = shared.writer.eof().await;
             });
         }
+    }
+}
+
+/// Interactive remote PTY shell backed by an authenticated [`Session`].
+pub struct SshPtyChannel {
+    stdout: ExecStdout,
+    shared: Arc<ExecShared>,
+    _guard: Arc<ExecGuard>,
+}
+
+impl SshPtyChannel {
+    /// Splits off the blocking stdout reader so a background thread can pump output
+    /// while the UI thread writes input and resize requests without contending.
+    pub fn split(self) -> (ExecStdout, SshPtyWriter) {
+        (
+            self.stdout,
+            SshPtyWriter {
+                shared: self.shared,
+                _guard: self._guard,
+            },
+        )
+    }
+}
+
+/// Thread-safe handle for writing bytes, resizing, and closing an [`SshPtyChannel`].
+#[derive(Clone)]
+pub struct SshPtyWriter {
+    shared: Arc<ExecShared>,
+    _guard: Arc<ExecGuard>,
+}
+
+impl SshPtyWriter {
+    pub fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        if self.shared.cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "ssh shell closed"));
+        }
+        let shared = self.shared.clone();
+        let bytes = data.to_vec();
+        rt().spawn(async move {
+            let _ = shared.writer.data(&bytes[..]).await;
+        });
+        Ok(())
+    }
+
+    pub fn resize(&self, cols: u32, rows: u32) {
+        if self.shared.cancelled.load(Ordering::SeqCst) {
+            return;
+        }
+        let shared = self.shared.clone();
+        rt().spawn(async move {
+            let _ = shared.writer.window_change(cols.max(2), rows.max(1), 0, 0).await;
+        });
+    }
+
+    pub fn close(&self) {
+        self.shared.cancel();
+    }
+
+    pub fn exit_code(&self) -> Option<i32> {
+        self.shared.state.lock().ok().and_then(|s| s.status.code.map(|c| c as i32))
     }
 }

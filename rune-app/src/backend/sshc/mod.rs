@@ -39,7 +39,10 @@ mod tests;
 
 pub use config::{endpoint, resolve, resolve_with_config};
 pub use hosttrust::{HostKeyCheck, Trust, trusted_hosts_path};
-pub use session::{ExecCanceller, ExecChannel, ExecStatus, ExecStdin, ExecStdout, Output, Session};
+pub use session::{
+    ExecCanceller, ExecChannel, ExecStatus, ExecStdin, ExecStdout, Output, Session, SshPtyChannel,
+    SshPtyWriter,
+};
 pub use sftp::{FileKind, RemoteEntry, RemoteStat, Sftp};
 
 use std::sync::OnceLock;
