@@ -15,9 +15,9 @@ const VERIFY_BATCH: usize = 16;
 type Identity = (u64, u64);
 
 #[derive(PartialEq, Eq)]
-struct Stamp {
-    id: Identity,
-    links: u64,
+pub(super) struct Stamp {
+    pub(super) id: Identity,
+    pub(super) links: u64,
     bytes: u64,
     #[cfg(windows)]
     modified: u64,
@@ -72,7 +72,7 @@ fn stamp(file: &File) -> io::Result<Stamp> {
     })
 }
 
-fn open(path: &str, bytes: u64) -> io::Result<(File, Stamp)> {
+pub(super) fn open(path: &str, bytes: u64) -> io::Result<(File, Stamp)> {
     if !Path::new(path).is_absolute() {
         return Err(io::Error::other("Invalid snapshot path."));
     }
@@ -97,6 +97,32 @@ fn open(path: &str, bytes: u64) -> io::Result<(File, Stamp)> {
     Ok((file, metadata))
 }
 
+pub(in crate::ui) fn verify_pair(keeper: &str, candidate: &str, bytes: u64) -> io::Result<()> {
+    let (mut a, first) = open(keeper, bytes)?;
+    let (mut b, other) = open(candidate, bytes)?;
+    if first.id == other.id || other.links != 1 {
+        return Err(io::Error::other("Hard-linked copies are protected."));
+    }
+    let mut x = vec![0; BUFFER];
+    let mut y = vec![0; BUFFER];
+    let mut remaining = bytes;
+    while remaining > 0 {
+        let n = remaining.min(BUFFER as u64) as usize;
+        a.read_exact(&mut x[..n])?;
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Err(io::Error::other("The copies no longer match."));
+        }
+        remaining -= n as u64;
+    }
+    unchanged(&a, &first)?;
+    unchanged(&b, &other)?;
+    if open(keeper, bytes)?.1 != first || open(candidate, bytes)?.1 != other {
+        return Err(io::Error::other("A file changed during review."));
+    }
+    Ok(())
+}
+
 fn unchanged(file: &File, previous: &Stamp) -> io::Result<()> {
     if stamp(file)? == *previous {
         Ok(())
@@ -113,6 +139,10 @@ struct Candidate {
 pub(super) struct Copy {
     pub path: String,
     pub links: u64,
+    #[cfg(windows)]
+    pub modified: u64,
+    #[cfg(not(windows))]
+    pub modified: SystemTime,
 }
 
 pub(super) struct Group {
@@ -320,6 +350,7 @@ fn verify_bucket(
                 .map(|candidate| Copy {
                     path: candidate.path,
                     links: candidate.stamp.links,
+                    modified: candidate.stamp.modified,
                 })
                 .collect();
             let single = copies.iter().filter(|copy| copy.links == 1).count();
@@ -531,4 +562,19 @@ mod tests {
         let result = find(&snapshot, &AtomicBool::new(false)).unwrap();
         assert_eq!(result.recoverable, original.len() as u64);
     }
+}
+
+#[test]
+fn rechecks_the_retained_duplicate_before_trash() {
+    let root = tempfile::tempdir().unwrap();
+    let file = |name| root.path().join(name).to_string_lossy().into_owned();
+    let (keep, remove) = (file("keep"), file("remove"));
+    std::fs::write(&keep, "abc").unwrap();
+    std::fs::write(&remove, "abc").unwrap();
+    verify_pair(&keep, &remove, 3).unwrap();
+    assert!(verify_pair(&keep, &keep, 3).is_err());
+    std::fs::write(&keep, "abd").unwrap();
+    assert!(verify_pair(&keep, &remove, 3).is_err());
+    std::fs::remove_file(&keep).unwrap();
+    assert!(verify_pair(&keep, &remove, 3).is_err());
 }

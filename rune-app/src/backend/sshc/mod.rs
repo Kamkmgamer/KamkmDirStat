@@ -61,6 +61,8 @@ pub const CANCELLED: &str = "Cancelled.";
 /// alias in `host` with the real host name.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Connection {
+    /// One SSH-config jump host. Its credentials are resolved independently.
+    pub jump: Option<Box<Connection>>,
     pub host: String,
     /// Empty means 22.
     pub port: String,

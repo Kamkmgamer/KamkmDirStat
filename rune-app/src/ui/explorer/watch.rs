@@ -105,7 +105,7 @@ pub(super) fn poll(s: &mut AppState) {
 }
 
 fn refresh(s: &mut AppState) {
-    let (tag_filter, text_query) = shelf::parse_tag_filter(&s.explorer.query);
+    let (tag_filter, text_query) = shelf::parse_tag_filter(&s.explorer.query, &s.settings.storage_tools.tag_colors);
     let folder_tags = if tag_filter.is_some() {
         shelf::folder_tags(s, s.explorer.path())
     } else {
@@ -125,7 +125,7 @@ fn refresh(s: &mut AppState) {
                 if let Some(want) = &tag_filter {
                     order.retain(|&idx| {
                         match shelf::lookup_folder_tag(&folder_tags, entries[idx].name.as_ref()) {
-                            Some(t) => want == "any" || want == "*" || t == want,
+                            Some(t) => want == "any" || want == "*" || t.eq_ignore_ascii_case(want),
                             None => false,
                         }
                     });

@@ -23,6 +23,8 @@ enum Mode {
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Filter {
+    Folders,
+    Apps,
     #[default]
     Growth,
     Added,
@@ -34,6 +36,8 @@ impl Filter {
     fn rows(self, changes: &snapshots::Comparison) -> &snapshots::Changes {
         match self {
             Self::Growth => &changes.growth,
+            Self::Folders => &changes.folders,
+            Self::Apps => &changes.applications,
             Self::Added => &changes.added,
             Self::Removed => &changes.removed,
             Self::Changed => &changes.changed,
@@ -46,11 +50,12 @@ pub(in crate::ui) struct State {
     pub open: bool,
     pub(in crate::ui) preparing: Option<Arc<AtomicBool>>,
     mode: Mode,
-    current: Option<Snapshot>,
+    pub(super) current: Option<Snapshot>,
     capture_error: Option<String>,
     history: Option<(Vec<Snapshot>, usize)>,
     baseline: usize,
-    comparison: Option<snapshots::Comparison>,
+    pub(super) comparison: Option<snapshots::Comparison>,
+    pub(super) heat: bool,
     filter: Filter,
     duplicates: Option<duplicates::Duplicates>,
     group: Option<usize>,
@@ -403,7 +408,14 @@ fn usage_row(snapshot: &Snapshot, label: String, max: u64, selected: bool, p: Pa
         )
 }
 
-fn timeline(state: &State, current: &Snapshot, p: Palette) -> El {
+fn forecast(old: &snapshots::Header, new: &snapshots::Header, free: u64) -> Option<f64> {
+    let elapsed = new.at.checked_sub(old.at)?;
+    if old.incomplete || new.incomplete || elapsed < 86_400_000 || old.bytes >= new.bytes {
+        return None;
+    }
+    Some((free as f64 / (new.bytes - old.bytes) as f64) * (elapsed as f64 / 86_400_000.))
+}
+fn timeline(s: &AppState, state: &State, current: &Snapshot, p: Palette) -> El {
     let history = state
         .history
         .as_ref()
@@ -463,11 +475,19 @@ fn timeline(state: &State, current: &Snapshot, p: Palette) -> El {
         signed_bytes(delta),
         date(old.header.at)
     );
+    let meta=&s.local.storage.meta;
+    if let [root]=meta.roots.as_slice() && meta.exclusions.is_empty()
+        && let Some(drive)=s.drives.iter().find(|d|d.path==*root && d.total>0)
+        && let Some(days)=forecast(&old.header,&current.header,drive.free) {
+        summary.push_str(&format!(" · About {days:.1} days until full if this growth rate continues"));
+    }
     if old.header.incomplete || current.header.incomplete {
         summary.push_str(" · Unreadable paths may appear added or removed");
     }
-    let mut filters = row().px(12.0).py(6.0).gap(6.0).center_y();
+    let mut filters = row().w_full().flex_wrap().px(12.0).py(6.0).gap(6.0).center_y();
     for (index, (filter, label)) in [
+        (Filter::Folders, "Folders"),
+        (Filter::Apps, "Apps"),
         (Filter::Growth, "Growth"),
         (Filter::Added, "Added"),
         (Filter::Removed, "Removed"),
@@ -492,6 +512,13 @@ fn timeline(state: &State, current: &Snapshot, p: Palette) -> El {
         );
     }
     content = content.child(note(summary, p)).child(filters);
+    if state.filter == Filter::Folders {
+        content =
+            content.child(note("Net folder change including subfolders. Each level includes the changes below it.", p));
+    }
+    if state.filter == Filter::Apps {
+        content = content.child(note("Estimated change by application, based on common installation and data folders.", p));
+    }
     let changes = state.filter.rows(comparison);
     if changes.count == 0 {
         return content.child(note("No files match this filter.", p));
@@ -524,16 +551,17 @@ fn timeline(state: &State, current: &Snapshot, p: Palette) -> El {
                             .help(&change.path),
                     )
                     .child(
-                        text(format!(
+                        text(if matches!(state.filter, Filter::Folders | Filter::Apps) { String::new() } else { format!(
                             "{}  →  {}",
                             size(change.before),
                             size(change.after)
-                        ))
+                        ) })
                         .font(fs(12.0))
                         .color(p.text_muted),
                     )
                     .child(
                         text(signed_bytes(change.delta()))
+                            .fill(if change.delta() > 0 { p.warning_surface } else { p.accent_surface })
                             .w(85.0)
                             .font(fs_medium(12.0))
                             .color(p.text),
@@ -562,6 +590,53 @@ fn timeline(state: &State, current: &Snapshot, p: Palette) -> El {
         content = content.child(paging(state.page, changes.rows.len(), p));
     }
     content
+}
+
+pub(super) fn selected_baseline(state: &State) -> Option<&Snapshot> {
+    state.history.as_ref()?.0.get(state.baseline)
+}
+
+fn review_group(s: &mut AppState, selected: &str, keep: bool) {
+    if s.local.storage.meta.demo || s.local.scanning || s.storage_ui.deleting {
+        return;
+    }
+    let state = &s.local.storage.insights;
+    let Some(group) = state.group.and_then(|i| state.duplicates.as_ref()?.groups.get(i)) else {
+        return;
+    };
+    if !group.copies.iter().any(|c| c.path == selected) {
+        return;
+    }
+    let Some(keeper) = group.copies.iter().find(|c| (c.path == selected) == keep) else {
+        return;
+    };
+    let paths: Vec<_> = group
+        .copies
+        .iter()
+        .filter(|c| c.links == 1 && (c.path != selected) == keep)
+        .map(|c| c.path.clone())
+        .collect();
+    if paths.is_empty() {
+        st::toast(s, "Other copies have multiple hard links and were left alone.");
+        return;
+    }
+    let bytes = group.bytes;
+    let keeper = keeper.path.clone();
+    s.storage_ui.confirm = Some(st::StorageConfirm {
+        title: format!("Move {} duplicate copies to trash?", paths.len()),
+        text: format!(
+            "Keep {keeper}. Each selected copy will be verified against this file again. Multi-link files are skipped."
+        ),
+        detail: format!(
+            "{} · {}{}",
+            format_bytes(bytes.saturating_mul(paths.len() as u64)),
+            paths.iter().take(4).cloned().collect::<Vec<_>>().join("\n"),
+            if paths.len() > 4 { "\n…" } else { "" }
+        ),
+        detail_label: "To trash".into(),
+        ok: "Move to trash".into(),
+        action: st::PendingAction::TrashDuplicates { keeper, paths, bytes },
+    });
 }
 
 fn duplicate_groups(state: &State, current: &Snapshot, can_trash: bool, p: Palette) -> El {
@@ -633,6 +708,23 @@ fn duplicate_groups(state: &State, current: &Snapshot, can_trash: bool, p: Palet
                     .color(p.text),
                 ),
         );
+        if can_trash {
+            let mut choices = files_bar(p);
+            for (label, copy) in [
+                ("Keep newest", group.copies.iter().max_by_key(|copy| copy.modified)),
+                ("Keep oldest", group.copies.iter().min_by_key(|copy| copy.modified)),
+            ] {
+                if let Some(copy) = copy {
+                    let path = copy.path.clone();
+                    choices = choices.child(
+                        btn_sm(label, None, label, false, p)
+                            .help(&copy.path)
+                            .on_press(move |s: &mut AppState| review_group(s, &path, true)),
+                    );
+                }
+            }
+            content = content.child(choices);
+        }
         for (index, copy) in group
             .copies
             .iter()
@@ -643,8 +735,8 @@ fn duplicate_groups(state: &State, current: &Snapshot, can_trash: bool, p: Palet
             let reveal_path = copy.path.clone();
             let copy_path = copy.path.clone();
             let trash_path = copy.path.clone();
-            let copy_bytes = group.bytes;
-            let allow_trash = can_trash && group.copies.len() > 1;
+            let allow_trash = can_trash && group.copies.len() > 1 && copy.links == 1;
+            let keep_path = copy.path.clone();
             let mut line = row().w_full().h(38.0).px(12.0).gap(8.0).center_y().child(
                 text(copy.path.clone())
                     .grow(1.0)
@@ -672,12 +764,19 @@ fn duplicate_groups(state: &State, current: &Snapshot, can_trash: bool, p: Palet
                     btn_sm(&format!("dup-reveal-{index}"), None, "Reveal", false, p)
                         .on_press(move |s: &mut AppState| reveal(s, reveal_path.clone())),
                 );
+            if can_trash && group.copies.len() > 1 {
+                line = line.child(
+                    btn_sm(&format!("dup-keep-{index}"), None, "Keep this", false, p)
+                        .help("Review moving all other single-link copies in this group to trash")
+                        .on_press(move |s: &mut AppState| review_group(s, &keep_path, true)),
+                );
+            }
             if allow_trash {
                 line = line.child(
                     btn_sm(&format!("dup-trash-{index}"), None, "Trash", false, p)
                         .help("Move this duplicate copy to trash (keeps other copies)")
                         .on_press(move |s: &mut AppState| {
-                            st::ask_trash_duplicate(s, trash_path.clone(), copy_bytes);
+                            review_group(s, &trash_path, false);
                         }),
                 );
             }
@@ -804,9 +903,25 @@ pub(super) fn view(s: &AppState, p: Palette) -> El {
     if let Some(current) = &state.current {
         let can_trash = !sw(s).meta.demo && !s.storage_ui.deleting;
         body = body.child(match state.mode {
-            Mode::Timeline => timeline(state, current, p),
+            Mode::Timeline => timeline(s, state, current, p),
             Mode::Duplicates => duplicate_groups(state, current, can_trash, p),
         });
     }
     body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn forecasts_only_complete_intervals_of_at_least_a_day() {
+        let hdr = |at, bytes| snapshots::Header { at, bytes, files: 1, incomplete: false };
+        let old = hdr(0, 100);
+        let mut new = hdr(86400000, 110);
+        assert_eq!(forecast(&old, &new, 50), Some(5.));
+        assert!(forecast(&old, &hdr(1, 120), 50).is_none());
+        assert!(forecast(&old, &hdr(86400000, 100), 50).is_none());
+        new.incomplete = true;
+        assert!(forecast(&old, &new, 50).is_none());
+    }
 }

@@ -226,13 +226,27 @@ pub(super) fn select_differences(s: &mut AppState) {
 /// Copies every item that exists only in the source pane (`CompareStatus::OnlyHere`)
 /// into the opposite pane through the standard undoable transfer queue.
 pub(super) fn sync_missing(s: &mut AppState, to_right: bool) {
+    if let Some((paths, destination)) = missing_items(s, to_right) {
+        transfers::enqueue(s, paths, destination, false, None);
+    }
+}
+
+fn sync_both(s: &mut AppState) {
+    // The first completed batch invalidates the comparison. Capture both lists up front.
+    let batches = [missing_items(s, true), missing_items(s, false)];
+    for (paths, destination) in batches.into_iter().flatten() {
+        transfers::enqueue(s, paths, destination, false, None);
+    }
+}
+
+fn missing_items(s: &AppState, to_right: bool) -> Option<(Vec<PathBuf>, PathBuf)> {
     let b = &s.explorer;
     let pane = &b.pane;
     let (Some(right_dir), Some(cmp)) = (pane.path.as_ref(), pane.compare.as_ref()) else {
-        return;
+        return None;
     };
     if b.loading || pane.loading || b.busy || b.error.is_some() || pane.error.is_some() {
-        return;
+        return None;
     }
     let (paths, destination): (Vec<PathBuf>, PathBuf) = if to_right {
         let left_root = Path::new(b.path());
@@ -252,10 +266,7 @@ pub(super) fn sync_missing(s: &mut AppState, to_right: bool) {
             .collect();
         (items, PathBuf::from(b.path()))
     };
-    if paths.is_empty() {
-        return;
-    }
-    transfers::enqueue(s, paths, destination, false, None);
+    (!paths.is_empty()).then_some((paths, destination))
 }
 
 /// Renders a compact color-coded badge for a folder-compare status.
@@ -530,6 +541,17 @@ pub(super) fn view(s: &AppState, p: Palette, width: f32) -> El {
                     .disabled(!can_sync),
             );
         }
+        if sum.only_left > 0 && sum.only_right > 0 {
+            bar = bar.child(
+                button("Sync both", p, sync_both)
+                    .key("pane-sync-both")
+                    .help(format!(
+                        "Copy {} left-only and {} right-only items. Existing names remain untouched.",
+                        sum.only_left, sum.only_right
+                    ))
+                    .disabled(!can_sync),
+            );
+        }
         Some(
             bar.child(
                 tool("Clear compare", icons::close_x(12.0, p.text_muted), p)
@@ -656,6 +678,15 @@ mod tests {
         s.explorer.pane.selected.insert(i);
         send(&mut s, false, false);
         assert_eq!(std::fs::read(a.join("b")).unwrap(), b"right");
+
+        std::fs::write(a.join("new-left"), b"west").unwrap();
+        std::fs::write(b.join("new-right"), b"east").unwrap();
+        load(&mut s, true);
+        open(&mut s, b.clone());
+        run_compare(&mut s, false);
+        sync_both(&mut s);
+        assert_eq!(std::fs::read(b.join("new-left")).unwrap(), b"west");
+        assert_eq!(std::fs::read(a.join("new-right")).unwrap(), b"east");
 
         swap(&mut s);
         assert_eq!(s.explorer.path(), b.to_string_lossy());

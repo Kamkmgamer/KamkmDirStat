@@ -78,6 +78,8 @@ struct Progress {
 
 #[derive(Default)]
 struct Control {
+    interactive: bool,
+    conflict: Mutex<Conflict>,
     mode: AtomicU8,
     index: AtomicUsize,
     items: AtomicUsize,
@@ -730,6 +732,151 @@ fn rename_atomic(source: &Path, target: &Path) -> io::Result<()> {
     disk::rename(source, target)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    Skip,
+    Keep,
+    Replace,
+}
+#[derive(Default)]
+struct Conflict {
+    path: Option<PathBuf>,
+    choice: Option<Resolution>,
+    all: bool,
+}
+
+fn resolve(control: &Control, target: &Path) -> io::Result<Resolution> {
+    if !control.interactive {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "The destination name already exists.",
+        ));
+    }
+    let mut question = control.conflict.lock().unwrap();
+    if question.all
+        && let Some(chosen) = question.choice
+    {
+        return Ok(chosen);
+    }
+    question.path = Some(target.to_path_buf());
+    question.choice = None;
+    loop {
+        if control.mode() == Mode::Cancelled {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        if let Some(chosen) = question.choice {
+            question.path = None;
+            return Ok(chosen);
+        }
+        question = control
+            .wake
+            .wait_timeout(question, Duration::from_millis(250))
+            .unwrap()
+            .0;
+    }
+}
+fn choose_conflict(state: &mut AppState, choice: Resolution) {
+    if let Some(active) = &state.explorer.transfers.active {
+        let mut question = active.control.conflict.lock().unwrap();
+        question.choice = Some(choice);
+        active.control.wake.notify_all();
+    }
+}
+fn alternative(target: &Path) -> io::Result<PathBuf> {
+    let stem = target.file_stem().ok_or_else(|| io::Error::other("Missing file name."))?.to_owned();
+
+    for i in 2..=10000 {
+        let mut name = stem.clone();
+        name.push(format!(" ({i})"));
+        if let Some(ext)=target.extension(){name.push(".");name.push(ext);}
+        let path=target.with_file_name(&name);
+        match disk::symlink_metadata(&path){
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(path),
+            Err(e)=>return Err(e),Ok(_)=>()
+        }
+    }
+    Err(io::Error::other("No available name."))
+}
+fn transfer_item(source: &Path, target: &Path, moving: bool, control: &Control) -> io::Result<Option<Change>> {
+    match vacant(target) {
+        Ok(())=>return transfer(source,target,moving,control).map(Some),
+        Err(e) if e.kind()!=io::ErrorKind::AlreadyExists=>return Err(e),
+        _=>()
+    }
+    let existing = stamp_path(target)?;
+    match resolve(control, target)? {
+        Resolution::Skip => Ok(None),
+        Resolution::Keep => transfer(source, &alternative(target)?, moving, control).map(Some),
+        Resolution::Replace => {
+            let target = with_safe_parent(target)?;
+            let src = stamp_path(source)?;
+            if src.directory || existing.directory || src.identity == existing.identity {
+                return Err(io::Error::other("Replace is for two different regular files. Use Keep both for folders."));
+            }
+            let backup = alternative(&target)?;
+            control.check()?;
+            if stamp_path(&target)?!=existing {return Err(io::Error::other("Destination changed during review."))}
+            rename_noreplace(&target,&backup)?;
+            // A failed replacement must keep the original even if its name was taken again.
+            match transfer(source,&target,moving,control) {
+                Ok(c)=>Ok(Some(c)),
+                Err(e)=>{
+                    if rename_noreplace(&backup,&target).is_err(){return Err(io::Error::other(format!("{e}. Original saved at {}",backup.display())))}
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+fn verify_contents(
+    source: &Path,
+    target: &Path,
+    original: &Inventory,
+    copied: &Inventory,
+    control: &Control,
+) -> io::Result<()> {
+    let mut a = vec![0; 256 * 1024];
+    let mut b = vec![0; 256 * 1024];
+    for (rel, stamp) in original.iter() {
+        control.check()?;
+        if stamp.directory {
+            continue;
+        }
+        let mut first = open_file(&join_relative(source, rel), false)?;
+        let mut second = open_file(&join_relative(target, rel), false)?;
+        let mut remaining = stamp.bytes;
+        while remaining > 0 {
+            control.check()?;
+            let n = remaining.min(a.len() as u64) as usize;
+            first.read_exact(&mut a[..n])?;
+            second.read_exact(&mut b[..n])?;
+            if a[..n]!=b[..n]{return Err(io::Error::other("Verification failed. Original left in place."))}
+            remaining-=n as u64;
+        }
+    }
+    assert_unchanged(&inventory(target, control)?, copied)?;
+    assert_unchanged(&inventory(source, control)?, original)
+}
+
+fn move_verified(source: &Path, target: &Path, control: &Control) -> io::Result<()> {
+    let src = stamp_path(source)?;
+    let parent = target.parent().ok_or_else(|| io::Error::other("Missing destination."))?;
+    if src.identity.0 == stamp_path(parent)?.identity.0 {
+        control.finish()?;
+        match rename_noreplace(source, target) {
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => control.next(control.index.load(Ordering::Relaxed)),
+            result => return result,
+        }
+    }
+    let before = inventory(source, control)?;
+    let after = copy_tree(source, target, &before, control)?;
+    control.next(control.index.load(Ordering::Relaxed));
+    verify_contents(source, target, &before, &after, control)?;
+    control.finish()?;
+    // Retain the original's metadata and any alternate streams in the system trash.
+    trash::delete(source).map_err(|e| io::Error::other(format!("Copy verified. Could not trash the source: {e}")))
+}
+
 fn transfer(source: &Path, target: &Path, moving: bool, control: &Control) -> io::Result<Change> {
     let source = with_safe_parent(source)?;
     let target = with_safe_parent(target)?;
@@ -737,16 +884,7 @@ fn transfer(source: &Path, target: &Path, moving: bool, control: &Control) -> io
     ensure_different_tree(&target, &root)?;
     vacant(&target)?;
     let kind = if moving {
-        control.finish()?;
-        rename_noreplace(&source, &target).map_err(|error| {
-            if error.kind() == io::ErrorKind::CrossesDevices {
-                io::Error::other(
-                    "This move spans filesystems. Copy the selection to that folder instead.",
-                )
-            } else {
-                error
-            }
-        })?;
+        move_verified(&source, &target, control)?;
         ChangeKind::Move(stamp_path(&target)?)
     } else {
         let source_inventory = inventory(&source, control)?;
@@ -790,7 +928,7 @@ fn replay(change: &mut Change, undo: bool, control: &Control) -> io::Result<()> 
                 ));
             }
             control.finish()?;
-            rename_noreplace(&from, to)?;
+            move_verified(&from, to, control)?;
             *expected = stamp_path(to)?;
             Ok(())
         }
@@ -958,7 +1096,7 @@ fn worker<T: Send + 'static>(
     work: impl FnOnce(&Control) -> T + Send + 'static,
     done: impl FnOnce(&mut AppState, T) + Send + 'static,
 ) {
-    let control = Arc::new(Control::default());
+    let control = Arc::new(Control { interactive: state.handle.is_some(), ..Default::default() });
     control.set_items(items);
     state.explorer.transfers.active = Some(Active {
         label,
@@ -1017,6 +1155,7 @@ fn start_next(state: &mut AppState) {
         move |control| {
             let mut changes = VecDeque::new();
             let mut completed = 0;
+            let mut skipped = 0;
             let result = (|| {
                 let destination = directory(&batch.destination)
                     .map_err(|error| describe_error(&batch.destination, error))?;
@@ -1099,17 +1238,37 @@ fn start_next(state: &mut AppState) {
                         control.check().map_err(|error| error.to_string())?;
                         let name = source.file_name().ok_or("Missing source name.")?;
                         let target = destination.join(name);
-                        let change = transfer(&source, &target, batch.moving, control)
-                            .map_err(|error| describe_error(&source, error))?;
+                        let Some(change) = transfer_item(&source, &target, batch.moving, control)
+                            .map_err(|error| describe_error(&source, error))?
+                        else {
+                            skipped += 1;
+                            continue;
+                        };
                         push_batch_change(&mut changes, change);
                         completed += 1;
                     }
                 }
                 Ok::<_, String>(())
             })();
-            (changes, completed, result)
+            (changes, completed, skipped, result)
         },
-        move |state, (changes, completed, result)| {
+        move |state, (changes, completed, skipped, result)| {
+            if completed > 0 && state.settings.storage_tools.operation_log {
+                let log = &mut state.settings.storage_tools.recent_operations;
+                for change in &changes {
+                    log.insert(
+                        0,
+                        format!(
+                            "{} · {label} · {} → {}",
+                            chrono::Local::now().format("%Y-%m-%d %H:%M"),
+                            change.source.display(),
+                            change.target.display()
+                        ),
+                    );
+                }
+                log.truncate(50);
+                state.save_prefs();
+            }
             if completed > 0 {
                 let transfers = &mut state.explorer.transfers;
                 transfers.redo.clear();
@@ -1119,7 +1278,7 @@ fn start_next(state: &mut AppState) {
                 refresh(state);
             }
             let result = result
-                .map(|()| format!("{label} complete. {completed} item(s)."))
+                .map(|()| if skipped>0 {format!("{label} complete. {completed} item(s), {skipped} skipped.")} else {format!("{label} complete. {completed} item(s).")})
                 .map_err(|error| format!("{label} stopped after {completed} of {count} item(s). {error}"));
             if let Some(action) = action {
                 actions::result(state, action, &result);
@@ -1213,7 +1372,7 @@ pub(super) fn poll(state: &mut AppState, tx: &mut Tx) -> bool {
         }
     }
     let current = active.control.snapshot();
-    let changed = transfers
+    let changed = active.control.conflict.lock().unwrap().path.is_some() || transfers
         .last_sample
         .is_none_or(|(_, previous)| previous != current);
     transfers.last_sample = Some((Instant::now(), current));
@@ -1255,6 +1414,32 @@ pub(super) fn panel(state: &AppState, palette: Palette) -> Option<El> {
     }
     let mut panel = col().gap(3.0).px(8.0).py(4.0).fill(palette.surface);
     if let Some(active) = &transfers.active {
+        let conflict = active.control.conflict.lock().unwrap();
+        if let Some(path) = &conflict.path {
+            let all = conflict.all;
+            return Some(
+                panel
+                    .child(line(
+                        format!("{} exists. Replace saves the old file under a numbered name.", path.display()),
+                        palette,
+                    ))
+                    .child(
+                        row()
+                            .gap(5.)
+                            .flex_wrap()
+                            .child(button(if all { "✓ Apply to all" } else { "Apply to all" }, palette, move |s| {
+                                if let Some(a) = &s.explorer.transfers.active {
+                                    a.control.conflict.lock().unwrap().all = !all;
+                                }
+                            }))
+                            .child(button("Skip", palette, |s| choose_conflict(s, Resolution::Skip)))
+                            .child(button("Keep both", palette, |s| choose_conflict(s, Resolution::Keep)))
+                            .child(button("Replace", palette, |s| choose_conflict(s, Resolution::Replace)))
+                            .child(button("Cancel", palette, |s| set_mode(s, Mode::Cancelled))),
+                    ),
+            );
+        }
+        drop(conflict);
         let progress = active.control.snapshot();
         let detail = match progress.mode {
             Mode::Running if progress.total.is_none() => "Preparing",
@@ -1576,5 +1761,40 @@ mod tests {
             .map(|c| c.source.to_string_lossy().into_owned())
             .collect();
         assert_eq!(tags, vec!["/src/m1", "/src/m2", "/src/c2", "/src/c3"]);
+    }
+}
+
+#[cfg(test)]
+mod transfer_policy_tests {
+    use super::*;
+    #[test]
+    fn decisions_keep_both_skip_or_backup_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        disk::write(&a, "A").unwrap();
+        disk::write(&b, "B").unwrap();
+        for choice in [Resolution::Skip, Resolution::Keep, Resolution::Replace] {
+            let control = Control { interactive: true, ..Default::default() };
+            *control.conflict.lock().unwrap() = Conflict { choice: Some(choice), all: true, path: None };
+            let copied = transfer_item(&a, &b, false, &control).unwrap();
+            assert_eq!(copied.is_none(), choice == Resolution::Skip);
+        }
+        assert_eq!(disk::read(&b).unwrap(), b"A");
+        assert_eq!(disk::read(dir.path().join("b (2).txt")).unwrap(), b"A");
+        assert_eq!(disk::read(dir.path().join("b (3).txt")).unwrap(), b"B");
+    }
+    #[test]
+    fn verification_refuses_same_size_different_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        disk::write(&a, "A").unwrap();
+        disk::write(&b, "B").unwrap();
+        let c = Control::default();
+        let check = || verify_contents(&a, &b, &inventory(&a, &c).unwrap(), &inventory(&b, &c).unwrap(), &c);
+        assert!(check().is_err());
+        disk::write(&b, "A").unwrap();
+        check().unwrap();
     }
 }

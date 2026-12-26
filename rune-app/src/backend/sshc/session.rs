@@ -99,7 +99,42 @@ async fn dial(c: &Connection, checker: Checker) -> Result<Handle<Checker>, Strin
     if c.user.trim().is_empty() {
         return Err("Enter an SSH username.".into());
     }
-    let tcp = tokio::time::timeout(DIAL_TIMEOUT, tokio::net::TcpStream::connect(address.as_str()))
+    if let Some(hop) = &c.jump {
+        let files = match &checker.policy {
+            KeyPolicy::Capture(f) | KeyPolicy::Verify { files: f, .. } => f.clone(),
+        };
+        let refusal = Arc::new(Mutex::new(None));
+        let gate = Checker {
+            hostname: endpoint(hop)?,
+            policy: KeyPolicy::Verify { files, fingerprint: String::new() },
+            found: Arc::new(Mutex::new(None)),
+            refusal: refusal.clone(),
+        };
+        let plan = auth_plan(hop).await?;
+        let mut gateway = direct(&gate.hostname.clone(), gate).await.map_err(|e| {
+            let message = refusal.lock().unwrap().map(str::to_string).unwrap_or(e);
+            format!("Jump host {}: {message}", hop.host)
+        })?;
+        authenticate(&mut gateway, &hop.user, plan).await.map_err(|e| format!("Jump host authentication: {e}"))?;
+        let channel = gateway
+            .channel_open_direct_tcpip(
+                c.host.trim_matches(['[', ']']),
+                c.port.parse::<u16>().unwrap_or(22) as u32,
+                "127.0.0.1",
+                0,
+            )
+            .await
+            .map_err(|e| format!("Jump host forwarding: {e}"))?;
+        // The channel owns a sender for the authenticated gateway's event loop.
+        return client::connect_stream(client_config(), channel.into_stream(), checker)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    direct(&address, checker).await
+}
+
+async fn direct(address: &str, checker: Checker) -> Result<Handle<Checker>, String> {
+    let tcp = tokio::time::timeout(DIAL_TIMEOUT, tokio::net::TcpStream::connect(address))
         .await
         .map_err(|_| format!("connect: dial tcp {address}: i/o timeout"))?
         .map_err(|e| format!("connect: dial tcp {address}: {e}"))?;

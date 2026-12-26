@@ -134,7 +134,8 @@ pub(super) fn blocked(s: &AppState) -> Option<&'static str> {
     {
         return Some("Waiting for background work to finish.");
     }
-    if s.server.connected
+    if !s.server.parked.is_empty()
+        || s.server.connected
         || s.server.connecting
         || s.machine_tab == MachineTab::Remote
         || s.server.scan_active

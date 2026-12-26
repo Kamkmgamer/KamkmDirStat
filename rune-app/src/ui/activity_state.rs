@@ -361,6 +361,8 @@ pub(super) fn sorted_process_indices(sample: &MonitorSample, filter: &str, sort:
             ProcSortCol::User => sort_key.as_ref().map_or(CmpOrdering::Equal, |keys| keys[ai].cmp(&keys[bi])).then_with(|| a.user.cmp(&b.user)),
             ProcSortCol::Cpu => a.cpu_pct.partial_cmp(&b.cpu_pct).unwrap_or(CmpOrdering::Equal),
             ProcSortCol::Memory => a.mem_bytes.cmp(&b.mem_bytes),
+            ProcSortCol::Tree => a.name.cmp(&b.name),
+            ProcSortCol::Io => a.io_bps.map_or(-1., |[r, w]| r + w).total_cmp(&b.io_bps.map_or(-1., |[r, w]| r + w)),
         };
         dir(primary)
             .then_with(|| b.cpu_pct.partial_cmp(&a.cpu_pct).unwrap_or(CmpOrdering::Equal))
@@ -376,7 +378,7 @@ pub fn press_sort(s: &mut AppState, col: ProcSortCol) {
         s.proc_sort_desc = !s.proc_sort_desc;
     } else {
         s.proc_sort = col;
-        s.proc_sort_desc = !matches!(col, ProcSortCol::Name | ProcSortCol::User | ProcSortCol::Pid);
+        s.proc_sort_desc = !matches!(col, ProcSortCol::Tree | ProcSortCol::Name | ProcSortCol::User | ProcSortCol::Pid);
     }
 }
 

@@ -515,6 +515,7 @@ pub struct MachineHistory {
     executables: HashSet<String>,
     last_activity: f64,
     last_snapshot: f64,
+    pub(crate) limits: [u8; 3],
     resources: HashMap<&'static str, ResourceState>,
     next_event_id: u64,
     events_gen: u64,
@@ -568,6 +569,7 @@ impl MachineHistory {
             executables: HashSet::new(),
             last_activity: 0.0,
             last_snapshot: 0.0,
+            limits: [90, 90, 95],
             resources: HashMap::new(),
             next_event_id: (now_secs() * 1e9) as u64,
             events_gen: 0,
@@ -1112,10 +1114,10 @@ impl MachineHistory {
             }
             self.last_snapshot = now;
         }
-        self.resource(now, "cpu", "CPU use", p.cpu, 90.0);
-        self.resource(now, "memory", "Memory use", p.memory, 90.0);
+        self.resource(now, "cpu", "CPU use", p.cpu, self.limits[0] as f64);
+        self.resource(now, "memory", "Memory use", p.memory, self.limits[1] as f64);
         if let Some(gpu) = p.gpu {
-            self.resource(now, "gpu", "GPU use", gpu, 95.0);
+            self.resource(now, "gpu", "GPU use", gpu, self.limits[2] as f64);
         }
     }
 

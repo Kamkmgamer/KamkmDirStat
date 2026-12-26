@@ -37,6 +37,8 @@ pub enum ProcSortCol {
     #[default]
     Cpu,
     Memory,
+    Io,
+    Tree,
     Name,
     Pid,
     User,
@@ -49,6 +51,7 @@ pub enum HistoryMetric {
     Memory,
     Gpu,
     Network,
+    Disk,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +172,7 @@ pub struct AppState {
     pub notice: Option<String>,
     /// The Storage view's confirmation dialog and toast (see `storage_state`).
     pub storage_ui: StorageUi,
+    pub tools: super::storage::tools::State,
     /// The SSH server tab: the rest of the connection form, the server and its host key
     /// question (see `server_state`).
     pub server: crate::ui::server_state::ServerUi,
@@ -215,6 +219,8 @@ impl AppState {
         let mut ssh_path_edit = TextEdit::default();
         ssh_path_edit.text = "/".to_string();
 
+        let history = HistoryStore::for_app();
+        history.set_limits(settings.storage_tools.limits);
         let act = crate::ui::activity_state::ActivityUi::new(&settings.activity_layout);
         let machine_tab = if settings.last_target == "remote" { MachineTab::Remote } else { MachineTab::Local };
         let history_metric = crate::ui::history_state::metric_from_key(&settings.history_metric);
@@ -249,7 +255,8 @@ impl AppState {
             proc_filter_edit: TextEdit::default(),
             proc_sort: ProcSortCol::Cpu,
             proc_sort_desc: true,
-            history: HistoryStore::for_app(),
+            tools: Default::default(),
+            history,
             workflow: Default::default(),
             history_metric,
             history_range_secs: 3600,
@@ -351,6 +358,7 @@ impl AppState {
         }
         let removed: Vec<_> = removed.into_keys().map(std::path::PathBuf::from).collect();
         self.drives = drives;
+        super::storage::tools::drives_changed(self);
         if !removed.is_empty() {
             super::explorer::drives_removed(self, &removed);
         }

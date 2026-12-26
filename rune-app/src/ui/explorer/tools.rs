@@ -1003,14 +1003,18 @@ pub(super) fn dialog_view(s: &AppState, p: Palette) -> Option<El> {
         }
         ToolDialog::TagPicker { paths, current } => {
             let mut swatches = row().w_full().gap(8.0).flex_wrap();
-            for (tid, label, hex) in shelf::TAGS {
+            let custom = s.settings.storage_tools.tag_colors.keys()
+                .filter(|name| shelf::tag_info(name).is_none())
+                .map(|name| (name.as_str(), name.as_str()));
+            for (tid, label) in shelf::TAGS.iter().map(|&(id, label, _)| (id, label)).chain(custom) {
                 let active = current.as_deref() == Some(tid);
-                let color = theme::hex_color(hex);
+                let color = shelf::tag_color(s, tid);
+                let tid = tid.to_owned();
                 swatches = swatches.child(
                     row()
                         .key(format!("tag-pick-{tid}"))
                         .role("button")
-                        .label(label)
+                        .label(label.to_owned())
                         .focusable(true)
                         .h(34.0)
                         .px(12.0)
@@ -1024,11 +1028,11 @@ pub(super) fn dialog_view(s: &AppState, p: Palette) -> Option<El> {
                             if let Some(ToolDialog::TagPicker { paths, .. }) =
                                 s.explorer.tools.dialog.take()
                             {
-                                shelf::set_tag(s, &paths, Some(tid));
+                                shelf::set_tag(s, &paths, Some(&tid));
                             }
                         })
                         .child(el().size(10.0, 10.0).radius(5.0).fill(color))
-                        .child(text(label).font(fs_medium(12.5)).color(p.text)),
+                        .child(text(label.to_owned()).max_w(260.).truncate().font(fs_medium(12.5)).color(p.text)),
                 );
             }
             let content = col()
@@ -1058,7 +1062,7 @@ pub(super) fn dialog_view(s: &AppState, p: Palette) -> Option<El> {
                         )
                         .child(tool("Close", icons::close_x(14.0, p.text_muted), p).on_press(close)),
                 )
-                .child(swatches);
+                .child(swatches.max_h(210.0).scroll(rune::ScrollSpec::default()));
             let footer = row()
                 .w_full()
                 .px(18.0)

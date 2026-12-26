@@ -164,13 +164,18 @@ fn time_at(data: &HistoryData, x: f32, w: f32, h: f32) -> i64 {
 
 fn metric_max(m: HistoryMetric, points: &[Point]) -> f64 {
     match m {
+        HistoryMetric::Disk => rate_max(points.iter().map(|p| p.disk_read.max(p.disk_write)).fold(1.0, f64::max)),
         HistoryMetric::Network => rate_max(points.iter().map(|p| p.rx.max(p.tx)).fold(1.0, f64::max)),
         _ => 100.0,
     }
 }
 
 fn scale_label(m: HistoryMetric, v: f64) -> String {
-    if m == HistoryMetric::Network { format_rate(v) } else { format!("{}%", v.round() as i64) }
+    if matches!(m, HistoryMetric::Disk | HistoryMetric::Network) {
+        format_rate(v)
+    } else {
+        format!("{}%", v.round() as i64)
+    }
 }
 
 /// About how wide the scale's labels are; a fixed width keeps the time under the pointer the
@@ -290,10 +295,14 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
         // About twelve points' worth of time is averaged, so the curve looks alike at every range.
         let radius = (span / (right - left).max(1.0) as f64 * 12.0).max(2.0);
         shape = draw_series(shape, points, |pt| metric_value(m, pt), radius, gap, &x, &y, p.chart1, 1.8, Some(bottom));
-        if m == HistoryMetric::Network {
-            shape = draw_series(shape, points, |pt| Some(pt.tx), radius, gap, &x, &y, p.chart2, 1.5, None);
+        if matches!(m, HistoryMetric::Disk | HistoryMetric::Network) {
+            shape = draw_series(shape, points, |pt| if m == HistoryMetric::Disk { super::history_state::disk_present(pt).then_some(pt.disk_write) } else { Some(pt.tx) }, radius, gap, &x, &y, p.chart2, 1.5, None);
             let mut kx = left + 8.0;
-            for (name, color) in [("Download", p.chart1), ("Upload", p.chart2)] {
+            for (name, color) in if m == HistoryMetric::Disk {
+                [("Read", p.chart1), ("Write", p.chart2)]
+            } else {
+                [("Download", p.chart1), ("Upload", p.chart2)]
+            } {
                 shape = shape.rect([kx, top + 6.0, 10.0, 2.5], color);
                 labels.push(text(name).font(fs_medium(10.5)).color(p.text_muted).absolute(kx + 15.0, top + 1.0));
                 kx += 15.0 + name.len() as f32 * 6.0 + 16.0;
@@ -615,7 +624,13 @@ pub fn view_history(s: &AppState, p: Palette, width: f32) -> El {
     });
     let shown_metric = active_metric(s, has_gpu);
     let mut metric_row = row().key("history-metrics").gap(4.0).center_y().flex_wrap();
-    for (lbl, m) in [("CPU", HistoryMetric::Cpu), ("Memory", HistoryMetric::Memory), ("GPU", HistoryMetric::Gpu), ("Network", HistoryMetric::Network)] {
+    for (lbl, m) in [
+        ("CPU", HistoryMetric::Cpu),
+        ("Memory", HistoryMetric::Memory),
+        ("GPU", HistoryMetric::Gpu),
+        ("Network", HistoryMetric::Network),
+        ("Disk", HistoryMetric::Disk),
+    ] {
         if m == HistoryMetric::Gpu && !has_gpu {
             continue;
         }

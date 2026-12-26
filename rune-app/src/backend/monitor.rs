@@ -104,6 +104,9 @@ pub struct NetIfaceSample {
 /// One process.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProcessSample {
+    /// Process I/O can include devices and network traffic on Windows.
+    #[serde(default)]
+    pub io_bps: Option<[f64; 2]>,
     pub pid: u32,
     pub name: String,
     /// The owner's account name (never a raw SID or UID unless the name cannot be found).
@@ -166,9 +169,21 @@ impl MonitorHello {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct DiskSample {
+    pub read: f64,
+    pub write: f64,
+    pub active: Option<f64>,
+    pub latency_ms: Option<f64>,
+    pub mhz: Option<f64>,
+    pub temp_c: Option<f64>,
+}
+
 /// One sample of the whole machine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MonitorSample {
+    #[serde(default)]
+    pub disk: Option<DiskSample>,
     pub timestamp_ms: i64,
     pub host_name: String,
     pub os_name: String,
@@ -1504,6 +1519,7 @@ impl SysinfoSampler {
                     .map(|u| self.users.get_user_by_id(u).map(|u| u.name().to_string()).unwrap_or_else(|| u.to_string()))
                     .unwrap_or_default();
                 ProcessSample {
+                    io_bps: None,
                     pid: pid.as_u32(),
                     name: p.name().to_string_lossy().to_string(),
                     user,

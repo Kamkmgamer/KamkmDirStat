@@ -197,6 +197,31 @@ impl Sftp {
         result
     }
 
+    /// A dropped local folder is the parent. Only accept a single portable basename from the server.
+    pub fn download_into(
+        &self,
+        remote: &str,
+        directory: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED.into());
+        }
+        let name = remote.rsplit('/').next().unwrap_or_default();
+        safe_child(name)?;
+        let meta = directory.symlink_metadata().map_err(|e| e.to_string())?;
+        if !meta.is_dir() || crate::backend::cleanup::platform::is_link(directory, &meta) {
+            return Err("Drop a regular local folder to receive the download.".into());
+        }
+        let target = directory.join(name);
+        match self.lstat(remote)?.kind {
+            FileKind::File => self.download_new(remote, &target, progress, cancel),
+            FileKind::Dir => self.transfer_folder(&target, remote, false, progress, cancel),
+            _ => Err("Choose a regular remote file or folder.".into()),
+        }
+    }
+
     /// Downloads to a temporary sibling, then publishes it without replacing an existing path.
     pub fn download_new(
         &self,
@@ -279,6 +304,11 @@ impl Sftp {
                     done += n as u64;
                     progress(done, total);
                 }
+                if let Some(stat) = known_stat
+                    && done != stat.size
+                {
+                    return Err("Remote file changed during transfer.".into());
+                }
                 out.flush().map_err(|e| e.to_string())?;
                 Ok(done)
             }
@@ -332,6 +362,9 @@ impl Sftp {
                     done += n as u64;
                     progress(done, total);
                 }
+                if done != total {
+                    return Err("Local file changed during transfer.".into());
+                }
                 output.flush().await.map_err(|e| e.to_string())?;
                 Ok(done)
             }.await;
@@ -342,10 +375,10 @@ impl Sftp {
             Ok(done) => Ok(done),
             Err(e) if created.load(Ordering::Relaxed) => {
                 let removed = rt()
-                    .block_on(tokio::time::timeout(
+                    .block_on(async { tokio::time::timeout(
                         std::time::Duration::from_secs(5),
                         self.inner.remove_file(remote),
-                    ))
+                    ).await })
                     .is_ok_and(|r| r.is_ok());
                 if removed {
                     Err(e)
@@ -357,6 +390,132 @@ impl Sftp {
         }
     }
 
+    /// Folder transfers resume at file boundaries. Never overwrite an existing
+    /// file. Verify matching sizes byte-for-byte before skipping completed files.
+    pub fn transfer_folder(
+        &self,
+        local: &Path,
+        remote: &str,
+        upload: bool,
+        progress: &mut dyn FnMut(u64, u64),
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        let mut todo = vec![(local.to_path_buf(), remote.to_owned(), 0usize)];
+        let mut bytes = 0u64;
+        while let Some((path, server, depth)) = todo.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELLED.into());
+            }
+            if depth > 128 {
+                return Err("Folder tree exceeds 128 levels.".into());
+            }
+            if upload {
+                let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+                if !meta.is_dir() || crate::backend::cleanup::platform::is_link(&path, &meta) {
+                    return Err("Choose a local folder without links.".into());
+                }
+                if self.lstat(&server).is_err() {
+                    self.create_folder(&server, cancel)?;
+                }
+            } else {
+                if path.symlink_metadata().is_err() {
+                    std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+                }
+                let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+                if !meta.is_dir() || crate::backend::cleanup::platform::is_link(&path, &meta) {
+                    return Err("Refusing a linked or non-directory destination.".into());
+                }
+            }
+            if self.lstat(&server)?.kind != FileKind::Dir {
+                return Err(format!("Expected a remote directory at {server}."));
+            }
+            let children: Vec<String> = if upload {
+                std::fs::read_dir(&path)
+                    .map_err(|e| e.to_string())?
+                    .map(|e| {
+                        e.map_err(|e| e.to_string())?
+                            .file_name()
+                            .into_string()
+                            .map_err(|_| "A name is not UTF-8.".to_string())
+                    })
+                    .collect::<Result<_, _>>()?
+            } else {
+                self.read_dir(&server)?.into_iter().map(|e| e.name).collect()
+            };
+            for name in children {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CANCELLED.into());
+                }
+                safe_child(&name)?;
+                let src = path.join(&name);
+                let dst = format!("{}/{name}", server.trim_end_matches('/'));
+                let local_meta = src.symlink_metadata();
+                if let Ok(meta) = &local_meta
+                    && (crate::backend::cleanup::platform::is_link(&src, meta) || (!meta.is_file() && !meta.is_dir()))
+                {
+                    return Err(format!("Unsupported file or link: {}", src.display()));
+                }
+                let remote_meta = self.lstat(&dst);
+                if let Ok(meta) = &remote_meta
+                    && !matches!(meta.kind, FileKind::Dir | FileKind::File)
+                {
+                    return Err(format!("Unsupported file or link: {dst}"));
+                }
+                let is_dir = if upload {
+                    local_meta.as_ref().map_err(|e| e.to_string())?.is_dir()
+                } else {
+                    remote_meta.as_ref().map_err(Clone::clone)?.kind == FileKind::Dir
+                };
+                if is_dir {
+                    todo.push((src, dst, depth + 1));
+                    continue;
+                }
+                if let (Ok(local), Ok(remote)) = (&local_meta, &remote_meta) {
+                    if !local.is_file()
+                        || remote.kind != FileKind::File
+                        || remote.size != local.len()
+                        || !self.identical(&src, &dst, cancel)?
+                    {
+                        return Err(format!("Different file already exists at {dst}. No replacement made."));
+                    }
+                    continue;
+                }
+                let mut update = |n: u64, _| progress(bytes.saturating_add(n), 0);
+                let n = if upload {
+                    self.upload_new(&src, &dst, &mut update, cancel)?
+                } else {
+                    self.download_new(&dst, &src, &mut update, cancel)?
+                };
+                bytes = bytes.saturating_add(n);
+            }
+        }
+        Ok(bytes)
+    }
+    fn identical(&self, local: &Path, remote: &str, cancel: &AtomicBool) -> Result<bool, String> {
+        let mut input = open_regular_local(local)?;
+        block_on_cancellable(Some(cancel), async {
+            let mut other = self.inner.open(remote).await.map_err(|e| e.to_string())?;
+            let mut left = vec![0u8; 128 * 1024];
+            let mut right = vec![0u8; 128 * 1024];
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CANCELLED.into());
+                }
+                let n = other.read(&mut right).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Ok(input.read(&mut left[..1]).map_err(|e| e.to_string())? == 0);
+                }
+                input.read_exact(&mut left[..n]).map_err(|e| e.to_string())?;
+                if left[..n] != right[..n] {
+                    return Ok(false);
+                }
+            }
+        })
+    }
+    pub fn create_folder(&self, remote: &str, cancel: &AtomicBool) -> Result<(), String> {
+        block_on_cancellable(Some(cancel), async { self.inner.create_dir(remote).await.map_err(|e| e.to_string()) })
+    }
+
     /// Closes this SFTP channel (clones then fail).
     pub fn close(&self) {
         let _ = rt().block_on(self.inner.close());
@@ -365,6 +524,16 @@ impl Sftp {
     pub(crate) async fn close_async(&self) {
         let _ = self.inner.close().await;
     }
+}
+
+fn safe_child(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains(['/', '\\'])
+        || !matches!(crate::backend::archive::normalize_entry_path(name), Ok(clean) if clean==name)
+    {
+        return Err(format!("Unsafe or invalid file name: {name:?}"));
+    }
+    Ok(())
 }
 
 fn open_regular_local(local: &Path) -> Result<std::fs::File, String> {

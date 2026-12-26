@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::theme;
+use std::collections::BTreeMap;
 
 /// Built-in color tags: `(id, label, hex)`.
 pub(super) const TAGS: [(&str, &str, &str); 6] = [
@@ -31,26 +32,26 @@ pub(super) fn tag_info(id: &str) -> Option<(&'static str, &'static str, rune::Co
 }
 
 /// Normalizes a local path key for persisted tag lookup.
-pub(super) fn tag_key(path: &str) -> String {
+pub(crate) fn tag_key(path: &str) -> String {
     normalize_local_path(Path::new(path))
         .to_string_lossy()
         .into_owned()
 }
 
 /// Returns the canonical color tag ID assigned to `path`, if any.
-pub(super) fn get_tag(s: &AppState, path: &str) -> Option<&'static str> {
+pub(super) fn get_tag<'a>(s: &'a AppState, path: &str) -> Option<&'a str> {
     if s.settings.file_tags.is_empty() {
         return None;
     }
     let key = tag_key(path);
     let raw = s.settings.file_tags.get(&key)?;
-    tag_info(raw).map(|(tid, _, _)| tid)
+    Some(tag_info(raw).map_or(raw.as_str(), |(tid, _, _)| tid))
 }
 
 /// Builds a direct-child tag lookup map (`normalized_filename -> canonical_tag`) for `folder`
 /// using a logarithmic BTreeMap prefix scan so Explorer row rendering and background refreshes
 /// avoid per-row path allocations.
-pub(super) fn folder_tags(s: &AppState, folder: &str) -> HashMap<String, &'static str> {
+pub(super) fn folder_tags(s: &AppState, folder: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if s.settings.file_tags.is_empty() || folder.is_empty() {
         return map;
@@ -69,34 +70,32 @@ pub(super) fn folder_tags(s: &AppState, folder: &str) -> HashMap<String, &'stati
         if rest.is_empty() || rest.contains(sep) || (cfg!(windows) && rest.contains('/')) {
             continue;
         }
-        if let Some((tid, _, _)) = tag_info(raw) {
-            map.insert(rest.to_owned(), tid);
-        }
+        map.insert(rest.to_owned(), tag_info(raw).map_or(raw.as_str(), |(tid, _, _)| tid).to_owned());
     }
     map
 }
 
 /// Looks up a child entry's color tag inside a precomputed [`folder_tags`] map.
-pub(super) fn lookup_folder_tag(
-    map: &HashMap<String, &'static str>,
+pub(super) fn lookup_folder_tag<'a>(
+    map: &'a HashMap<String, String>,
     entry_name: &str,
-) -> Option<&'static str> {
+) -> Option<&'a str> {
     if map.is_empty() {
         return None;
     }
     #[cfg(any(windows, target_os = "macos"))]
     {
-        map.get(&entry_name.to_lowercase()).copied()
+        map.get(&entry_name.to_lowercase()).map(String::as_str)
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        map.get(entry_name).copied()
+        map.get(entry_name).map(String::as_str)
     }
 }
 
 /// Sets or clears a color tag on one or more local paths and saves preferences.
 pub(super) fn set_tag(s: &mut AppState, paths: &[String], tag: Option<&str>) {
-    let canonical = tag.and_then(|t| tag_info(t).map(|(tid, _, _)| tid));
+    let canonical = tag.map(|t| tag_info(t).map_or(t, |(tid, _, _)| tid));
     for path in paths {
         let key = tag_key(path);
         match canonical {
@@ -113,25 +112,36 @@ pub(super) fn set_tag(s: &mut AppState, paths: &[String], tag: Option<&str>) {
             }
         }
     }
+    let filtered = parse_tag_filter(&s.explorer.query, &s.settings.storage_tools.tag_colors).0.is_some();
+    let names: std::collections::HashSet<_> = s.settings.file_tags.values().collect();
+    s.settings.storage_tools.tag_colors.retain(|name, _| names.contains(name));
     s.save_prefs();
     s.explorer.tags_revision = s.explorer.tags_revision.wrapping_add(1);
     s.explorer.revision += 1;
-    if parse_tag_filter(&s.explorer.query).0.is_some() {
+    if filtered {
         reorder(s);
     }
 }
 
 /// Extracts an optional `tag:<color>` (or `tag:any`) token from an Explorer filter string.
-pub(super) fn parse_tag_filter(query: &str) -> (Option<String>, String) {
+pub(super) fn parse_tag_filter(query: &str, colors: &BTreeMap<String, String>) -> (Option<String>, String) {
     let mut tag_filter = None;
     let mut rest = Vec::new();
-    for token in query.split_whitespace() {
-        if let Some(raw) = token
-            .strip_prefix("tag:")
-            .or_else(|| token.strip_prefix("TAG:"))
-        {
+    let mut words = query.split_whitespace();
+    while let Some(token) = words.next() {
+        let mut token = token.to_owned();
+        if let Some(raw) = token.strip_prefix("tag:").or_else(|| token.strip_prefix("TAG:")) {
+            if raw.starts_with('"') && !raw[1..].ends_with('"') {
+                for part in words.by_ref() {
+                    token.push(' ');
+                    token.push_str(part);
+                    if part.ends_with('"') {break;}
+                }
+            }
+            let raw = token[4..].trim_matches('"');
             let lowered = raw.to_ascii_lowercase();
-            if lowered == "any" || lowered == "*" || tag_info(&lowered).is_some() {
+            if lowered == "any" || lowered == "*" || tag_info(&lowered).is_some()
+                || colors.keys().any(|name| name.eq_ignore_ascii_case(raw)) {
                 tag_filter = Some(lowered);
                 continue;
             }
@@ -141,11 +151,41 @@ pub(super) fn parse_tag_filter(query: &str) -> (Option<String>, String) {
     (tag_filter, rest.join(" "))
 }
 
+pub(super) fn tag_color(s: &AppState, name: &str) -> rune::Color {
+    if let Some(hex) = s.settings.storage_tools.tag_colors.get(name) {
+        return theme::hex_color(hex);
+    }
+    tag_info(name).map_or_else(|| theme::hex_color("#58a6ff"), |(_, _, color)| color)
+}
+
+/// Storage and Explorer use the same label store and invalidate the same row cache.
+pub(crate) fn assign_label(s: &mut AppState, path: &str, name: &str, color: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.chars().count() > 64 || name.contains(['\r', '\n']) || name.eq_ignore_ascii_case("any") || name == "*" {
+        return Err("Use a label up to 64 characters. The filters any and * are reserved.".into());
+    }
+    if !name.is_empty() && s.settings.file_tags.len() >= MAX_SAVED_TAGS && !s.settings.file_tags.contains_key(&tag_key(path)) {
+        return Err("Tag limit reached.".into());
+    }
+    let colors = &mut s.settings.storage_tools.tag_colors;
+    let name = tag_info(name).map_or(name, |(id, _, _)| id);
+    let name = colors.keys().find(|t| t.eq_ignore_ascii_case(name)).map_or_else(|| name.to_owned(), Clone::clone);
+    if !name.is_empty() && (!color.trim().is_empty() || tag_info(&name).is_none()) {
+        let hex = if color.trim().is_empty() {
+            colors.get(&name).cloned().unwrap_or_else(|| "#58a6ff".to_owned())
+        } else {
+            theme::normalize_hex(color.trim()).ok_or_else(|| "Enter a color such as #2f81f7.".to_owned())?
+        };
+        colors.insert(name.clone(), hex);
+    }
+    set_tag(s, &[path.to_owned()], (!name.is_empty()).then_some(name.as_str()));
+    Ok(name)
+}
+
 /// Draws a crisp 8x8 dot representing a color tag.
-pub(super) fn tag_dot(tag_id: &str) -> El {
-    let Some((_, label, color)) = tag_info(tag_id) else {
-        return el();
-    };
+pub(super) fn tag_dot(s: &AppState, tag_id: &str) -> El {
+    let label = tag_info(tag_id).map_or(tag_id, |(_, label, _)| label);
+    let color = tag_color(s, tag_id);
     el().size(8.0, 8.0)
         .radius(4.0)
         .fill(color)
@@ -388,6 +428,7 @@ mod tests {
 
     #[test]
     fn parses_tag_filters_alongside_text_queries() {
+        let parse_tag_filter = |q: &str| super::parse_tag_filter(q, &BTreeMap::new());
         assert_eq!(parse_tag_filter("tag:red"), (Some("red".into()), String::new()));
         assert_eq!(
             parse_tag_filter("invoice tag:BLUE 2026"),
@@ -395,6 +436,27 @@ mod tests {
         );
         assert_eq!(parse_tag_filter("tag:any"), (Some("any".into()), String::new()));
         assert_eq!(parse_tag_filter("tag:unknown foo"), (None, "tag:unknown foo".into()));
+    }
+
+    #[test]
+    fn custom_labels_follow_folder_filters_and_reject_invalid_colors() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("readme");
+        let path = path.to_str().unwrap();
+        let mut s = AppState::default();
+        assert!(assign_label(&mut s, path, "Project", "not-a-color").is_err());
+        assert!(get_tag(&s, path).is_none());
+        assign_label(&mut s, path, "Project", "#2f81f7").unwrap();
+        assert_eq!(get_tag(&s, path), Some("Project"));
+        let map = folder_tags(&s, folder.path().to_str().unwrap());
+        assert_eq!(lookup_folder_tag(&map, "readme"), Some("Project"));
+        assert_eq!(parse_tag_filter("tag:project a", &s.settings.storage_tools.tag_colors).0.as_deref(), Some("project"));
+        assign_label(&mut s, path, "Project files", "").unwrap();
+        assert_eq!(parse_tag_filter(r#"tag:"project files" notes"#, &s.settings.storage_tools.tag_colors),
+            (Some("project files".into()), "notes".into()));
+        assign_label(&mut s, path, "", "").unwrap();
+        assert!(get_tag(&s,path).is_none());
+        assert!(s.settings.storage_tools.tag_colors.is_empty());
     }
 
     #[test]

@@ -123,6 +123,53 @@ def memory():
             'swapUsed': max(0, swap_total - info.get('SwapFree', 0))}
 
 
+def disk_counters():
+    # Count physical whole devices only. Stacked dm/md devices, partitions
+    # and loop devices report the same underlying traffic again.
+    counters = {}
+    try:
+        for line in read('/proc/diskstats').splitlines():
+            fields = line.split()
+            if len(fields) < 14:
+                continue
+            name = fields[2]
+            if not os.path.exists('/sys/block/' + name + '/device'):
+                continue
+            counters[name] = tuple(int(fields[i]) for i in (5, 9, 12, 3, 7, 6, 10))
+    except (OSError, ValueError):
+        return {}
+    return counters
+
+
+def disk_rates(before, now, elapsed):
+    if elapsed <= 0:
+        return None
+    deltas = []
+    for name in now.keys() & before.keys():
+        delta = [v - old for v, old in zip(now[name], before[name])]
+        if min(delta) >= 0:
+            deltas.append(delta)
+    if not deltas:
+        return None
+    r, w, busy, reads, writes, rt, wt = map(sum, zip(*deltas))
+    result = dict(read=r * 512 / elapsed, write=w * 512 / elapsed,
+                  active=min(100, busy / len(deltas) / (elapsed * 10)),
+                  latency_ms=(rt + wt) / (reads + writes) if reads + writes else None)
+    try:
+        result['mhz'] = int(read('/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq')) / 1000
+    except (OSError, ValueError):
+        pass
+    try:
+        for node in os.listdir('/sys/class/hwmon'):
+            base = '/sys/class/hwmon/' + node + '/'
+            if read(base + 'name').strip() in ('coretemp', 'k10temp', 'zenpower'):
+                result['temp_c'] = int(read(base + 'temp1_input')) / 1000
+                break
+    except (OSError, ValueError):
+        pass
+    return result
+
+
 def network():
     counters = {}
     try:
@@ -273,11 +320,19 @@ def process_table(previous, elapsed, cores, total_memory, me):
             continue
         ppid, ticks, start, rss = int(fields[1]), int(fields[11]) + int(fields[12]), int(fields[19]), int(fields[21]) * PAGE
         key = (pid, start)
-        current[key] = ticks
+        io, totals = None, None
+        try:
+            fields = dict(line.split(': ', 1) for line in read('/proc/' + entry + '/io').splitlines())
+            totals = (int(fields['read_bytes']), int(fields['write_bytes']))
+            if elapsed > 0 and key in previous and previous[key][1] is not None:
+                io = [max(0, v - old) / elapsed for v, old in zip(totals, previous[key][1])]
+        except (OSError, ValueError, KeyError):
+            pass
+        current[key] = (ticks, totals)
         ppid_map[pid] = ppid
         cpu = 0.0
         if key in previous and elapsed > 0:
-            cpu = 100.0 * (ticks - previous[key]) / CLK / elapsed / max(1, cores)
+            cpu = 100.0 * (ticks - previous[key][0]) / CLK / elapsed / max(1, cores)
         user = _USERS.get(uid)
         if user is None:
             try:
@@ -288,7 +343,7 @@ def process_table(previous, elapsed, cores, total_memory, me):
         rows.append({'pid': pid, 'ppid': ppid, 'start': start, 'name': name, 'user': user,
                      'own': uid == me, 'cpu': round(max(0.0, cpu), 2), 'rss': rss,
                      'mem': round(100.0 * rss / total_memory, 2) if total_memory else 0,
-                     'kernel': pid == 2 or ppid == 2})
+                     'io': io, 'kernel': pid == 2 or ppid == 2})
     guarded, p = {0, 1}, os.getpid()
     while p > 1 and p not in guarded:
         guarded.add(p)
@@ -298,6 +353,7 @@ def process_table(previous, elapsed, cores, total_memory, me):
     chosen = {}
     # The busiest processes, plus this session's own so it is clear why they cannot be ended.
     busiest = heapq.nlargest(TOP, rows, key=lambda r: r['cpu']) + heapq.nlargest(TOP, rows, key=lambda r: r['rss'])
+    busiest += heapq.nlargest(TOP, rows, key=lambda r: sum(r["io"] or ()))
     for row in busiest + [r for r in rows if r['pid'] in guarded and r['pid'] > 1]:
         chosen[row['pid']] = row
     for row in chosen.values():
@@ -456,6 +512,7 @@ def run():
 
     gpus = GPUs()
     cpu_before, cores_before = cpu_times()
+    disk_before = disk_counters()
     net_before, procs_before = network(), {}
     last = time.monotonic()
     _, _, _, procs_before = process_table({}, 0, 1, 0, me)
@@ -483,6 +540,9 @@ def run():
         deadline = now + interval
         cpu_now, cores_now = cpu_times()
         net_now = network()
+        disk_now = disk_counters()
+        disk = disk_rates(disk_before, disk_now, elapsed)
+        disk_before = disk_now
         mem = memory()
         rows, activity, count, procs_before = process_table(procs_before, elapsed, max(1, len(cores_now)), mem['total'], me)
         gpu_list, gpu_note = gpus.sample()
@@ -505,7 +565,7 @@ def run():
               'cpu': {'total': round(busy(cpu_now, cpu_before), 1), 'user': round(share(cpu_now, cpu_before, 2), 1),
                       'system': round(share(cpu_now, cpu_before, 3), 1), 'iowait': round(share(cpu_now, cpu_before, 4), 1),
                       'cores': cores},
-              'memory': mem, 'gpus': gpu_list, 'gpuNote': gpu_note, 'network': interfaces,
+              'disk': disk, 'memory': mem, 'gpus': gpu_list, 'gpuNote': gpu_note, 'network': interfaces,
               'processes': rows, 'processActivity': activity, 'processCount': count})
         cpu_before, cores_before, net_before = cpu_now, cores_now, net_now
 

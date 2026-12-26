@@ -355,6 +355,7 @@ pub fn metric_value(m: HistoryMetric, p: &Point) -> Option<f64> {
         HistoryMetric::Memory => Some(p.memory),
         HistoryMetric::Gpu => p.gpu.filter(|v| v.is_finite()),
         HistoryMetric::Network => Some(p.rx),
+        HistoryMetric::Disk => disk_present(p).then_some(p.disk_read),
     }
 }
 
@@ -367,6 +368,7 @@ pub fn metric_label(m: HistoryMetric, p: &Point) -> String {
             Some(value) => pct0(Some(value)),
             None => "Unavailable".into(),
         },
+        HistoryMetric::Disk => if disk_present(p) { format!("R {} W {}", format_rate(p.disk_read),format_rate(p.disk_write)) } else { "—".into() },
         HistoryMetric::Network => format!("↓{} ↑{}", format_rate(p.rx), format_rate(p.tx)),
     }
 }
@@ -377,6 +379,7 @@ pub fn metric_key(m: HistoryMetric) -> &'static str {
         HistoryMetric::Memory => "memory",
         HistoryMetric::Gpu => "gpu",
         HistoryMetric::Network => "network",
+        HistoryMetric::Disk => "disk",
     }
 }
 
@@ -385,6 +388,7 @@ pub fn metric_from_key(k: &str) -> HistoryMetric {
         "memory" => HistoryMetric::Memory,
         "gpu" => HistoryMetric::Gpu,
         "network" => HistoryMetric::Network,
+        "disk" => HistoryMetric::Disk,
         _ => HistoryMetric::Cpu,
     }
 }
@@ -540,6 +544,12 @@ pub fn readout_text(data: &HistoryData, ms: i64, alerts: &[SystemEvent]) -> Stri
         s.push_str(&format!(" · GPU {gpu}"));
     }
     s.push_str(&format!(" · In {} · Out {}", format_rate(p.rx), format_rate(p.tx)));
+    if disk_present(p) {
+        s.push_str(&format!(" · Read {} · Write {}", format_rate(p.disk_read), format_rate(p.disk_write)));
+        if let Some(v) = p.disk_active {
+            s.push_str(&format!(" · {v:.0}% active"));
+        }
+    }
     for e in alerts {
         s.push_str(" · ");
         s.push_str(&e.title);
@@ -675,6 +685,14 @@ impl AppState {
             if ws.monitor_running {
                 let m = if ws.mon.machine.is_empty() { "local".to_string() } else { ws.mon.machine.clone() };
                 out.push(normalize_machine(&m));
+            }
+        }
+        for server in &self.server.parked {
+            if server.machine.monitor_status().running {
+                let key = normalize_machine(&server.machine.status().machine);
+                if !out.contains(&key) {
+                    out.push(key);
+                }
             }
         }
         out
@@ -1483,4 +1501,8 @@ mod tests {
         s.set_history_range(900);
         assert!(!s.hist.pinned);
     }
+}
+
+pub(super) fn disk_present(p: &Point) -> bool {
+    p.disk_active.is_some() || p.disk_read > 0.0 || p.disk_write > 0.0
 }

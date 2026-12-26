@@ -124,6 +124,8 @@ pub struct StatusLine {
 /// `ssh_user_edit`, `ssh_path_edit` and the scan switches in `ssh`).
 #[derive(Default)]
 pub struct ServerUi {
+    pub parked: Vec<Parked>,
+    pub history: Vec<RemoteScan>,
     pub profiles: profiles::Profiles,
     pub transfers: transfers::Transfers,
     pub port_edit: TextEdit,
@@ -286,7 +288,131 @@ pub fn connect(s: &mut AppState) {
 
 /// Closes the server connection when the app quits (`shell::shutdown`).
 pub fn shutdown(s: &mut AppState) {
+    for parked in s.server.parked.drain(..) {
+        close_later(parked.machine);
+    }
     close_machine(s);
+}
+
+pub struct Parked {
+    pub machine: RemoteMachine,
+    pub label: String,
+    options: ScanOptions,
+    storage: StorageWs,
+    host: String,
+    port: String,
+    user: String,
+}
+
+pub struct RemoteScan {
+    pub machine: String,
+    pub path: String,
+    pub mode: String,
+    pub size: i64,
+    pub at: i64,
+    pub incomplete: bool,
+}
+
+pub fn switchable(s: &AppState) -> bool {
+    !s.server.connecting
+        && !s.server.scan_active
+        && !s.server.transfers.active()
+        && s.server.download.is_none()
+        && s.remote.mon.pending.is_empty()
+        && s.server.trust.is_none()
+        && s.storage_ui.confirm.is_none()
+        && s.act.confirm.is_none()
+}
+
+/// Keep the connection and its history hook running, but retire its view pollers.
+/// Never carry a file-transfer grant, password or process action to the next server.
+pub fn park(s: &mut AppState) {
+    if !s.server.connected || !switchable(s) {
+        return;
+    }
+    let Some(machine) = s.server.machine.take() else {
+        return;
+    };
+    s.remote.mon.generation.fetch_add(1, Ordering::SeqCst);
+    s.server.poll_gen.fetch_add(1, Ordering::SeqCst);
+    let generation = s.remote.mon.generation.clone();
+    let previous = std::mem::take(&mut s.remote);
+    s.remote.mon.generation = generation;
+    s.server.parked.push(Parked {
+        machine,
+        label: s.server.who.clone(),
+        options: s.server.scan_opts.clone(),
+        storage: previous.storage,
+        host: s.ssh.host.clone(),
+        port: s.server.port_edit.text.clone(),
+        user: s.ssh.user.clone(),
+    });
+    close_machine(s);
+    clear_secrets(s);
+    s.server.who.clear();
+    s.server.last_copy = None;
+    s.ssh_host_edit = TextEdit::default();
+    s.ssh_user_edit = TextEdit::default();
+    s.ssh_path_edit.text = "/".into();
+    s.server.port_edit = TextEdit::default();
+    s.server.method = AuthMethod::Auto;
+    s.server.key_file_edit = TextEdit::default();
+    s.server.profiles.clear_selected();
+    s.search_edit = TextEdit::default();
+    s.ssh.host.clear();
+    s.ssh.user.clear();
+    super::processes::reset(s, MachineTab::Remote);
+    set_status(s, "Server remains connected. Enter another address or switch back.", false, false);
+}
+
+pub fn resume(s: &mut AppState, index: usize) {
+    if !switchable(s) || index >= s.server.parked.len() {
+        return;
+    }
+    if s.server.connected {
+        park(s);
+    }
+    if s.server.machine.is_some() {
+        return;
+    }
+    let parked = s.server.parked.remove(index);
+    s.server.who = parked.label;
+    s.ssh_host_edit.text = parked.host;
+    s.ssh_user_edit.text = parked.user;
+    s.server.port_edit.text = parked.port;
+    s.ssh_path_edit.text = parked.options.path.clone();
+    s.ssh.stay_on_fs = parked.options.skip_virtual;
+    s.ssh.fast_helper = parked.options.server_helper;
+    s.sync_ssh_from_edits();
+    clear_secrets(s);
+    s.server.transfers.reset();
+    s.server.scan_opts = parked.options;
+    s.server.connected = true;
+    s.remote.storage = parked.storage;
+    s.server.machine = Some(parked.machine);
+    s.server.monitor_attached = false;
+    s.search_edit = TextEdit::default();
+    st::exit_files(s);
+    set_status(s, "Switched to connected server.", false, false);
+    start_poller(s);
+    poll(s);
+    if s.remote.storage.results.is_some() {
+        st::refresh_tab(s, MachineTab::Remote);
+    }
+}
+pub fn disconnect(s: &mut AppState) {
+    if !switchable(s) {
+        return;
+    }
+    close_machine(s);
+    reset_storage(s, None);
+    s.server.who.clear();
+    set_status(s, "Disconnected.", false, false);
+}
+pub fn close_parked(s: &mut AppState, index: usize) {
+    if index < s.server.parked.len() {
+        close_later(s.server.parked.remove(index).machine);
+    }
 }
 
 /// Stops and forgets the current server: its monitor, scan, results and session.
@@ -742,6 +868,21 @@ fn poll_scan(s: &mut AppState, m: &RemoteMachine, status: &MachineStatus) {
             st.partial = false;
             st.placeholder = Some(Placeholder { text: "No results.".into(), done: true });
             st.footer = "Ready".into();
+        }
+        if sc.phase == ScanPhase::Done && !sc.cancelled && sc.error.is_empty() {
+            let history = &mut s.server.history;
+            history.insert(
+                0,
+                RemoteScan {
+                    machine: status.machine.clone(),
+                    path: sc.root_path.clone(),
+                    mode: sc.mode.clone(),
+                    size: sc.size,
+                    at: chrono::Utc::now().timestamp_millis(),
+                    incomplete: sc.error_count > 0,
+                },
+            );
+            history.truncate(80);
         }
         let (text, error) = finished_text(sc);
         set_status(s, text, error, false);

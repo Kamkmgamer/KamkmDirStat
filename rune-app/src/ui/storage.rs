@@ -23,7 +23,8 @@ use rune::{
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-mod duplicates;
+pub(super) mod duplicates;
+pub(super) mod tools;
 pub(super) mod insights;
 mod snapshots;
 
@@ -278,6 +279,13 @@ fn toolbar(s: &AppState, p: Palette, width: f32) -> El {
             )
             .child(kbd(if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl F" }, p));
         right = right.child(field);
+    }
+    if s.machine_tab == MachineTab::Local {
+        right = right.child(
+            btn_sm("storage-tools", None, "Tools", false, p)
+                .help("Advanced search, reports, scheduled scans and alerts")
+                .on_press(tools::open),
+        );
     }
     if stw.ready() {
         // Up is hidden at the top folder, but stays in the tree (at zero width) so it is
@@ -710,6 +718,9 @@ fn search_panel(s: &AppState, p: Palette) -> El {
         pills = pills.child(pill(&format!("kind-{label}"), label, on, p).on_press(move |s: &mut AppState| st::set_kind(s, kind)));
     }
     bar = bar.child(pills);
+    if s.machine_tab == MachineTab::Local && !stw.meta.demo && stw.insights.current.is_some() {
+        bar = bar.child(btn_sm("search-advanced", None, "Advanced", false, p).on_press(tools::from_search));
+    }
     bar = bar.child(
         row()
             .key("ext-filter")
@@ -1255,6 +1266,17 @@ fn treemap_section(s: &AppState, p: Palette) -> El {
         }
     }
 
+    let mut controls = row().center_y().gap(8.0);
+    if stw.insights.comparison.is_some() {
+        controls = controls.child(
+            btn_sm("growth-map", None, "Growth", stw.insights.heat, p)
+                .help("Overlay the largest folder changes since the selected baseline · orange grew, blue shrank")
+                .on_press(|s: &mut AppState| {
+                    let state = &mut sw_mut(s).insights;
+                    state.heat = !state.heat;
+                }),
+        );
+    }
     let names_on = s.settings.map_labels;
     let names = row()
         .key("map-names")
@@ -1285,7 +1307,7 @@ fn treemap_section(s: &AppState, p: Palette) -> El {
         .justify_between()
         .child(lead)
         .child(legend)
-        .child(names);
+        .child(controls.child(names));
 
     panel(p).grow(1.0).min_h(160.0).child(head).child(rule(p)).child(map_body(stw, p))
 }
@@ -1402,6 +1424,34 @@ fn map_body(stw: &StorageWs, p: Palette) -> El {
     );
     canvas_box = canvas_box.child(base);
 
+    if stw.insights.heat
+        && let Some(comparison) = &stw.insights.comparison
+        && let Some(view) = &stw.view
+    {
+        let trail: Vec<_> = view.trail.iter().map(|part| part.name.clone()).collect();
+        let base = std::path::PathBuf::from(crate::backend::tree_store::join_path(&trail, true));
+        let max = comparison.folders.rows.first().map_or(1., |f| f.delta().unsigned_abs() as f32);
+        for change in &comparison.folders.rows {
+            let path = std::path::Path::new(&change.path);
+            let name = if path.parent() == Some(&base) {
+                path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            } else if trail.len() == 1 && !base.is_absolute() {
+                change.path.clone()
+            } else {
+                continue;
+            };
+            if let Some(&[x, y, right, bottom]) = tm.tops.get(&(true, name)) {
+                let a = 0.13 + 0.32 * (change.delta().unsigned_abs() as f32 / max).sqrt();
+                let color = if change.delta() > 0 {
+                    Color { r: 1., g: 0.36, b: 0., a }
+                } else {
+                    Color { r: 0.1, g: 0.5, b: 1., a }
+                };
+                canvas_box = canvas_box.child(el().size(right - x, bottom - y).absolute(x, y).fill(color));
+            }
+        }
+    }
+
     // The outline: the block under the pointer, or the block of the hovered list row.
     let outline = stw
         .map_hover
@@ -1494,6 +1544,9 @@ pub(crate) fn toast_view(s: &AppState, p: Palette) -> Option<El> {
 pub fn view(s: &AppState, p: Palette, width: f32) -> El {
     let ws = s.active_ws();
     let stw = &ws.storage;
+    if s.tools.open && s.machine_tab == MachineTab::Local {
+        return tools::view(s, p);
+    }
     let content = if stw.insights.open {
         insights::view(s, p)
     } else if stw.clean_on() {

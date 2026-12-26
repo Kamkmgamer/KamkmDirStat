@@ -418,6 +418,7 @@ impl MacSampler {
             let name = if pid == 0 { "kernel_task".to_string() } else { b.name };
             let user = self.user(b.uid);
             rows.push(ProcessSample {
+                io_bps: None,
                 pid: pid as u32,
                 name,
                 user,

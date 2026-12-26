@@ -878,3 +878,52 @@ pub(crate) mod live {
         m.close();
     }
 }
+
+#[test]
+fn sftp_folder_download_resumes_and_refuses_conflicts() {
+    let remote = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(remote.path().join("data/nested")).unwrap();
+    std::fs::write(remote.path().join("data/nested/sample"), b"abc").unwrap();
+    let server = server::start(Opts { root: Some(remote.path().to_path_buf()), ..Default::default() });
+    let session = server.session();
+    let channel = session.sftp().unwrap();
+    let copy = |stop| channel.transfer_folder(local.path(), "/data", false, &mut |_, _| {}, &AtomicBool::new(stop));
+    assert_eq!(copy(false).unwrap(), 3);
+    let dropped = tempfile::tempdir().unwrap();
+    let download = |name| channel.download_into(name, dropped.path(), &mut |_, _| {}, &AtomicBool::new(false));
+    assert_eq!(download("/data").unwrap(), 3);
+    assert_eq!(download("/data").unwrap(), 0);
+    assert_eq!(download("/data/nested/sample").unwrap(), 3);
+    assert!(download("/data/nested/sample").is_err());
+    assert!(download("/data/..").is_err());
+    assert_eq!(std::fs::read(dropped.path().join("sample")).unwrap(), b"abc");
+    let location = local.path().join("nested/sample");
+    assert_eq!(std::fs::read(&location).unwrap(), b"abc");
+    assert_eq!(copy(false).unwrap(), 0);
+    std::fs::write(&location, b"xyz").unwrap();
+    assert!(copy(false).is_err());
+    assert!(copy(true).is_err());
+    assert_eq!(std::fs::read(location).unwrap(), b"xyz");
+    channel.close();
+}
+
+#[test]
+fn sftp_folder_upload_resumes_and_refuses_conflicts() {
+    let remote = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(local.path().join("nested/empty")).unwrap();
+    let file = local.path().join("nested/sample");
+    std::fs::write(&file, b"abc").unwrap();
+    let server = server::start(Opts { root: Some(remote.path().to_path_buf()), writable: true, ..Default::default() });
+    let session = server.session();
+    let channel = session.sftp().unwrap();
+    let copy = || channel.transfer_folder(local.path(), "/data", true, &mut |_, _| {}, &AtomicBool::new(false));
+    assert_eq!(copy().unwrap(), 3);
+    assert!(remote.path().join("data/nested/empty").is_dir());
+    assert_eq!(copy().unwrap(), 0);
+    std::fs::write(file, b"xyz").unwrap();
+    assert!(copy().is_err());
+    assert_eq!(std::fs::read(remote.path().join("data/nested/sample")).unwrap(), b"abc");
+    channel.close();
+}

@@ -10,7 +10,7 @@ Inspect disk usage on this PC (one, some or all drives, or a folder) and on SSH-
 
 ## This PC and SSH server
 
-This PC and one SSH server are separate tabs that run side by side. This PC is monitored from start-up, and connecting to a server adds a second monitor and a second scan beside it. Switching tabs changes only what is shown: the machine in the background keeps monitoring, keeps recording its history and keeps its finished scan and the folder it was browsing. Searches, the folder list, the map and opening files follow the selected tab.
+This PC and the SSH server workspace run side by side. The server panel can keep multiple connections open. Switching servers restores the selected scan and folder while background monitors continue recording history. File transfer permissions reset on each switch. Searches, the folder list and the map follow the selected machine.
 
 ## Deleting and cleaning up
 

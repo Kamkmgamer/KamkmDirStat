@@ -22,6 +22,7 @@ pub const MAX_REPORTED_ERRORS: usize = 200;
 /// threads; the UI reads it at any time. [`ScanProgress::cancel`] stops a scan promptly.
 #[derive(Debug, Default)]
 pub struct ScanProgress {
+    exclusions: Option<regex::RegexSet>,
     pub files: AtomicUsize,
     pub dirs: AtomicUsize,
     pub bytes: AtomicU64,
@@ -50,6 +51,40 @@ pub struct ProgressSnapshot {
 }
 
 impl ScanProgress {
+    /// A bare glob matches a single name anywhere. A path glob matches the full path.
+    pub fn filtered(patterns: &str) -> Result<Self, String> {
+        let mut rules = Vec::new();
+        for glob in patterns.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if glob.len() > 512 || rules.len() >= 100 {
+                return Err("Use up to 100 exclusions of at most 512 bytes each.".into());
+            }
+            let body = regex::escape(&glob.replace('\\', "/")).replace(r"\*", ".*").replace(r"\?", ".");
+            rules.push(format!("^{body}$"));
+        }
+        let exclusions = if rules.is_empty() {
+            None
+        } else {
+            Some(
+                regex::RegexSetBuilder::new(rules)
+                    .case_insensitive(cfg!(windows))
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            )
+        };
+        Ok(Self { exclusions, ..Default::default() })
+    }
+
+    fn apply_exclusions(&self, path: &str, entries: &mut Vec<Entry>) {
+        if let Some(rules) = &self.exclusions {
+            let dir = path.replace('\\', "/");
+            let dir = dir.trim_end_matches('/');
+            entries.retain(|e| {
+                let name = e.name.to_string_lossy();
+                !rules.is_match(&name) && !rules.is_match(format!("{dir}/{name}").as_str())
+            });
+        }
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -357,7 +392,7 @@ fn scan_local_inner<P: AsRef<Path>>(paths: &[P], progress: &ScanProgress) -> Res
         if progress.is_cancelled() {
             break;
         }
-        let (handled, damaged, err) = if DIRECT_NTFS.load(Ordering::Relaxed) {
+        let (handled, damaged, err) = if progress.exclusions.is_none() && DIRECT_NTFS.load(Ordering::Relaxed) {
             scan_ntfs_root(path, *node, &tree, progress)
         } else {
             (false, 0, Some(NtfsError::NotNtfs))
@@ -636,6 +671,7 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
             progress.try_set_current_path(&job.path);
         }
         let (mut entries, err) = BUFFER.with(|b| fslist::read(&h, &mut b.borrow_mut()));
+        progress.apply_exclusions(&job.path, &mut entries);
         let subs = add_entries(tree, progress, job.node, &job.path, &mut entries, err);
         if subs.is_empty() {
             return Vec::new();
@@ -679,6 +715,7 @@ fn walk(tree: &Mutex<ScanTree>, progress: &ScanProgress, root: usize, root_path:
             progress.try_set_current_path(&job.display);
         }
         let (mut entries, err) = fslist::list(&job.path, device);
+        progress.apply_exclusions(&job.display, &mut entries);
         let subs = add_entries(tree, progress, job.node, &job.display, &mut entries, err);
         entries
             .into_iter()

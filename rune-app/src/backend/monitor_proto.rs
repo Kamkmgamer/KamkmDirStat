@@ -256,6 +256,7 @@ struct WireInterface {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WireProcess {
+    io: Option<[f64; 2]>,
     pid: f64,
     ppid: f64,
     start: f64,
@@ -273,6 +274,7 @@ struct WireProcess {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct WireSample {
+    disk: Option<super::monitor::DiskSample>,
     time: f64,
     uptime: f64,
     load: Vec<f64>,
@@ -305,6 +307,7 @@ fn convert_process(p: WireProcess, local_app_pid: Option<u32>) -> ProcessSample 
         kernel: p.kernel,
         protected: p.protected || (local_app_pid.is_some() && Some(ppid) == local_app_pid),
         cmd: p.cmd,
+        io_bps: p.io,
     }
 }
 
@@ -359,6 +362,7 @@ fn convert_wire_sample(w: WireSample, hello: Option<&MonitorHello>, opts: &Proto
             .map(|g| GpuSample::new(&g.vendor, &g.name, g.util, g.mem_used, g.mem_total, g.temp, g.power))
             .collect(),
         gpu_note: w.gpu_note,
+        disk: w.disk,
         interfaces: w
             .network
             .iter()

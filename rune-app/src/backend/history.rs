@@ -749,6 +749,7 @@ struct Inner {
 /// Every computer's history. See the module documentation.
 #[derive(Clone)]
 pub struct HistoryStore {
+    limits: Arc<Mutex<[u8; 3]>>,
     dir: Option<PathBuf>,
     inner: Arc<Mutex<Inner>>,
 }
@@ -774,12 +775,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl HistoryStore {
     /// History kept in memory and never saved.
     pub fn memory() -> Self {
-        Self { dir: None, inner: Arc::default() }
+        Self { limits: Arc::new(Mutex::new([90, 90, 95])), dir: None, inner: Arc::default() }
     }
 
     /// History saved in `dir`, a file per computer.
     pub fn with_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: Some(dir.into()), inner: Arc::default() }
+        Self { limits: Arc::new(Mutex::new([90, 90, 95])), dir: Some(dir.into()), inner: Arc::default() }
     }
 
     /// Like [`HistoryStore::default`], and starts loading this computer's history on a
@@ -831,11 +832,16 @@ impl HistoryStore {
         self.run_loaded(&machine, &mut guard, f)
     }
 
+    pub fn set_limits(&self, limits: [u8; 3]) {
+        *lock(&self.limits) = limits.map(|v| v.clamp(20, 100));
+    }
+
     fn run_loaded<R>(&self, machine: &str, slot: &mut Slot, f: impl FnOnce(&mut MachineHistory) -> R) -> Result<R, String> {
         if let Some(e) = &slot.error {
             return Err(e.clone());
         }
         let h = slot.history.as_mut().ok_or("Monitoring history is unavailable")?;
+        h.limits = *lock(&self.limits);
         let pending = lock(&self.inner).pending.remove(machine).unwrap_or_default();
         for s in &pending {
             s.record_into(h, None);
@@ -939,6 +945,10 @@ impl HistoryStore {
             gpu: gpu_average(s).map(f64::from),
             rx: s.net_rx_bps,
             tx: s.net_tx_bps,
+            disk_read: s.disk.map_or(0.0, |d| d.read),
+            disk_write: s.disk.map_or(0.0, |d| d.write),
+            disk_active: s.disk.and_then(|d| d.active),
+            cpu_temp: s.disk.and_then(|d| d.temp_c),
             ..Default::default()
         }
     }

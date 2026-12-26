@@ -31,7 +31,7 @@ mod tools;
 pub(crate) use archive::{
     inspect_archive_in_storage, open_archive, open_create_dialog, start_extract, start_verify,
 };
-pub(crate) use shelf::toggle as toggle_shelf;
+pub(crate) use shelf::{assign_label, tag_key, toggle as toggle_shelf};
 pub(crate) use tools::{
     open_convert_dialog, open_file_locks, open_sessions_dialog, refresh_file_locks,
 };
@@ -212,7 +212,7 @@ pub struct Explorer {
     entries: Arc<Vec<Entry>>,
     row_meta: RefCell<((u64, u64), HashMap<usize, RowMeta>)>,
     tags_revision: u64,
-    folder_tags_cache: RefCell<Option<((u64, u64, usize), Arc<HashMap<String, &'static str>>)>>,
+    folder_tags_cache: RefCell<Option<((u64, u64, usize), Arc<HashMap<String, String>>)>>,
     order: Vec<usize>,
     selected: BTreeSet<usize>,
     cursor: Option<usize>,
@@ -629,7 +629,7 @@ fn reorder(state: &mut AppState) {
         return;
     }
     let (tag_filter, text_query) = if local {
-        shelf::parse_tag_filter(&state.explorer.query)
+        shelf::parse_tag_filter(&state.explorer.query, &state.settings.storage_tools.tag_colors)
     } else {
         (None, state.explorer.query.clone())
     };
@@ -638,7 +638,7 @@ fn reorder(state: &mut AppState) {
         let entries = &state.explorer.entries;
         (0..entries.len())
             .filter(|&i| match shelf::lookup_folder_tag(&ftags, entries[i].name.as_ref()) {
-                Some(t) => want == "any" || want == "*" || t == want,
+                Some(t) => want == "any" || want == "*" || t.eq_ignore_ascii_case(&want),
                 None => false,
             })
             .collect()
@@ -2276,7 +2276,7 @@ fn item_row(
     palette: Palette,
     height: f32,
     table_width: f32,
-    folder_tags: &HashMap<String, &'static str>,
+    folder_tags: &HashMap<String, String>,
 ) -> El {
     let browser = &state.explorer;
     if index >= browser.order.len() {
@@ -2340,7 +2340,7 @@ fn item_row(
                 .max_w((table_width - 16.0).max(20.0))
                 .gap(5.0)
                 .center_y()
-                .child(shelf::tag_dot(tid))
+                .child(shelf::tag_dot(state, tid))
                 .child(name)
         } else {
             name.max_w((table_width - 16.0).max(20.0))
@@ -2352,7 +2352,7 @@ fn item_row(
     let size = height - 6.0;
     line = line.child(media::icon(state, index, palette, size, size));
     if let Some(tid) = tag {
-        line = line.child(shelf::tag_dot(tid));
+        line = line.child(shelf::tag_dot(state, tid));
     }
     line = line.child(name.grow(1.0));
     if let Some(status) = cmp_status {
@@ -2464,8 +2464,8 @@ pub(super) fn set_global_drop_hover(s: &mut AppState, over: bool, paths: Option<
     media::set_drop_hover(s, over, paths);
 }
 
-fn cached_folder_tags(state: &AppState) -> Arc<HashMap<String, &'static str>> {
-    static EMPTY: std::sync::LazyLock<Arc<HashMap<String, &'static str>>> =
+fn cached_folder_tags(state: &AppState) -> Arc<HashMap<String, String>> {
+    static EMPTY: std::sync::LazyLock<Arc<HashMap<String, String>>> =
         std::sync::LazyLock::new(Arc::default);
     if state.machine_tab != MachineTab::Local || state.settings.file_tags.is_empty() {
         return Arc::clone(&EMPTY);

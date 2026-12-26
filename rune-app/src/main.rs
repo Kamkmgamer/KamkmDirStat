@@ -712,6 +712,21 @@ mod tests {
     }
 
     #[test]
+    fn storage_tools_can_be_opened_and_closed_in_the_native_view() {
+        let mut rt = storage_runtime();
+        tap(&mut rt, "tab-Storage");
+        tap(&mut rt, "storage-tools");
+        assert!(rt.state.tools.open);
+        for page in ["tools-Search", "tools-Analyze", "tools-Hardware", "tools-Automation"] {
+            tap(&mut rt, page);
+            let scroll = page.replace("tools-", "tools-scroll-");
+            assert!(rt.find(&scroll).is_some(), "could not switch to {page}");
+        }
+        tap(&mut rt, "tools-close");
+        assert!(!rt.state.tools.open);
+    }
+
+    #[test]
     fn storage_navigation_search_and_cleanup_work() {
         use crate::ui::storage_state::{self as st, SortKey};
         let mut rt = storage_runtime();

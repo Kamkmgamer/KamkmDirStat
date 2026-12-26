@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 const RETENTION: usize = 8;
 pub(super) const PAGE_SIZE: usize = 100;
-const CHANGE_LIMIT: usize = 500;
+pub(super) const CHANGE_LIMIT: usize = 500;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Header {
@@ -23,6 +23,7 @@ pub(super) struct Header {
 
 #[derive(Clone)]
 pub(super) struct Snapshot {
+    roots: Vec<PathBuf>,
     pub header: Header,
     pub path: PathBuf,
 }
@@ -378,7 +379,8 @@ pub(super) fn record(
             let _ = fs::remove_file(old);
         }
     }
-    Ok(Snapshot { header, path })
+    let roots = roots.into_iter().filter(|p| !p.contains('\0')).map(PathBuf::from).collect();
+    Ok(Snapshot { header, path, roots })
 }
 
 fn paths(folder: &Path) -> io::Result<Vec<PathBuf>> {
@@ -409,6 +411,7 @@ pub(super) fn history(
         match Reader::open(&path) {
             Ok(reader) => answer.push(Snapshot {
                 header: reader.header,
+                roots: current.roots.clone(),
                 path,
             }),
             Err(_) => unreadable += 1,
@@ -417,6 +420,7 @@ pub(super) fn history(
     Ok((answer, unreadable))
 }
 
+#[derive(Clone, Serialize)]
 pub(super) struct Change {
     pub path: String,
     pub before: Option<u64>,
@@ -429,7 +433,7 @@ impl Change {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct Changes {
     pub count: usize,
     pub rows: Vec<Change>,
@@ -455,12 +459,14 @@ impl Changes {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize)]
 pub(super) struct Comparison {
     pub added: Changes,
     pub removed: Changes,
     pub changed: Changes,
     pub growth: Changes,
+    pub folders: Changes,
+    pub applications: Changes,
 }
 
 pub(super) fn compare(
@@ -468,6 +474,7 @@ pub(super) fn compare(
     new: &Snapshot,
     cancel: &AtomicBool,
 ) -> io::Result<Comparison> {
+    let roots = &new.roots;
     let (mut old, mut new) = (Reader::open(&old.path)?, Reader::open(&new.path)?);
     let mut has_old = old.advance_raw()?;
     let mut has_new = new.advance_raw()?;
@@ -478,6 +485,27 @@ pub(super) fn compare(
     let mut old_parsed = false;
     let mut new_parsed = false;
     let mut out = Comparison::default();
+    // Accumulate before trimming the individual-file lists. Small files often
+    // account for most of the growth in caches and build trees.
+    let mut folders = std::collections::HashMap::<String, (u64, u64)>::new();
+    let mut applications = std::collections::HashMap::<String, (u64, u64)>::new();
+    let mut tally = |path: &str, before: u64, after: u64| {
+        if let Some(name) = super::tools::application(path) {
+            let totals = applications.entry(name).or_default();
+            totals.0 = totals.0.saturating_add(before);
+            totals.1 = totals.1.saturating_add(after);
+        }
+        for folder in Path::new(path).ancestors().skip(1) {
+            let k = folder.as_os_str().to_string_lossy();
+            let totals =
+                if let Some(v) = folders.get_mut(k.as_ref()) { v } else { folders.entry(k.into_owned()).or_default() };
+            totals.0 = totals.0.saturating_add(before);
+            totals.1 = totals.1.saturating_add(after);
+            if roots.iter().any(|root| root == folder) {
+                break;
+            }
+        }
+    };
     while has_old || has_new {
         cancelled(cancel)?;
         if has_old && has_new && old.raw_line() == new.raw_line() {
@@ -502,6 +530,7 @@ pub(super) fn compare(
         };
         let change = match order {
             Ordering::Less => {
+                tally(&old_path, old_bytes, 0);
                 out.removed.add(Change {
                     path: old_path.clone(),
                     before: Some(old_bytes),
@@ -538,6 +567,7 @@ pub(super) fn compare(
                 }
             }
         };
+        tally(&change.path, change.before.unwrap_or_default(), change.after.unwrap_or_default());
         if change.delta() > 0 {
             out.growth.add(Change {
                 path: change.path.clone(),
@@ -551,7 +581,19 @@ pub(super) fn compare(
             out.added.add(change);
         }
     }
+    for (path, (before, after)) in applications {
+        if before != after {
+            out.applications.add(Change { path, before: Some(before), after: Some(after) });
+        }
+    }
+    for (path, (before, after)) in folders {
+        if before != after {
+            out.folders.add(Change { path, before: Some(before), after: Some(after) });
+        }
+    }
     for rows in [
+        &mut out.folders,
+        &mut out.applications,
         &mut out.added,
         &mut out.removed,
         &mut out.changed,

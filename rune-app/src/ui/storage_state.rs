@@ -119,6 +119,7 @@ impl CleanView {
 /// What a finished scan left beside its results.
 #[derive(Default, Clone)]
 pub struct ScanMeta {
+    pub exclusions: String,
     /// The scanned folders, which deletes must stay inside.
     pub roots: Vec<String>,
     /// Clean up's plan, made from the tree before it moved to the store.
@@ -437,7 +438,7 @@ pub fn natural_cmp(a: &str, b: &str) -> CmpOrdering {
 #[derive(Debug, Clone)]
 pub enum PendingAction {
     RecycleLive(Vec<String>),
-    TrashDuplicate { path: String },
+    TrashDuplicates { keeper:String, paths:Vec<String>, bytes:u64 },
     Delete { tab: MachineTab, item: ItemRef, permanent: bool },
     Run { path: String },
     /// Copy a server file to this computer and open it.
@@ -1101,12 +1102,15 @@ fn keep_scan(tree: &ScanTree, roots: Vec<String>, demo_dir: Option<PathBuf>) -> 
         Some(d) => ScanResults::store_in(tree, &d)?,
         None => ScanResults::store(tree)?,
     };
-    Ok((results, ScanMeta { roots, plan, plan_nodes: Arc::new(plan_nodes), demo, archive_path: None }))
+    Ok((
+        results,
+        ScanMeta { exclusions: String::new(), roots, plan, plan_nodes: Arc::new(plan_nodes), demo, archive_path: None },
+    ))
 }
 
 /// Starts a scan of the drives ticked in the sidebar, or of the folder typed there.
 pub fn start_local_scan(s: &mut AppState) {
-    if s.local.scanning {
+    if s.local.scanning || s.storage_ui.deleting || s.local.storage.clean.as_ref().is_some_and(CleanView::busy) {
         return;
     }
     let folder = s.local_folder_edit.text.trim().to_string();
@@ -1119,6 +1123,15 @@ pub fn start_local_scan(s: &mut AppState) {
         s.local.scan_error = Some("Choose at least one drive, or enter a folder.".into());
         return;
     }
+    let exclusions = s.settings.storage_tools.exclusions.clone();
+    let progress = match ScanProgress::filtered(&exclusions) {
+        Ok(progress) => Arc::new(progress),
+        Err(e) => {
+            s.local.scan_error = Some(e);
+            return;
+        }
+    };
+    s.tools.reset_scan();
     // A new scan replaces the results of the last one.
     let st = &mut s.local.storage;
     st.close_results();
@@ -1129,7 +1142,6 @@ pub fn start_local_scan(s: &mut AppState) {
     st.scan_started = Some(Instant::now());
     s.search_edit = rune::TextEdit::default();
 
-    let progress = Arc::new(ScanProgress::default());
     s.local.scanning = true;
     s.local.scan_error = None;
     s.local.scan_status = "Starting the scan…".into();
@@ -1156,7 +1168,11 @@ pub fn start_local_scan(s: &mut AppState) {
             let files = r.tree.files(r.tree.root) as u64;
             let size = r.tree.size(r.tree.root).min(i64::MAX as u64) as i64;
             let (mode, error_count, errors, notes, roots) = (r.mode, r.error_count, r.errors, r.notes, r.roots);
-            let (results, meta) = keep_scan(&r.tree, roots, None).map_err(ScanError::Invalid)?;
+            let (results, mut meta) = keep_scan(&r.tree, roots, None).map_err(ScanError::Invalid)?;
+            meta.exclusions = exclusions;
+            if !meta.exclusions.is_empty() {
+                meta.plan = None;
+            }
             if prog.is_cancelled() {
                 results.close();
                 return Err(ScanError::Cancelled);
@@ -1164,6 +1180,90 @@ pub fn start_local_scan(s: &mut AppState) {
             Ok(LocalScanDone { results, meta, files, size, mode, error_count, errors, notes, tree: r.tree, secs: started.elapsed().as_secs_f64() })
         },
         move |s, res| finish_local_scan(s, &progress, res),
+    );
+}
+
+/// Reuse every other folder from the disk cache. A failed or cancelled refresh
+/// must leave the original scan intact.
+pub(super) fn rescan_folder(s: &mut AppState) {
+    let ws = &s.local.storage;
+    if s.local.scanning
+        || ws.meta.demo
+        || ws.meta.archive_path.is_some()
+        || ws.view_id == 0
+        || s.storage_ui.deleting
+        || ws.clean.is_some()
+        || ws.insights.preparing.is_some()
+    {
+        return;
+    }
+    let Some(results) = ws.results.clone() else { return };
+    let target = ws.view_id;
+    let roots = ws.meta.roots.clone();
+    let exclusions = ws.meta.exclusions.clone();
+    let Ok(progress) = ScanProgress::filtered(&exclusions) else { return };
+    let progress = Arc::new(progress);
+    let work = progress.clone();
+    s.tools.reset_scan();
+    s.local.scanning = true;
+    s.local.scan_progress = Some(progress.clone());
+    s.local.scan_status = "Refreshing selected folder…".into();
+    let started = Instant::now();
+    bg(
+        s,
+        "rescan-folder",
+        move || -> Result<LocalScanDone, String> {
+            let ScanResults::Stored(store) = &*results else {
+                return Err("Local folder required.".into());
+            };
+            let path = store.path(target)?;
+            if !roots.contains(&path) {
+                check_removable_path(&roots, &path)?;
+            }
+            let r = scanner::scan_local(&[path], &work).map_err(|e| e.to_string())?;
+            let mut tree = store.splice(target, &r.tree, &work.cancelled)?;
+            tree.source_note = r.mode.footer_note();
+            let files = tree.files(tree.root) as u64;
+            let size = tree.size(tree.root) as i64;
+            let (results, mut meta) = keep_scan(&tree, roots, None)?;
+            meta.exclusions = exclusions;
+            if !meta.exclusions.is_empty() {
+                meta.plan = None;
+            }
+            Ok(LocalScanDone {
+                results,
+                meta,
+                files,
+                size,
+                mode: r.mode,
+                error_count: r.error_count,
+                errors: r.errors,
+                notes: vec![
+                    "Only the selected folder was refreshed. Other folders retain their previous sizes.".into(),
+                ],
+                tree,
+                secs: started.elapsed().as_secs_f64(),
+            })
+        },
+        move |s, result| {
+            if !s.local.scan_progress.as_ref().is_some_and(|p| Arc::ptr_eq(p, &progress)) {
+                return;
+            }
+            match result {
+                Ok(done) if !progress.is_cancelled() => {
+                    let st = &mut s.local.storage;
+                    st.close_results();
+                    *st = StorageWs::new();
+                    finish_local_scan(s, &progress, Ok(done));
+                }
+                other => {
+                    s.local.scanning = false;
+                    s.local.scan_progress = None;
+                    s.local.storage.cancelling = false;
+                    s.local.scan_status = other.err().unwrap_or_else(|| "Refresh cancelled.".into());
+                }
+            }
+        },
     );
 }
 
@@ -1214,7 +1314,11 @@ fn finish_local_scan(s: &mut AppState, progress: &Arc<ScanProgress>, res: Result
             // Make the map usable before compressing large scans. The worker
             // also drops the scan tree off the UI thread once it is done.
             let temporary = (!s.settings.keep_scan_history).then(|| s.storage_ui.session_scans.clone());
-            let roots = s.local.storage.meta.roots.clone();
+            let mut roots = s.local.storage.meta.roots.clone();
+            let exclusions = &s.local.storage.meta.exclusions;
+            if !exclusions.is_empty() {
+                roots.push(format!("\0filter={exclusions}"));
+            }
             let cancel = Arc::new(AtomicBool::new(false));
             s.local.storage.insights.preparing = Some(cancel.clone());
             let work = cancel.clone();
@@ -1254,6 +1358,12 @@ pub fn cancel_scan(s: &mut AppState) {
 
 /// Closes the results of the selected tab and frees their memory and cache files.
 pub fn clear_results(s: &mut AppState) {
+    if s.machine_tab == MachineTab::Local {
+        if s.local.scanning {
+            return;
+        }
+        s.tools.reset_scan();
+    }
     if s.machine_tab == MachineTab::Remote {
         // The report kept on the server is closed too.
         if let Err(e) = crate::ui::server_state::clear_results(s) {
@@ -1313,6 +1423,7 @@ pub fn open_archive_treemap(
         toast(s, "Wait for the current scan to finish before inspecting an archive.");
         return;
     }
+    s.tools.reset_scan();
     let archive_path = info.path.clone();
     s.machine_tab = MachineTab::Local;
     s.set_tab(ViewTab::Storage);
@@ -1760,11 +1871,14 @@ pub fn copy_path(s: &mut AppState, item: &ItemRef, tx: &mut rune::Tx) {
 
 /// Whether items of the selected tab's scan can be deleted.
 pub fn can_delete(s: &AppState) -> bool {
-    s.machine_tab == MachineTab::Local && sw(s).is_local()
+    s.machine_tab == MachineTab::Local && !s.local.scanning && sw(s).is_local()
 }
 
 /// Asks before moving an item to the Recycle Bin (Trash) or deleting it for good.
 pub fn ask_delete(s: &mut AppState, item: &ItemRef, permanent: bool) {
+    if s.local.scanning {
+        return;
+    }
     if !can_delete(s) || item.name.is_empty() {
         return;
     }
@@ -1859,65 +1973,53 @@ fn run_delete(s: &mut AppState, tab: MachineTab, item: ItemRef, permanent: bool)
     );
 }
 
-/// Asks before moving one verified exact duplicate copy to the Recycle Bin / Trash.
-pub(super) fn ask_trash_duplicate(s: &mut AppState, path: String, size: u64) {
-    if sw(s).meta.demo {
-        toast(s, DEMO_REFUSED);
-        return;
-    }
-    if s.storage_ui.deleting {
-        toast(s, "Still deleting the previous item.");
-        return;
-    }
-    let name = std::path::Path::new(&path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&path)
-        .to_owned();
-    let bin = bin_name();
-    let amount = if size > 0 { format!(" ({})", format_bytes(size)) } else { String::new() };
-    s.storage_ui.confirm = Some(StorageConfirm {
-        title: format!("Move {name} to the {bin}?"),
-        text: format!(
-            "This duplicate copy{amount} will be moved to the {bin}. Other verified copies remain untouched."
-        ),
-        detail: path.clone(),
-        detail_label: "File".into(),
-        ok: format!("Move to {bin}"),
-        action: PendingAction::TrashDuplicate { path },
-    });
-}
-
-fn run_trash_duplicate(s: &mut AppState, path: String) {
-    if s.local.storage.meta.demo {
-        toast(s, DEMO_REFUSED);
+fn run_trash_duplicates(s: &mut AppState, keeper: String, paths: Vec<String>, bytes: u64) {
+    if s.local.storage.meta.demo || s.storage_ui.deleting || s.local.scanning {
         return;
     }
     let roots = s.local.storage.meta.roots.clone();
-    if let Err(e) = check_removable_path(&roots, &path) {
-        toast_error(s, e);
+    let Some(results) = s.local.storage.results.clone() else {
         return;
-    }
-    let name = std::path::Path::new(&path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&path)
-        .to_owned();
+    };
     s.storage_ui.deleting = true;
-    toast_busy(s, format!("Moving {name} to {}…", bin_name()), None, None, None);
-    let target = path.clone();
+    toast_busy(s, "Verifying duplicate copies…".into(), None, None, None);
     bg(
         s,
-        "trash-duplicate",
-        move || (CleanupEnv::system().trash)(&target),
-        move |s, res| {
-            s.storage_ui.deleting = false;
-            match res {
-                Ok(()) => {
-                    insights::remove_trashed_duplicate(s, &path);
-                    toast(s, format!("Moved {name} to the {}.", bin_name()));
+        "trash-duplicates",
+        move || {
+            let mut moved = Vec::new();
+            let env = CleanupEnv::system();
+            let result = (|| -> Result<(), String> {
+                let ScanResults::Stored(store) = &*results else {
+                    return Err("A local scan is required.".into());
+                };
+                store.local_file(&keeper, &roots)?;
+                for path in paths {
+                    let (dir, name) = store.local_file(&path, &roots)?;
+                    check_removable_path(&roots, &keeper)?;
+                    check_removable_path(&roots, &path)?;
+                    super::storage::duplicates::verify_pair(&keeper, &path, bytes).map_err(|e| e.to_string())?;
+                    (env.trash)(&path)?;
+                    store.forget(dir, &name, &path, bytes as i64, 1);
+                    moved.push(path);
                 }
-                Err(e) => toast_error(s, e),
+                Ok(())
+            })();
+            (result, moved)
+        },
+        move |s, (result, moved)| {
+            s.storage_ui.deleting = false;
+            for path in &moved {
+                insights::remove_trashed_duplicate(s, path);
+            }
+            if !moved.is_empty() {
+                s.local.storage.types_loaded = false;
+                refresh_tab(s, MachineTab::Local);
+            }
+            let msg = format!("Moved {} copies to {}.", moved.len(), bin_name());
+            match result {
+                Ok(()) => toast(s, msg),
+                Err(e) => toast_error(s, format!("{msg} {e}")),
             }
         },
     );
@@ -1943,7 +2045,7 @@ fn scan_changed(s: &mut AppState, tab: MachineTab) {
 
 /// Whether Clean up is offered: a finished scan of this computer.
 pub fn clean_available(s: &AppState) -> bool {
-    s.machine_tab == MachineTab::Local && sw(s).is_local()
+    can_delete(s) && sw(s).meta.exclusions.is_empty()
 }
 
 /// Opens Clean up: the plan made at the end of the scan is completed on a worker thread.
@@ -2212,7 +2314,7 @@ pub fn confirm_ok(s: &mut AppState) {
     let Some(c) = s.storage_ui.confirm.take() else { return };
     match c.action {
         PendingAction::RecycleLive(paths) => super::explorer::recycle(s, paths),
-        PendingAction::TrashDuplicate { path } => run_trash_duplicate(s, path),
+        PendingAction::TrashDuplicates { keeper, paths, bytes } => run_trash_duplicates(s, keeper, paths, bytes),
         PendingAction::Delete { tab, item, permanent } => run_delete(s, tab, item, permanent),
         PendingAction::Run { path } => run_confirmed(s, path),
         PendingAction::Download { path, name } => crate::ui::server_state::download(s, path, name),

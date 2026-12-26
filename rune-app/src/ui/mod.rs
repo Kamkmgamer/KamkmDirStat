@@ -72,6 +72,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
     s.update_sample_intervals();
     preferences::poll_update(s, tx);
     let workspace_changed = storage_state::poll(s)
+        | storage::tools::poll(s, tx)
         | explorer::poll(s)
         | explorer::poll_transfers(s, tx)
         | explorer::poll_media(s, tx)

@@ -35,6 +35,7 @@ const ACTIONS: &[Action] = &[
     ("ports", "Inspect open ports and connections", ""),
     ("compare", "Compare folders in split pane", ""),
     ("compress", "Compress selected Explorer items…", ""),
+    ("storage-tools", "Storage tools, advanced search, reports, schedules and alerts", ""),
     ("insights", "Open Storage Insights (timeline & duplicates)", ""),
     ("sessions", "Explorer tab sessions", ""),
     ("shelf", "Toggle Explorer Shelf", ""),
@@ -99,7 +100,9 @@ fn run_action(s: &mut AppState, id: &str) -> bool {
         "ports" => super::ports::open(s),
         "compare" => super::explorer::run_folder_compare(s),
         "compress" => super::explorer::compress_selected(s),
+        "storage-tools" => super::storage::tools::open(s),
         "insights" => {
+            s.tools.open = false;
             s.machine_tab = crate::ui::state::MachineTab::Local;
             s.set_tab(ViewTab::Storage);
             if super::storage::insights::available(s) {

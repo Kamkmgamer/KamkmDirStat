@@ -598,12 +598,12 @@ fn sort_header(s: &AppState, label: &str, col_id: ProcSortCol, w: Option<f32>, p
     t
 }
 
-fn proc_row(sample: &Arc<MonitorSample>, index: usize, priv_: &str, pal: Palette) -> El {
+fn proc_row(sample: &Arc<MonitorSample>, index: usize, depth: usize, priv_: &str, pal: Palette) -> El {
     let p = &sample.processes[index];
     let ok = can_end(p, priv_);
     let pid = p.pid;
     let mut name_col = col().grow(1.0).min_w(0.0).h_full().justify_center().gap(1.0).clip_rounded(0.0)
-        .child(text(process_line(&p.name)).font(fs(12.5)).color(pal.text).w_full().truncate());
+        .child(text(if depth == 0 { process_line(&p.name) } else { format!("{}└ {}", "  ".repeat(depth.min(8)), process_line(&p.name)) }).font(fs(12.5)).color(pal.text).w_full().truncate());
     if !p.cmd.is_empty() {
         name_col = name_col.child(text(process_line(&p.cmd)).font(fs(10.5)).color(pal.text_faint).w_full().truncate());
     }
@@ -631,11 +631,49 @@ fn proc_row(sample: &Arc<MonitorSample>, index: usize, priv_: &str, pal: Palette
         .child(text(if p.user.is_empty() { "–".into() } else { process_line(&p.user) }).font(fs(12.0)).color(pal.text_muted).w(COL_USER).truncate())
         .child(text(format!("{:.1}%", p.cpu_pct)).font(fs(12.0)).color(pal.text).w(COL_CPU))
         .child(text(format_bytes(p.mem_bytes)).font(fs(12.0)).color(pal.text).w(COL_MEM))
+        .child(text(p.io_bps.map_or_else(|| "—".into(), |[r,w]| format_rate(r+w)))
+            .help(p.io_bps.map_or_else(|| "No I/O counters".into(), |[r,w]| format!("Read {} · Write {} · Windows includes network and device I/O", format_rate(r), format_rate(w))))
+            .w(86.0).font(fs(12.0)).color(pal.text))
         .child(row().w(COL_ACT).gap(6.0).center_y().child(end).child(kill))
+}
+
+// Iterative DFS also handles partial lists, reused parent PIDs and cycles.
+fn process_tree(sample: &MonitorSample, indices: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    use std::collections::HashMap;
+    let procs = &sample.processes;
+    let by_pid: HashMap<_, _> = indices.iter().map(|&i| (procs[i].pid, i)).collect();
+    let mut children = vec![Vec::new(); procs.len()];
+    let mut roots = Vec::new();
+    for &i in indices {
+        let p = &procs[i];
+        if let Some(&parent) = by_pid.get(&p.ppid).filter(|&&j| j != i && procs[j].start_time <= p.start_time) {
+            children[parent].push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    let mut seen = vec![false; procs.len()];
+    let mut rows = Vec::new();
+    let mut depths = Vec::new();
+    let mut stack = Vec::new();
+    for &root in roots.iter().chain(indices.iter()) {
+        stack.push((root, 0usize));
+        while let Some((i, depth)) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            rows.push(i);
+            depths.push(depth);
+            stack.extend(children[i].iter().rev().map(|&j| (j, depth + 1)));
+        }
+    }
+    (rows, depths)
 }
 
 fn process_table(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette, width: f32) -> El {
     let list = sorted_process_indices(sample, &s.proc_filter_edit.text, s.proc_sort, s.proc_sort_desc);
+    let (list, depths) =
+        if s.proc_sort == ProcSortCol::Tree { process_tree(sample, &list) } else { (list, Vec::new()) };
     let head = row()
         .w_full()
         .h(32.0)
@@ -648,7 +686,8 @@ fn process_table(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Pale
         .child(sort_header(s, "User", ProcSortCol::User, Some(COL_USER), p))
         .child(sort_header(s, "CPU", ProcSortCol::Cpu, Some(COL_CPU), p))
         .child(sort_header(s, "Memory", ProcSortCol::Memory, Some(COL_MEM), p))
-        .child(el().w(COL_ACT));
+        .child(sort_header(s, "I/O", ProcSortCol::Io, Some(86.0), p))
+        .child(sort_header(s, "Tree", ProcSortCol::Tree, Some(COL_ACT), p));
     let body: El = if list.is_empty() {
         col().w_full().padding(16.0).child(
             text(if s.proc_filter_edit.text.trim().is_empty() {
@@ -690,15 +729,18 @@ fn process_table(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Pale
                         Cow::Owned(format!("p{}:{}", process.pid, process.start_time))
                     },
                     move |_: &AppState, i| {
-                        col().w_full().child(proc_row(&row_sample, rows[i], &privs, p)).child(h_div(p.border))
+                        col()
+                            .w_full()
+                            .child(proc_row(&row_sample, rows[i], depths.get(i).copied().unwrap_or(0), &privs, p))
+                            .child(h_div(p.border))
                     },
                 ),
         )
     };
     // Keep headers and actions aligned on narrow, user-resized cards.
     let table = col().child(head).child(h_div(p.border)).child(body);
-    if width < 680.0 {
-        col().w_full().scroll_x().child(table.w(680.0).h_full())
+    if width < 782.0 {
+        col().w_full().scroll_x().child(table.w(782.0).h_full())
     } else {
         table.w_full()
     }
@@ -727,7 +769,7 @@ fn processes(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette,
                     .on_edit(|s: &mut AppState| &mut s.proc_filter_edit),
             )
     });
-    let table = memo("activity-process-table", (version, &s.proc_filter_edit.text, s.proc_sort as u8, s.proc_sort_desc, priv_, palette, width < 680.0), || {
+    let table = memo("activity-process-table", (version, &s.proc_filter_edit.text, s.proc_sort as u8, s.proc_sort_desc, priv_, palette, width < 782.0), || {
         process_table(s, sample, priv_, p, width)
     });
     let table = if let Some(detail) = super::processes::panel(s, p) {
@@ -852,6 +894,44 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
     let head = row().w_full().px(16.0).pt(14.0).pb(6.0).gap(10.0).center_y().child(heading).child(actions);
 
     let mut content = col().w_full().px(16.0).py(10.0).gap(12.0);
+    if let Some(d) = ws.monitor_sample.as_ref().and_then(|sample| sample.disk) {
+        let mut metrics = vec![format!("Read {}", format_rate(d.read)), format!("Write {}", format_rate(d.write))];
+        if let Some(v) = d.active {
+            metrics.push(format!("{v:.0}% active"));
+        }
+        if let Some(v) = d.latency_ms {
+            metrics.push(format!("{v:.1} ms / transfer"));
+        }
+        if let Some(v) = d.mhz {
+            metrics.push(format!("CPU {v:.0} MHz"));
+        }
+        if let Some(v) = d.temp_c {
+            metrics.push(format!("{v:.0} °C"));
+        }
+        content = content.child(
+            row()
+                .key("act-disk")
+                .role("button")
+                .focusable(true)
+                .label("Open disk history")
+                .w_full()
+                .px(12.)
+                .h(32.)
+                .gap(14.)
+                .center_y()
+                .radius(6.)
+                .fill(p.surface)
+                .hover(p.hover)
+                .child(text("Disk").font(fs_bold(12.)).color(p.accent_text))
+                .child(text(metrics.join("   ·   ")).font(fs(12.)).color(p.text).min_w(0.).grow(1.).truncate())
+                .child(icons::chev_right(14., p.text_muted))
+                .on_press(|s: &mut AppState| {
+                    s.history_machine = None;
+                    s.set_tab(super::state::ViewTab::History);
+                    s.history_metric = super::state::HistoryMetric::Disk;
+                }),
+        );
+    }
     if let Some(n) = &mon.notice {
         let (fill, border, fg) = match n.kind {
             NoticeKind::Error => (p.error_surface, p.error, p.error_fg),

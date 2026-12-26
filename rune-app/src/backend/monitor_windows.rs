@@ -99,6 +99,16 @@ struct SystemProcessInfo {
     base_priority: i32,
     unique_process_id: usize,
     inherited_from_unique_process_id: usize,
+    // Remaining fixed SYSTEM_PROCESS_INFORMATION fields through the I/O counts.
+    handle_count: u32,
+    session_id: u32,
+    process_key: usize,
+    virtual_peak: usize,
+    virtual_size: usize,
+    faults: u32,
+    memory_counters: [usize; 9],
+    operations: [i64; 3],
+    transferred: [u64; 3],
 }
 
 fn nt_query(class: i32, buf: *mut c_void, len: u32, size: &mut u32) -> i32 {
@@ -366,6 +376,8 @@ struct LocalProcess {
     name: String,
     cpu: f64,
     private: i64,
+    totals: [u64; 2],
+    io: Option<[f64; 2]>,
 }
 
 fn read_process_list(buf: &mut Vec<u64>) -> Vec<LocalProcess> {
@@ -410,6 +422,8 @@ fn read_process_list(buf: &mut Vec<u64>) -> Vec<LocalProcess> {
                 name,
                 cpu: (p.user_time + p.kernel_time) as f64,
                 private: p.working_set_private_size,
+                totals: [p.transferred[0], p.transferred[1]],
+                io: None,
             });
         }
         if p.next_entry_offset == 0 {
@@ -488,7 +502,8 @@ pub struct WindowsSampler {
     last_interfaces: Vec<NetIfaceSample>,
     cores: Vec<ProcessorTimes>,
     cores_buf: Vec<ProcessorTimes>,
-    proc_times: HashMap<(u32, i64), i64>,
+    proc_times: HashMap<(u32, i64), (i64, [u64; 2])>,
+    disk: disk::Sampler,
     owners: HashMap<(u32, i64), Owner>,
     sid_names: HashMap<String, String>,
     network: HashMap<u64, (u64, u64)>,
@@ -499,6 +514,8 @@ pub struct WindowsSampler {
     path_buf: Vec<u16>,
     gpu: GpuSampler,
 }
+
+mod disk;
 
 impl Default for WindowsSampler {
     fn default() -> Self {
@@ -533,6 +550,7 @@ impl WindowsSampler {
             cores: Vec::new(),
             cores_buf: Vec::new(),
             proc_times: HashMap::new(),
+            disk: disk::Sampler::start(),
             owners: HashMap::new(),
             sid_names,
             network: HashMap::new(),
@@ -597,9 +615,12 @@ impl WindowsSampler {
             let key = (p.pid, p.created);
             seen.insert(key);
             let now = p.cpu as i64;
-            let previous = self.proc_times.insert(key, now);
+            let previous = self.proc_times.insert(key, (now, p.totals));
+            p.io = previous.filter(|_| elapsed > 0.0).map(|(_, prior)| {
+                std::array::from_fn(|i| p.totals[i].saturating_sub(prior[i]) as f64 / elapsed)
+            });
             p.cpu = match previous {
-                Some(prev) if elapsed > 0.0 => (100.0 * (now - prev) as f64 / (elapsed * 1e7 * cores as f64)).max(0.0),
+                Some((prev, _)) if elapsed > 0.0 => (100.0 * (now - prev) as f64 / (elapsed * 1e7 * cores as f64)).max(0.0),
                 _ => 0.0,
             };
         }
@@ -625,6 +646,7 @@ impl WindowsSampler {
                 kernel,
                 protected: mine.contains(&p.pid) || is_critical(&p.name),
                 cmd: o.path,
+                io_bps: p.io,
             });
         }
         rows.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct).then_with(|| b.mem_bytes.cmp(&a.mem_bytes)));
@@ -802,6 +824,7 @@ impl WindowsSampler {
         } else {
             s.interfaces = self.last_interfaces.clone();
         }
+        s.disk = self.disk.latest();
         sum_network(&mut s);
         s
     }

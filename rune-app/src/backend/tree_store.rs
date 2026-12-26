@@ -177,6 +177,67 @@ impl TreeStore {
         ((size - s.size).max(0), files.saturating_sub(s.files))
     }
 
+    /// Copy untouched folder records from the cache, replacing only the requested
+    /// subtree. Read all children, including those omitted from the displayed view.
+    pub fn splice(
+        &self,
+        target: usize,
+        fresh: &ScanTree,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<ScanTree, String> {
+        let root_path = self.path(0)?;
+        if self.path(target)? != fresh.path_of(fresh.root) {
+            return Err("Refresh target changed.".into());
+        }
+        let multi = !Path::new(&root_path).is_absolute();
+        let mut tree = ScanTree::new_root(self.root_name.clone(), root_path, true);
+        let mut stack = vec![(0usize, tree.root)];
+        while let Some((id, parent)) = stack.pop() {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("Refresh cancelled.".into());
+            }
+            if id == target {
+                let mut copy = vec![(fresh.root, parent)];
+                while let Some((src, dest)) = copy.pop() {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err("Refresh cancelled.".into());
+                    }
+                    tree.set_incomplete(dest, fresh.incomplete(src));
+                    for child in fresh.children(src) {
+                        let folder = fresh.is_dir(child);
+                        let n = tree.add_node_str(
+                            dest,
+                            fresh.name(child),
+                            "",
+                            fresh.size(child),
+                            folder,
+                            fresh.incomplete(child),
+                        );
+                        if folder {
+                            copy.push((child, n));
+                        }
+                    }
+                }
+                continue;
+            }
+            let dir = self.disk().as_ref().ok_or(FOLDER_GONE)?.read(id, true)?;
+            tree.set_incomplete(parent, dir.entry.incomplete);
+            let edits = lock(&self.edits);
+            for e in dir.kids {
+                if edits.is_forgotten(id, &e.name) {
+                    continue;
+                }
+                let path = if multi && id == 0 { &e.name[..] } else { "" };
+                let child = tree.add_node_str(parent, &e.name, path, e.size.max(0) as u64, e.directory, e.incomplete);
+                if e.directory {
+                    stack.push((e.id, child));
+                }
+            }
+        }
+        tree.finalize();
+        Ok(tree)
+    }
+
     /// The number of folders in the scan.
     pub fn folders(&self) -> usize {
         self.disk().as_ref().map_or(0, |d| d.folders())
@@ -266,6 +327,27 @@ impl TreeStore {
     /// all; the window asks for [`crate::backend::search::TYPE_LIMIT`]).
     pub fn types(&self, limit: usize) -> Result<Vec<TypeStat>, String> {
         Ok(self.search_index()?.types(limit))
+    }
+
+    /// Resolve a snapshot file in the scan's immutable folder index.
+    pub fn local_file(&self, path: &str, roots: &[String]) -> Result<(usize, String), String> {
+        let root = roots.iter().find(|r| Path::new(path).starts_with(r)).ok_or(ITEM_GONE)?;
+        let rel = Path::new(path).strip_prefix(root).map_err(|_| ITEM_GONE)?;
+        let name = rel.file_name().and_then(|n| n.to_str()).ok_or(ITEM_GONE)?.to_owned();
+        let mut dir = 0;
+        {
+            let disk = self.disk();
+            let d = disk.as_ref().ok_or(ITEM_GONE)?;
+            let parents = rel.parent().ok_or(ITEM_GONE)?.iter().filter_map(|n| n.to_str());
+            for part in (roots.len() > 1).then_some(root.as_str()).into_iter().chain(parents) {
+                dir = d.find_child(dir, part)?.filter(|e| e.directory).ok_or(ITEM_GONE)?.id;
+            }
+        }
+        let item = self.item(dir, &name)?;
+        if item.dir || Path::new(&item.path) != Path::new(path) {
+            return Err(ITEM_GONE.into());
+        }
+        Ok((dir, name))
     }
 
     /// Records that `name`, in folder `dir`, was deleted, with the path, size and file

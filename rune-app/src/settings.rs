@@ -193,6 +193,8 @@ pub fn refresh_ms(value: u64) -> u64 {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default)]
+    pub storage_tools: StorageTools,
+    #[serde(default)]
     pub chart_smoothing: ChartSmoothing,
     #[serde(default)]
     pub restore_session: bool,
@@ -360,6 +362,7 @@ impl Default for Settings {
             close_to_tray: true,
             keybindings: BTreeMap::new(),
             show_fps: false,
+            storage_tools: StorageTools::default(),
             keep_scan_history: false,
             remember_folder_views: false,
             folder_views: BTreeMap::new(),
@@ -801,6 +804,37 @@ mod tests {
         assert_eq!(parse_hex_color("#0F10a2"), Some((0x0f, 0x10, 0xa2)));
         for s in ["", "#fff", "0f1012", "#0f101", "#0f10123", "#0g1012", "#+f1012", "rgb(1,2,3)"] {
             assert_eq!(parse_hex_color(s), None, "parsed {s:?}");
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StorageTools {
+    pub operation_log: bool,
+    pub recent_operations: Vec<String>,
+    pub exclusions: String,
+    pub queries: Vec<String>,
+    pub tag_colors: BTreeMap<String, String>,
+    pub limits: [u8; 3],
+    pub free_percent: u8,
+    pub schedule_days: u8,
+    pub roots: Vec<String>,
+    pub due: i64,
+}
+impl Default for StorageTools {
+    fn default() -> Self {
+        Self {
+            operation_log: false,
+            recent_operations: Vec::new(),
+            exclusions: String::new(),
+            queries: Vec::new(),
+            tag_colors: BTreeMap::new(),
+            limits: [90, 90, 95],
+            free_percent: 0,
+            schedule_days: 0,
+            roots: vec![],
+            due: 0,
         }
     }
 }
