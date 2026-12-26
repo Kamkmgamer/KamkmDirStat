@@ -20,6 +20,7 @@ type Action = (&'static str, &'static str, &'static str);
 const ACTIONS: &[Action] = &[
     ("palette", "Find a command", "Ctrl+K"),
     ("terminal", "Toggle terminal", "Ctrl+J"),
+    ("media-url", "Play media URL (Open network stream)", "Ctrl+N"),
     ("explorer", "Open Explorer", "Ctrl+5"),
     ("activity", "Open Activity", "Ctrl+2"),
     ("storage", "Open Storage", "Ctrl+1"),
@@ -94,6 +95,7 @@ fn run_action(s: &mut AppState, id: &str) -> bool {
             s.terminal.open = !s.terminal.open;
             s.terminal.focused = s.terminal.open;
         }
+        "media-url" => super::explorer::open_media_url_dialog_state(s),
         "ports" => super::ports::open(s),
         "compare" => super::explorer::run_folder_compare(s),
         "compress" => super::explorer::compress_selected(s),
@@ -149,6 +151,8 @@ fn run(s: &mut AppState, id: &str, tx: &mut Tx) {
         open(s, tx);
     } else if id == "terminal" {
         super::terminal::toggle(s, tx);
+    } else if id == "media-url" {
+        super::explorer::open_media_url_dialog(s, tx);
     } else {
         run_action(s, id);
     }

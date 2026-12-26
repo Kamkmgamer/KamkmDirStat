@@ -71,7 +71,9 @@ pub(crate) fn compress_selected(s: &mut AppState) {
 }
 
 pub(crate) fn dialog_open(state: &AppState) -> bool {
-    archive::dialog_open(state) || state.explorer.tools.dialog_open()
+    archive::dialog_open(state)
+        || state.explorer.tools.dialog_open()
+        || state.explorer.media.url_dialog_open()
 }
 
 pub(crate) fn current_local_dir(state: &AppState) -> Option<PathBuf> {
@@ -248,7 +250,7 @@ pub struct Explorer {
 impl Explorer {
     pub(crate) fn live_key(&self) -> (u64, u64, u64, usize, bool, bool, bool) {
         (
-            self.revision,
+            self.revision.wrapping_add(self.media.revision),
             self.generation,
             self.preview_rev,
             self.entries.len(),
@@ -290,6 +292,7 @@ impl Explorer {
             || self.prompt.is_some()
             || self.editing_address
             || self.media.showing()
+            || self.media.url_dialog_open()
             || self.cancel_size.is_some()
             || self.clipboard.as_ref().is_some_and(|(_, moving)| *moving)
     }
@@ -1156,6 +1159,39 @@ fn paste(state: &mut AppState) {
     paste_to(state, PathBuf::from(state.explorer.path()));
 }
 
+/// Attempts to paste files from the clipboard into the current Explorer folder.
+/// Returns `false` if the clipboard holds no files so global paste handlers (e.g. URL playback) can inspect text.
+fn try_paste_files(state: &mut AppState) -> bool {
+    let browser = &state.explorer;
+    if browser.busy || browser.error.is_some() || browser.loading {
+        return true;
+    }
+    let files = if native_clipboard(state) {
+        match crate::backend::desktop::get_files() {
+            Ok(files) => files,
+            Err(error) => {
+                actions::result(state, actions::Action::Paste, &Err(error.clone()));
+                storage::toast_error(state, error);
+                return true;
+            }
+        }
+    } else {
+        browser.clipboard.clone()
+    };
+    let Some((paths, moving)) = files.filter(|(paths, _)| !paths.is_empty()) else {
+        return false;
+    };
+    let destination = PathBuf::from(state.explorer.path());
+    if moving {
+        state.explorer.clipboard = None;
+        if native_clipboard(state) {
+            let _ = crate::backend::desktop::clear_files();
+        }
+    }
+    transfers::enqueue(state, paths, destination, moving, Some(actions::Action::Paste));
+    true
+}
+
 fn paste_to(state: &mut AppState, destination: PathBuf) {
     let browser = &state.explorer;
     if browser.busy || browser.error.is_some() || browser.loading {
@@ -1433,7 +1469,11 @@ pub fn key(state: &mut AppState, event: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ if event.is_command('c') && local => clipboard(state, false),
         _ if event.is_command('x') && local => clipboard(state, true),
-        _ if event.is_command('v') && local => paste(state),
+        _ if event.is_command('v') && local => {
+            if !try_paste_files(state) {
+                return false;
+            }
+        }
         _ if local && (event.is_command('y') || event.mods.shift && event.is_command('z')) => transfers::redo(state),
         _ if local && event.is_command('z') => transfers::undo(state),
         _ if event.mods.cmd || event.mods.alt || event.mods.ctrl || event.mods.logo => return false,
@@ -2343,11 +2383,85 @@ pub(crate) fn player_fixture(s: &mut AppState) {
 }
 
 pub(super) fn player_active(s: &AppState) -> bool {
-    s.active_tab == ViewTab::Explorer && s.explorer.media.player().is_some()
+    s.explorer.media.has_clip()
+        && (s.explorer.media.showing_external() || s.active_tab == ViewTab::Explorer)
 }
 
 pub(super) fn player_fullscreen(s: &AppState) -> bool {
     player_active(s) && s.explorer.media.immersive
+}
+
+pub(super) fn external_media_view(s: &AppState, p: Palette, width: f32) -> Option<El> {
+    if s.explorer.media.showing_external() {
+        media::viewer(s, p, width)
+    } else {
+        None
+    }
+}
+
+pub(super) fn media_window_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    media::window_key(s, ev, tx)
+}
+
+pub(super) fn media_url_dialog_open(s: &AppState) -> bool {
+    s.explorer.media.url_dialog_open()
+}
+
+pub(super) fn open_media_url_dialog(s: &mut AppState, tx: &mut Tx) {
+    media::open_url_dialog(s, tx);
+}
+
+pub(super) fn open_media_url_dialog_state(s: &mut AppState) {
+    s.explorer.media.url_dialog = Some(media::UrlDialog {
+        input: TextEdit::default(),
+        error: None,
+    });
+    s.explorer.media.revision = s.explorer.media.revision.wrapping_add(1);
+}
+
+pub(super) fn media_url_dialog_view(s: &AppState, p: Palette, window: (f32, f32)) -> Option<El> {
+    media::url_dialog_view(s, p, window)
+}
+
+pub(super) fn media_drop_overlay_view(s: &AppState, p: Palette) -> Option<El> {
+    media::drop_overlay_view(s, p)
+}
+
+pub(super) fn handle_global_paste(s: &mut AppState, content: &rune::ClipboardContent, tx: &mut Tx) {
+    if media::handle_paste(s, content, tx) {
+        return;
+    }
+    if s.active_tab == ViewTab::Explorer
+        && s.machine_tab == MachineTab::Local
+        && !s.explorer.media.showing()
+        && !dialog_open(s)
+        && !s.explorer.busy
+        && s.explorer.error.is_none()
+        && !s.explorer.loading
+    {
+        actions::notice(
+            s,
+            actions::Action::Paste,
+            "Clipboard empty",
+            "No files on the clipboard.",
+        );
+    }
+}
+
+pub(super) fn handle_global_drop_text(s: &mut AppState, text: &str, tx: &mut Tx) {
+    media::handle_drop_text(s, text, tx);
+}
+
+pub(super) fn accepts_global_drop_files(s: &AppState, paths: &[PathBuf]) -> bool {
+    media::accepts_root_drop_files(s, paths)
+}
+
+pub(super) fn handle_global_drop_files(s: &mut AppState, paths: &[PathBuf], tx: &mut Tx) {
+    media::handle_drop_files(s, paths, tx);
+}
+
+pub(super) fn set_global_drop_hover(s: &mut AppState, over: bool, paths: Option<&[PathBuf]>) {
+    media::set_drop_hover(s, over, paths);
 }
 
 fn cached_folder_tags(state: &AppState) -> Arc<HashMap<String, &'static str>> {

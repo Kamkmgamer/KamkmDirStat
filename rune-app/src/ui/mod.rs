@@ -188,11 +188,20 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     overlays(s, p, cx, el().w_full().h_full().fill(p.canvas).child(layout), window)
         .on_button(navigation::button)
+        .on_paste_content(explorer::handle_global_paste)
+        .on_drop_text(explorer::handle_global_drop_text)
+        .accepts_drag(explorer::accepts_global_drop_files)
+        .on_drop_files(explorer::handle_global_drop_files)
+        .on_drop_hover(|s: &mut AppState, over, tx| {
+            explorer::set_global_drop_hover(s, over, tx.drag_paths());
+        })
 }
 
 fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets, width: f32) -> El {
     if explorer::player_fullscreen(s) {
-        return col().w_full().h_full().child(explorer::view(s, p, width));
+        let player_el = explorer::external_media_view(s, p, width)
+            .unwrap_or_else(|| explorer::view(s, p, width));
+        return col().w_full().h_full().child(player_el);
     }
     let mut main_row = row().w_full().grow(1.0).min_h(0.0);
     let compact_panel = s.settings.sidebar_open && s.machine_tab == state::MachineTab::Local
@@ -204,12 +213,16 @@ fn workspace(s: &AppState, p: crate::theme::Palette, insets: rune::ChromeInsets,
         main_row = main_row.child(sidebar::view(s, p).w(panel_width)).child(v_div(p.border));
     }
 
-    let content = match s.active_tab {
-        ViewTab::Explorer => explorer::view(s, p, content_width).key("view-explorer"),
-        ViewTab::Activity => activity::view(s, p, content_width).key("view-activity"),
-        ViewTab::Storage => storage::view(s, p, content_width).key("view-storage"),
-        ViewTab::History => history_view::view_history(s, p, content_width).key("view-history"),
-        ViewTab::Events => history_view::view_events(s, p).key("view-events"),
+    let content = if let Some(media_el) = explorer::external_media_view(s, p, content_width) {
+        media_el
+    } else {
+        match s.active_tab {
+            ViewTab::Explorer => explorer::view(s, p, content_width).key("view-explorer"),
+            ViewTab::Activity => activity::view(s, p, content_width).key("view-activity"),
+            ViewTab::Storage => storage::view(s, p, content_width).key("view-storage"),
+            ViewTab::History => history_view::view_history(s, p, content_width).key("view-history"),
+            ViewTab::Events => history_view::view_events(s, p).key("view-events"),
+        }
     };
     main_row = main_row.child(content);
 
@@ -243,6 +256,9 @@ fn overlays(s: &AppState, p: crate::theme::Palette, cx: &Cx<AppState>, mut root:
     if s.commands.open {
         root = root.child(commands::view(s, p, window));
     }
+    if let Some(url_dialog) = explorer::media_url_dialog_view(s, p, window) {
+        root = root.child(url_dialog);
+    }
     // The Storage toast (deletes, Clean up, opening files, drive search) shows on every tab, as
     // the Go page's one toast does; the Storage view draws it itself.
     if s.active_tab != ViewTab::Storage {
@@ -264,6 +280,9 @@ fn overlays(s: &AppState, p: crate::theme::Palette, cx: &Cx<AppState>, mut root:
     }
     for layer in popup_fallback(s, p) {
         root = root.child(layer);
+    }
+    if let Some(drop_banner) = explorer::media_drop_overlay_view(s, p) {
+        root = root.child(drop_banner);
     }
     // Over everything: the old look while the new one opens as a circle.
     if let Some(reveal) = reveal::overlay(s) {
