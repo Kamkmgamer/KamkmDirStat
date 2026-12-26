@@ -6,14 +6,16 @@
 //! handle (tests, screenshots) the work runs at once.
 
 use crate::backend::history::{
-    EventKind, EventPage, EventQuery, EventSeverity, EventTypeFilter, EventWatcher, HistProcess, HistoryQuery,
-    HistoryStore, MachineInfo, Point, PopupPrefs, StoredEvent, SystemEvent, normalize_machine,
+    EventKind, EventPage as BackendEventPage, EventQuery, EventSeverity, EventTypeFilter,
+    EventWatcher, HistProcess, HistoryQuery, HistoryStore, MachineInfo, Point, PopupPrefs,
+    StoredEvent, SystemEvent, normalize_machine,
 };
 use crate::format::{format_bytes, format_count, format_rate};
 use crate::ui::state::{AppState, ConfirmAction, HistoryMetric, MachineTab, ViewTab};
 use rune::TextEdit;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 /// The smallest span the chart shows, so one fresh sample is not stretched into a sliver.
 pub const HISTORY_MIN_SPAN_MS: i64 = 30_000;
@@ -35,6 +37,35 @@ pub struct HistoryData {
     pub oldest: f64,
 }
 
+/// One page of events cached for the UI, sharing rows via `Arc` and a monotonic version so
+/// virtualized rendering clones only the `Arc` pointer and hashes one integer.
+#[derive(Debug, Clone, Default)]
+pub struct EventPage {
+    pub events: Arc<Vec<SystemEvent>>,
+    pub version: u64,
+    pub matching: usize,
+    pub total: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub has_more: bool,
+    pub storage_warning: String,
+}
+
+impl EventPage {
+    fn from_backend(page: BackendEventPage, version: u64) -> Self {
+        Self {
+            events: Arc::new(page.events),
+            version,
+            matching: page.matching,
+            total: page.total,
+            page: page.page,
+            page_size: page.page_size,
+            has_more: page.has_more,
+            storage_warning: page.storage_warning,
+        }
+    }
+}
+
 /// What the Processes panel beside the chart shows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ProcessPanel {
@@ -43,7 +74,11 @@ pub enum ProcessPanel {
     Loading,
     /// No snapshot within 30 seconds of the time.
     Missing,
-    Snapshot { time_ms: i64, processes: Vec<HistProcess> },
+    Snapshot {
+        time_ms: i64,
+        version: u64,
+        processes: Arc<Vec<HistProcess>>,
+    },
 }
 
 /// A drag across the chart to zoom: start and current time, and where it started.
@@ -62,6 +97,28 @@ pub struct Toast {
     pub title: String,
     pub sub: String,
     pub error: bool,
+}
+
+struct ProcessLookupReq {
+    seq: u64,
+    machine: String,
+    ms: i64,
+    deadline: Instant,
+}
+
+struct ProcessLookupSlot {
+    pending: Mutex<Option<ProcessLookupReq>>,
+    closed: AtomicBool,
+    wake: Condvar,
+}
+
+struct ProcessWorkerHandle(Arc<ProcessLookupSlot>);
+
+impl Drop for ProcessWorkerHandle {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.wake.notify_all();
+    }
 }
 
 pub struct HistoryUi {
@@ -89,6 +146,8 @@ pub struct HistoryUi {
     pub(super) chart_revision: u64,
     request: u64,
     process_request: u64,
+    processes_version: u64,
+    process_worker: Option<ProcessWorkerHandle>,
 
     pub event_search: TextEdit,
     pub event_type: EventTypeFilter,
@@ -97,6 +156,7 @@ pub struct HistoryUi {
     pub events_loading: bool,
     pub events_warning: String,
     events_request: u64,
+    events_version: u64,
     pub watcher: Arc<Mutex<EventWatcher>>,
     pub machine_list: Vec<MachineInfo>,
 
@@ -124,6 +184,8 @@ impl Default for HistoryUi {
             chart_revision: 0,
             request: 0,
             process_request: 0,
+            processes_version: 0,
+            process_worker: None,
             event_search: TextEdit::default(),
             event_type: EventTypeFilter::All,
             event_limit: EVENT_PAGE,
@@ -131,6 +193,7 @@ impl Default for HistoryUi {
             events_loading: false,
             events_warning: String::new(),
             events_request: 0,
+            events_version: 0,
             watcher: Arc::new(Mutex::new(EventWatcher::new("local"))),
             machine_list: Vec::new(),
             toast: None,
@@ -745,39 +808,101 @@ impl AppState {
         self.hist.process_request += 1;
         let seq = self.hist.process_request;
         let machine = self.shown_history_machine();
-        let store = self.history.clone();
         if !matches!(self.hist.processes, ProcessPanel::Snapshot { .. }) {
             self.hist.processes = ProcessPanel::Loading;
         }
-        let pause = debounce && self.handle.is_some();
-        run_bg(
-            self,
-            move || {
-                if pause {
-                    std::thread::sleep(Duration::from_millis(180));
-                }
-                (seq, store.processes_at(&machine, ms))
-            },
-            move |s, (seq, found)| {
-                if seq != s.hist.process_request {
-                    return;
-                }
-                s.hist.processes = match found {
-                    Some(p) => {
-                        let mut processes = p.processes;
-                        processes.sort_by(|a, b| {
-                            b.cpu
-                                .partial_cmp(&a.cpu)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                                .then(b.rss.cmp(&a.rss))
-                                .then_with(|| a.name.cmp(&b.name))
-                        });
-                        ProcessPanel::Snapshot { time_ms: p.time_ms, processes }
+        let apply_result = |s: &mut AppState, seq: u64, found: Option<crate::backend::history::ProcessesAt>| {
+            if seq != s.hist.process_request {
+                return;
+            }
+            s.hist.processes = match found {
+                Some(p) => {
+                    let mut processes = p.processes;
+                    processes.sort_by(|a, b| {
+                        b.cpu
+                            .partial_cmp(&a.cpu)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(b.rss.cmp(&a.rss))
+                            .then_with(|| a.name.cmp(&b.name))
+                    });
+                    s.hist.processes_version = s.hist.processes_version.wrapping_add(1);
+                    let version = s.hist.processes_version;
+                    ProcessPanel::Snapshot {
+                        time_ms: p.time_ms,
+                        version,
+                        processes: Arc::new(processes),
                     }
-                    None => ProcessPanel::Missing,
-                };
-            },
-        );
+                }
+                None => ProcessPanel::Missing,
+            };
+        };
+        let Some(handle) = self.handle.clone() else {
+            let found = self.history.processes_at(&machine, ms);
+            apply_result(self, seq, found);
+            return;
+        };
+        // Coalesce high-frequency hover updates onto a single background worker thread so
+        // scrubbing the chart spawns 0 extra threads and performs 1 disk read after pause.
+        let slot = if let Some(w) = &self.hist.process_worker {
+            w.0.clone()
+        } else {
+            let slot = Arc::new(ProcessLookupSlot {
+                pending: Mutex::new(None),
+                closed: AtomicBool::new(false),
+                wake: Condvar::new(),
+            });
+            let worker_slot = slot.clone();
+            let store = self.history.clone();
+            let _ = std::thread::Builder::new()
+                .name("history-proc-worker".into())
+                .spawn(move || {
+                    loop {
+                        let req = {
+                            let mut guard = worker_slot
+                                .pending
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if worker_slot.closed.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let Some(ref cur) = *guard else {
+                                    guard = worker_slot
+                                        .wake
+                                        .wait(guard)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                };
+                                let now = Instant::now();
+                                if now >= cur.deadline {
+                                    break guard.take().unwrap();
+                                }
+                                let wait = cur.deadline - now;
+                                let (g, _) = worker_slot
+                                    .wake
+                                    .wait_timeout(guard, wait)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard = g;
+                            }
+                        };
+                        let found = store.processes_at(&req.machine, req.ms);
+                        let req_seq = req.seq;
+                        handle.update(move |s, _| {
+                            apply_result(s, req_seq, found);
+                        });
+                    }
+                });
+            self.hist.process_worker = Some(ProcessWorkerHandle(slot.clone()));
+            slot
+        };
+        let deadline = if debounce {
+            Instant::now() + Duration::from_millis(180)
+        } else {
+            Instant::now()
+        };
+        *slot.pending.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(ProcessLookupReq { seq, machine, ms, deadline });
+        slot.wake.notify_one();
     }
 
     /// Inspects a time on the chart: the readout, the cursor and the processes then. True when
@@ -936,7 +1061,9 @@ impl AppState {
                 }
                 s.hist.events_loading = false;
                 s.hist.events_warning = page.storage_warning.clone();
-                s.hist.events = Some(page);
+                s.hist.events_version = s.hist.events_version.wrapping_add(1);
+                let version = s.hist.events_version;
+                s.hist.events = Some(EventPage::from_backend(page, version));
             },
         );
     }

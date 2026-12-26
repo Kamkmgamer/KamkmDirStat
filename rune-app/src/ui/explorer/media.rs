@@ -9,7 +9,13 @@ use rune::{
     Drag, El, Image, ImageCache, MediaKey, Phase, Pixels, Player, PlayerState, SurfaceFit,
     Thumbnails, Waker, col, el, text,
 };
-use std::{cell::RefCell, collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 mod captions;
 mod controls;
@@ -47,7 +53,8 @@ struct Viewer {
 pub(super) struct Media {
     cache: ImageCache,
     waker: Waker,
-    recent: RefCell<VecDeque<(usize, Thumb)>>,
+    recent: RefCell<HashMap<usize, (u64, Thumb)>>,
+    recent_tick: Cell<u64>,
     viewer: Option<Viewer>,
     last_time: u64,
     last_player_state: Option<PlayerState>,
@@ -72,6 +79,7 @@ impl Media {
             cache: ImageCache::new(waker.clone()),
             waker,
             recent: RefCell::default(),
+            recent_tick: Cell::new(0),
             viewer: None,
             last_time: 0,
             last_player_state: None,
@@ -83,6 +91,7 @@ impl Media {
 
     pub(super) fn clear_thumbnails(&mut self) {
         self.recent.get_mut().clear();
+        self.recent_tick.set(0);
     }
 
     pub(super) fn load_bytes(&self, bytes: Vec<u8>) -> Image {
@@ -95,8 +104,7 @@ impl Media {
         }
         self.recent
             .borrow()
-            .iter()
-            .find(|(key, _)| *key == id)
+            .get(&id)
             .is_some_and(|(_, thumb)| thumb.pixels().is_some())
     }
 
@@ -130,12 +138,21 @@ impl Media {
         Some(&self.deck()?.player)
     }
 
+    fn next_tick(&self) -> u64 {
+        let tick = self.recent_tick.get().wrapping_add(1);
+        self.recent_tick.set(tick);
+        tick
+    }
+
     fn thumbnail(&self, id: usize, path: impl FnOnce() -> PathBuf, video: bool) -> Option<Pixels> {
         const CAPACITY: usize = 192;
+        let tick = self.next_tick();
         let mut recent = self.recent.borrow_mut();
-        let thumb = if let Some(i) = recent.iter().position(|(key, _)| *key == id) {
-            recent.remove(i)?.1
-        } else if video {
+        if let Some((last_used, thumb)) = recent.get_mut(&id) {
+            *last_used = tick;
+            return thumb.pixels().cloned();
+        }
+        let thumb = if video {
             Thumb::Video(
                 Thumbnails::request(path())
                     .at(0.0)
@@ -147,10 +164,16 @@ impl Media {
             Thumb::Image(self.cache.file_scaled(path(), 256.0, 1.0))
         };
         let pixels = thumb.pixels().cloned();
-        recent.push_back((id, thumb));
-        if recent.len() > CAPACITY {
-            recent.pop_front();
+        if recent.len() >= CAPACITY {
+            let evict_id = recent
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(&k, _)| k);
+            if let Some(evict_id) = evict_id {
+                recent.remove(&evict_id);
+            }
         }
+        recent.insert(id, (tick, thumb));
         pixels
     }
 }
@@ -472,6 +495,30 @@ mod tests {
         assert_eq!(time_label(-1.), "0:00");
         assert_eq!(time_label(59.9), "0:59");
         assert_eq!(time_label(3607.), "1:00:07");
+    }
+
+    #[test]
+    fn recent_thumbnail_cache_promotes_hits_and_evicts_lru() {
+        let mut media = Media::default();
+        for id in 0..192 {
+            let tick = media.next_tick();
+            let img = media.load_bytes(Vec::new());
+            media.recent.borrow_mut().insert(id, (tick, Thumb::Image(img)));
+        }
+        assert_eq!(media.recent.borrow().len(), 192);
+        // Touch entry 0 so entry 1 becomes the least recently used.
+        let _ = media.thumbnail(0, || unreachable!("cache hit must not build path"), false);
+        // Insert entry 192, evicting entry 1 while keeping entry 0 and 192.
+        let _ = media.thumbnail(192, PathBuf::new, false);
+        let recent = media.recent.borrow();
+        assert_eq!(recent.len(), 192);
+        assert!(recent.contains_key(&0));
+        assert!(!recent.contains_key(&1));
+        assert!(recent.contains_key(&192));
+        drop(recent);
+        media.clear_thumbnails();
+        assert!(media.recent.borrow().is_empty());
+        assert_eq!(media.recent_tick.get(), 0);
     }
 
     #[test]

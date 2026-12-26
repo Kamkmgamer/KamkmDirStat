@@ -1,5 +1,6 @@
 import grp
 import gzip
+import heapq
 import json
 import os
 import pwd
@@ -14,7 +15,8 @@ import time
 
 # Samples CPU, memory, GPU, network and processes on the server about once a second and
 # answers requests to end a process or free the page cache. It reads /proc and never writes
-# to disk. Messages use the same framing as the disk report: a 4-byte length and gzip JSON.
+# to disk. Messages use the same framing as the disk report: a 4-byte length and gzip JSON
+# (or plain JSON when KAMKM_LOCAL=1).
 
 INTERVAL = 1.0
 FIRST_INTERVAL = 0.25  # the first sample comes sooner so the page fills in right away
@@ -23,11 +25,16 @@ ADMIN_GROUPS = {'sudo', 'wheel', 'admin'}
 CLK = os.sysconf('SC_CLK_TCK') if 'SC_CLK_TCK' in os.sysconf_names else 100
 PAGE = os.sysconf('SC_PAGE_SIZE') if 'SC_PAGE_SIZE' in os.sysconf_names else 4096
 SIGNALS = {'TERM': signal.SIGTERM, 'KILL': signal.SIGKILL}
+LOCAL = os.environ.get('KAMKM_LOCAL') == '1'
+PLAIN_MODE = LOCAL
 out_lock = threading.Lock()
+_USERS = {}
+_CMDLINE_CACHE = {}
 
 
 def send(value):
-    payload = gzip.compress(json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('utf-8'), compresslevel=3)
+    raw = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('utf-8')
+    payload = raw if PLAIN_MODE else gzip.compress(raw, compresslevel=3)
     with out_lock:
         sys.stdout.buffer.write(struct.pack('>I', len(payload)))
         sys.stdout.buffer.write(payload)
@@ -136,39 +143,29 @@ class GPUs:
     def __init__(self):
         self.nvidia = shutil.which('nvidia-smi')
         self.failures = 0
-        self.retry = 0.0
         self._lock = threading.Lock()
         self._nvidia_gpus = []
-        self._nvidia_next = 0.0
-        self._nvidia_busy = False
+        self._drm_cards = None
         if self.nvidia:
-            self._schedule_nvidia(time.monotonic())
+            threading.Thread(target=self._nvidia_loop, daemon=True).start()
 
-    def _schedule_nvidia(self, now):
-        with self._lock:
-            if self._nvidia_busy or now < self.retry or now < self._nvidia_next:
-                return
-            self._nvidia_busy = True
-        threading.Thread(target=self._poll_nvidia, daemon=True).start()
-
-    def _poll_nvidia(self):
-        try:
-            gpus = self.nvidia_sample()
-            with self._lock:
-                self._nvidia_gpus = gpus
-                self.failures = 0
-                self._nvidia_next = time.monotonic() + self.NVIDIA_INTERVAL
-        except (OSError, subprocess.TimeoutExpired):
-            with self._lock:
-                self.failures += 1
-                if self.failures >= 3:
-                    self._nvidia_gpus = []
-                    self.retry = time.monotonic() + 30
-                else:
-                    self._nvidia_next = time.monotonic() + self.NVIDIA_INTERVAL
-        finally:
-            with self._lock:
-                self._nvidia_busy = False
+    def _nvidia_loop(self):
+        while True:
+            try:
+                gpus = self.nvidia_sample()
+                with self._lock:
+                    self._nvidia_gpus = gpus
+                    self.failures = 0
+                sleep_for = self.NVIDIA_INTERVAL
+            except (OSError, subprocess.TimeoutExpired):
+                with self._lock:
+                    self.failures += 1
+                    if self.failures >= 3:
+                        self._nvidia_gpus = []
+                        sleep_for = 30.0
+                    else:
+                        sleep_for = self.NVIDIA_INTERVAL
+            time.sleep(sleep_for)
 
     def nvidia_sample(self):
         fields = 'index,name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw'
@@ -191,43 +188,58 @@ class GPUs:
                          'temp': number(parts[5]), 'power': number(parts[6])})
         return gpus
 
-    def sysfs_sample(self):
-        gpus = []
+    def _discover_drm_cards(self):
+        discovered = []
         try:
             cards = sorted(n for n in os.listdir('/sys/class/drm') if n.startswith('card') and n[4:].isdigit())
         except OSError:
-            return gpus
+            return discovered
         for card in cards:
             base = '/sys/class/drm/' + card + '/device/'
-            if not os.path.exists(base + 'gpu_busy_percent'):
+            busy_path = base + 'gpu_busy_percent'
+            if not os.path.exists(busy_path):
                 continue
-            def value(name):
-                try:
-                    return float(read(base + name).strip())
-                except (OSError, ValueError):
-                    return None
-            name = 'AMD GPU' if os.path.exists(base + 'mem_info_vram_total') else 'GPU'
+            vram_total_path = base + 'mem_info_vram_total'
+            vram_used_path = base + 'mem_info_vram_used'
+            name = 'AMD GPU' if os.path.exists(vram_total_path) else 'GPU'
             try:
                 name = read(base + 'product_name').strip() or name
             except OSError:
                 pass
-            temp = None
+            temp_path = None
             try:
                 for hw in os.listdir(base + 'hwmon'):
-                    t = value('hwmon/' + hw + '/temp1_input')
-                    if t is not None:
-                        temp = t / 1000
+                    candidate = base + 'hwmon/' + hw + '/temp1_input'
+                    if os.path.exists(candidate):
+                        temp_path = candidate
                         break
             except OSError:
                 pass
-            gpus.append({'vendor': 'AMD', 'name': name, 'util': value('gpu_busy_percent'),
-                         'memUsed': value('mem_info_vram_used'), 'memTotal': value('mem_info_vram_total'),
+            discovered.append((name, busy_path, vram_used_path, vram_total_path, temp_path))
+        return discovered
+
+    def sysfs_sample(self):
+        if self._drm_cards is None:
+            self._drm_cards = self._discover_drm_cards()
+        gpus = []
+        for name, busy_path, vram_used_path, vram_total_path, temp_path in self._drm_cards:
+            def value(path):
+                try:
+                    return float(read(path).strip())
+                except (OSError, ValueError):
+                    return None
+            temp = None
+            if temp_path is not None:
+                t = value(temp_path)
+                if t is not None:
+                    temp = t / 1000
+            gpus.append({'vendor': 'AMD', 'name': name, 'util': value(busy_path),
+                         'memUsed': value(vram_used_path), 'memTotal': value(vram_total_path),
                          'temp': temp, 'power': None})
         return gpus
 
     def sample(self):
         if self.nvidia:
-            self._schedule_nvidia(time.monotonic())
             with self._lock:
                 gpus = list(self._nvidia_gpus)
             if gpus:
@@ -241,15 +253,15 @@ class GPUs:
 
 
 def process_table(previous, elapsed, cores, total_memory, me):
-    users = {}
-    rows, current = [], {}
+    rows, current, ppid_map = [], {}, {}
     for entry in os.listdir('/proc'):
         if not entry.isdigit():
             continue
         pid = int(entry)
         try:
-            stat = read('/proc/' + entry + '/stat')
-            uid = os.stat('/proc/' + entry).st_uid
+            with open('/proc/' + entry + '/stat', 'rb') as f:
+                uid = os.fstat(f.fileno()).st_uid
+                stat = f.read().decode('utf-8', 'replace')
         except OSError:
             continue
         open_paren, close_paren = stat.find('('), stat.rfind(')')
@@ -262,35 +274,50 @@ def process_table(previous, elapsed, cores, total_memory, me):
         ppid, ticks, start, rss = int(fields[1]), int(fields[11]) + int(fields[12]), int(fields[19]), int(fields[21]) * PAGE
         key = (pid, start)
         current[key] = ticks
+        ppid_map[pid] = ppid
         cpu = 0.0
         if key in previous and elapsed > 0:
             cpu = 100.0 * (ticks - previous[key]) / CLK / elapsed / max(1, cores)
-        if uid not in users:
+        user = _USERS.get(uid)
+        if user is None:
             try:
-                users[uid] = pwd.getpwuid(uid).pw_name
+                user = pwd.getpwuid(uid).pw_name
             except KeyError:
-                users[uid] = str(uid)
-        rows.append({'pid': pid, 'ppid': ppid, 'start': start, 'name': name, 'user': users[uid],
+                user = str(uid)
+            _USERS[uid] = user
+        rows.append({'pid': pid, 'ppid': ppid, 'start': start, 'name': name, 'user': user,
                      'own': uid == me, 'cpu': round(max(0.0, cpu), 2), 'rss': rss,
                      'mem': round(100.0 * rss / total_memory, 2) if total_memory else 0,
                      'kernel': pid == 2 or ppid == 2})
-    guarded = protected_pids()
+    guarded, p = {0, 1}, os.getpid()
+    while p > 1 and p not in guarded:
+        guarded.add(p)
+        p = ppid_map.get(p, 0)
     # When the app runs this on its own computer, its window processes are its children too.
-    launcher = os.getppid() if os.environ.get('KAMKM_LOCAL') == '1' else None
+    launcher = os.getppid() if LOCAL else None
     chosen = {}
     # The busiest processes, plus this session's own so it is clear why they cannot be ended.
-    busiest = sorted(rows, key=lambda r: -r['cpu'])[:TOP] + sorted(rows, key=lambda r: -r['rss'])[:TOP]
+    busiest = heapq.nlargest(TOP, rows, key=lambda r: r['cpu']) + heapq.nlargest(TOP, rows, key=lambda r: r['rss'])
     for row in busiest + [r for r in rows if r['pid'] in guarded and r['pid'] > 1]:
         chosen[row['pid']] = row
     for row in chosen.values():
-        try:
-            command = read('/proc/' + str(row['pid']) + '/cmdline').replace('\0', ' ').strip()
-        except OSError:
-            command = ''
-        row['cmd'] = command[:300]
+        key = (row['pid'], row['start'])
+        command = _CMDLINE_CACHE.get(key)
+        if command is None:
+            try:
+                command = read('/proc/' + str(row['pid']) + '/cmdline').replace('\0', ' ').strip()[:300]
+            except OSError:
+                command = ''
+            _CMDLINE_CACHE[key] = command
+        row['cmd'] = command
         row['protected'] = row['pid'] in guarded or row['ppid'] == launcher
-    activity = rows if os.environ.get('KAMKM_LOCAL') == '1' else []
-    return list(chosen.values()), activity, len(rows), current
+    if len(_CMDLINE_CACHE) > len(current) + 64:
+        for k in list(_CMDLINE_CACHE):
+            if k not in current:
+                del _CMDLINE_CACHE[k]
+    if LOCAL:
+        return [], rows, len(rows), current
+    return list(chosen.values()), [], len(rows), current
 
 
 def protected_pids():
@@ -370,7 +397,7 @@ def run():
     if not os.path.exists('/proc/stat') or not os.path.exists('/proc/meminfo'):
         print('SSM1 unsupported', flush=True)
         return
-    print('SSM1 gzip', flush=True)
+    print('SSM1 plain' if PLAIN_MODE else 'SSM1 gzip', flush=True)
     level = privilege()
     me = os.geteuid()
     uname = os.uname()

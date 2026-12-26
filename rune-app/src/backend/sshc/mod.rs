@@ -125,7 +125,7 @@ pub fn trust_host_key(check: &HostKeyCheck, always: bool) -> Result<(), String> 
 
 /// The runtime that drives every connection. Two worker threads are plenty: the work is
 /// network-bound, and blocking calls run their own futures on the calling thread.
-fn rt() -> &'static tokio::runtime::Runtime {
+pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()

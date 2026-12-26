@@ -29,8 +29,34 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-fn svg_icon(d: &str, size: f32, width: f32, color: Color) -> El {
-    canvas(Shape::new().view_box(16.0, 16.0).stroke_svg(d, width, LineCap::Round, color)).size(size, size)
+fn svg_icon(d: &'static str, size: f32, width: f32, color: Color) -> El {
+    if (width - 1.5).abs() < f32::EPSILON {
+        return icons::svg_stroke(d, size, color);
+    }
+    type CacheKey = (usize, usize, u32, [u32; 4]);
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<CacheKey, Shape>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (
+        d.as_ptr() as usize,
+        d.len(),
+        width.to_bits(),
+        [color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), color.a.to_bits()],
+    );
+    let shape = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(shape) = cache.get(&key) {
+            return shape.clone();
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(d, width, LineCap::Round, color);
+        cache.insert(key, shape.clone());
+        shape
+    });
+    canvas(shape).size(size, size)
 }
 
 const ICON_GRIP: &str = "M6 3.5h.01M10 3.5h.01M6 8h.01M10 8h.01M6 12.5h.01M10 12.5h.01";
@@ -145,11 +171,7 @@ fn spark(
     let h = h.max(8.0);
     let mut shape = Shape::new().view_box(w, h);
     let mid = (h * 0.5).round() + 0.5;
-    let mut x = 0.0f32;
-    while x < w {
-        shape = shape.line([x, mid], [(x + 2.0).min(w), mid], 1.0, LineCap::Butt, border);
-        x += 5.0;
-    }
+    shape = shape.line([0.0, mid], [w, mid], 1.0, LineCap::Butt, with_alpha(border, 0.7));
     let y = |v| spark_y(v, max, h);
     let single = series.len() == 1;
     for (vals, color) in series {

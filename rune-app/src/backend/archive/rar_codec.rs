@@ -6,7 +6,7 @@ use super::paths::{SafeDestRoot, matches_selection, normalize_entry_path};
 use super::preview::{ArchivePreview, classify_preview, max_bytes_for};
 use super::{
     ArchiveError, ArchiveFormat, ArchiveInfo, ArchiveItem, ArchiveResult, VerifyResult,
-    build_result,
+    build_result, clamped_buf_cap,
 };
 use rars::{
     ArchiveReadOptions, ArchiveReader, Error as RarError, ErrorKind, ExtractionDecision,
@@ -92,22 +92,41 @@ pub fn extract(
 
     let mut total_files = 0u64;
     let mut total_bytes = 0u64;
-    for m in archive.members() {
-        if m.meta.is_directory || m.meta.is_redirection {
+    let mut last_selected_idx: Option<usize> = None;
+    for (idx, m) in archive.members().enumerate() {
+        if m.meta.is_redirection {
             continue;
         }
         if let Ok(norm) = normalize_entry_path(&m.meta.name_lossy())
             && !norm.is_empty()
             && matches_selection(&norm, selected)
         {
-            total_files += 1;
-            total_bytes = total_bytes.saturating_add(m.meta.unpacked_size);
+            last_selected_idx = Some(idx);
+            if !m.meta.is_directory {
+                total_files += 1;
+                total_bytes = total_bytes.saturating_add(m.meta.unpacked_size);
+            }
         }
     }
     control.set_totals(total_files, total_bytes);
+    if !selected.is_empty() && last_selected_idx.is_none() {
+        return Ok(build_result(
+            dest_dir.to_path_buf(),
+            ArchiveFormat::Rar,
+            control,
+        ));
+    }
 
     let mut abort_err: Option<ArchiveError> = None;
+    let mut member_idx = 0usize;
     let res = archive.extract_with_control(read_opts, |member| {
+        let cur_idx = member_idx;
+        member_idx += 1;
+        if !selected.is_empty() && last_selected_idx.is_some_and(|last| cur_idx > last) {
+            // Stop immediately once all selected members have been visited so solid RAR
+            // streams do not decompress and discard the remainder of the archive to EOF.
+            return Ok(ExtractionDecision::Stop);
+        }
         if let Err(err) = control.check() {
             abort_err = Some(err);
             return Ok(ExtractionDecision::Stop);
@@ -173,9 +192,10 @@ pub fn extract(
             }
         };
 
+        let cap = clamped_buf_cap(member.meta.unpacked_size, IO_BUF);
         let writer = FileCountingWriter::new(
             MeteredWriter::new(
-                BufWriter::with_capacity(IO_BUF, file),
+                BufWriter::with_capacity(cap, file),
                 control.clone(),
                 Some(budget.clone()),
             ),
@@ -309,7 +329,7 @@ pub fn preview(
             }
             return Err(ArchiveError::from(io_err));
         }
-        return Ok(classify_preview(&norm, &buf, total));
+        return Ok(classify_preview(&norm, buf, total));
     }
 
     Err(ArchiveError::EntryNotFound(entry_path.to_owned()))

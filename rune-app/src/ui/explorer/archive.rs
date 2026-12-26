@@ -15,9 +15,11 @@ use crate::theme;
 use crate::ui::{fs_bold, v_div};
 use rune::{
     Color, El, FileDialogOptions, Image, Key, KeyEvent, PointerPress, ScrollSpec, SurfaceFit,
-    TextEdit, col, el, row, text, text_input,
+    TextEdit, col, el, memo, row, text, text_input,
 };
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -50,6 +52,7 @@ enum PasswordAction {
 enum ArchiveDialog {
     Create {
         inputs: Vec<PathBuf>,
+        single_file: bool,
         destination_dir: PathBuf,
         name: TextEdit,
         format: ArchiveFormat,
@@ -97,6 +100,13 @@ enum PreviewContent {
     Error(String),
 }
 
+#[derive(Clone)]
+struct ArchiveRowMeta {
+    modified: Box<str>,
+    packed: Box<str>,
+    size: Box<str>,
+}
+
 /// Virtual archive browsing session hosted inside the local Explorer tab.
 pub(super) struct ArchiveSession {
     pub info: Arc<ArchiveInfo>,
@@ -104,13 +114,15 @@ pub(super) struct ArchiveSession {
     pub folder: String,
     pub back: Vec<String>,
     pub forward: Vec<String>,
-    pub entries: Vec<ArchiveFolderEntry>,
+    pub entries: Arc<[ArchiveFolderEntry]>,
+    row_meta: RefCell<HashMap<usize, ArchiveRowMeta>>,
     pub order: Vec<usize>,
     pub selected: BTreeSet<usize>,
     pub cursor: Option<usize>,
     pub anchor: Option<usize>,
     preview: Option<PreviewContent>,
     preview_seq: u64,
+    preview_rev: u64,
     revision: u64,
     query: String,
     sort: Sort,
@@ -128,12 +140,14 @@ impl ArchiveSession {
             back: Vec::new(),
             forward: Vec::new(),
             entries,
+            row_meta: RefCell::new(HashMap::new()),
             order,
             selected: BTreeSet::new(),
             cursor: None,
             anchor: None,
             preview: None,
             preview_seq: 0,
+            preview_rev: 0,
             revision: 0,
             query: String::new(),
             sort,
@@ -143,12 +157,54 @@ impl ArchiveSession {
 
     fn reload_folder(&mut self, query: &str, sort: Sort, descending: bool) {
         self.entries = self.info.children_at(&self.folder);
+        self.row_meta.borrow_mut().clear();
         self.query = query.to_owned();
         self.sort = sort;
         self.descending = descending;
         self.order = sort_entries(&self.entries, query, sort, descending);
         self.revision += 1;
         self.clear_selection();
+    }
+
+    fn row_meta(&self, entry_idx: usize) -> ArchiveRowMeta {
+        let mut cache = self.row_meta.borrow_mut();
+        if let Some(meta) = cache.get(&entry_idx) {
+            return meta.clone();
+        }
+        let entry = &self.entries[entry_idx];
+        let modified: Box<str> = entry
+            .modified
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default()
+            .into();
+        let packed: Box<str> = match (entry.packed_size, entry.savings_pct()) {
+            (Some(packed), Some(pct)) if pct >= 0.0 => {
+                format!("{} (-{pct:.0}%)", format_bytes(packed))
+            }
+            (Some(packed), Some(pct)) => {
+                format!("{} (+{:.0}%)", format_bytes(packed), pct.abs())
+            }
+            (Some(packed), None) => format_bytes(packed),
+            (None, _) => entry.method.as_deref().unwrap_or_default().to_owned(),
+        }
+        .into();
+        let size: Box<str> = if entry.dir && entry.size == 0 {
+            "".into()
+        } else {
+            format_bytes(entry.size).into()
+        };
+        let meta = ArchiveRowMeta {
+            modified,
+            packed,
+            size,
+        };
+        cache.insert(entry_idx, meta.clone());
+        meta
     }
 
     fn reorder(&mut self, query: &str, sort: Sort, descending: bool) {
@@ -170,6 +226,12 @@ impl ArchiveSession {
     fn close_preview(&mut self) {
         self.preview = None;
         self.preview_seq += 1;
+        self.preview_rev = self.preview_rev.wrapping_add(1);
+    }
+
+    fn set_preview(&mut self, content: Option<PreviewContent>) {
+        self.preview = content;
+        self.preview_rev = self.preview_rev.wrapping_add(1);
     }
 
     fn entry(&self, row_idx: usize) -> &ArchiveFolderEntry {
@@ -462,9 +524,11 @@ pub fn open_create_dialog(state: &mut AppState, inputs: Vec<PathBuf>, destinatio
             .to_owned()
     };
     let format = ArchiveFormat::Zip;
+    let single_file = inputs.len() == 1 && inputs[0].is_file();
     let initial_name = unique_archive_name(&destination_dir, &default_stem, format.extension());
     state.explorer.archive.dialog = Some(ArchiveDialog::Create {
         inputs,
+        single_file,
         destination_dir,
         name: TextEdit::new(initial_name),
         format,
@@ -758,7 +822,7 @@ fn preview_selected(state: &mut AppState) {
     };
     let entry = session.entry(index).clone();
     if entry.dir {
-        session.preview = Some(PreviewContent::Text {
+        session.set_preview(Some(PreviewContent::Text {
             entry_name: entry.name.to_string(),
             body: format!(
                 "{}\n\n{} in {} file(s){}",
@@ -771,12 +835,12 @@ fn preview_selected(state: &mut AppState) {
                     .unwrap_or_default()
             ),
             note: None,
-        });
+        }));
         return;
     }
     let archive_path = session.info.path.clone();
     let password = session.password.clone();
-    preview_entry_with_password(state, archive_path, entry.full_path, password);
+    preview_entry_with_password(state, archive_path, entry.full_path.to_string(), password);
 }
 
 fn preview_entry_with_password(
@@ -795,7 +859,7 @@ fn preview_entry_with_password(
         .next()
         .unwrap_or(&entry_path)
         .to_owned();
-    session.preview = Some(PreviewContent::Loading(entry_name.clone()));
+    session.set_preview(Some(PreviewContent::Loading(entry_name.clone())));
 
     let target = archive_path.clone();
     let entry = entry_path.clone();
@@ -824,11 +888,11 @@ fn preview_entry_with_password(
                             format_bytes(total_size)
                         )
                     });
-                    session.preview = Some(PreviewContent::Text {
+                    session.set_preview(Some(PreviewContent::Text {
                         entry_name,
                         body: content,
                         note,
-                    });
+                    }));
                 }
                 Ok(ArchivePreview::Image {
                     bytes, total_size, ..
@@ -838,23 +902,23 @@ fn preview_entry_with_password(
                         && session.preview_seq == seq
                     {
                         let ready = image.is_ready();
-                        session.preview = Some(PreviewContent::Image {
+                        session.set_preview(Some(PreviewContent::Image {
                             entry_name,
                             image,
                             size: total_size,
                             ready,
-                        });
+                        }));
                     }
                 }
                 Ok(ArchivePreview::Binary { hex, total_size, note }) => {
-                    session.preview = Some(PreviewContent::Text {
+                    session.set_preview(Some(PreviewContent::Text {
                         entry_name,
                         body: hex,
                         note: Some(format!("{note} ({})", format_bytes(total_size))),
-                    });
+                    }));
                 }
                 Err(err) if err.is_password_error() => {
-                    session.preview = None;
+                    session.set_preview(None);
                     let wrong = matches!(err, ArchiveError::WrongPassword);
                     prompt_password(
                         state,
@@ -868,7 +932,7 @@ fn preview_entry_with_password(
                     );
                 }
                 Err(err) => {
-                    session.preview = Some(PreviewContent::Error(err.to_string()));
+                    session.set_preview(Some(PreviewContent::Error(err.to_string())));
                 }
             }
         },
@@ -887,7 +951,7 @@ fn activate_entry(state: &mut AppState, index: usize) {
         let query = state.explorer.filter.text.clone();
         let sort = state.explorer.sort;
         let desc = state.explorer.descending;
-        session.visit_folder(entry.full_path, &query, sort, desc);
+        session.visit_folder(entry.full_path.to_string(), &query, sort, desc);
     } else {
         session.select(index, false, false);
         preview_selected(state);
@@ -1331,11 +1395,6 @@ pub(super) fn view(state: &AppState, palette: Palette, width: f32) -> Option<El>
     let single_selection = session.selected.len() == 1;
     let archive_path = info.path.clone();
     let session_pw = session.password.clone();
-    let selected_paths: Vec<String> = session
-        .selected
-        .iter()
-        .map(|&i| session.entry(i).full_path.clone())
-        .collect();
 
     let action_btn = |key: &str, label: &str, enabled: bool| {
         row()
@@ -1398,9 +1457,22 @@ pub(super) fn view(state: &AppState, palette: Palette, width: f32) -> Option<El>
                     .on_press_tx({
                         let path = archive_path.clone();
                         let pw = session_pw.clone();
-                        let picks = selected_paths.clone();
-                        move |s, tx| {
-                            extract_to_picked_folder(s, path.clone(), picks.clone(), pw.clone(), tx);
+                        move |s: &mut AppState, tx| {
+                            let picks: Vec<String> = s
+                                .explorer
+                                .archive
+                                .session
+                                .as_ref()
+                                .map(|sess| {
+                                    sess.selected
+                                        .iter()
+                                        .map(|&i| sess.entry(i).full_path.to_string())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if !picks.is_empty() {
+                                extract_to_picked_folder(s, path.clone(), picks, pw.clone(), tx);
+                            }
                         }
                     }),
                 )
@@ -1511,6 +1583,7 @@ pub(super) fn view(state: &AppState, palette: Palette, width: f32) -> Option<El>
         let show_packed = table_width >= 660.0;
         let open_gen = state.explorer.archive.open_gen;
         let revision = session.revision;
+        let palette_key = palette.cache_key();
         let count = session.order.len();
         table = table.child(
             col()
@@ -1531,7 +1604,26 @@ pub(super) fn view(state: &AppState, palette: Palette, width: f32) -> Option<El>
                             row_h,
                             |_: &AppState, row_idx| format!("archive-row-{row_idx}").into(),
                             move |state: &AppState, row_idx| {
-                                archive_row(state, row_idx, palette, row_h, show_mod, show_packed)
+                                let selected = state
+                                    .explorer
+                                    .archive
+                                    .session
+                                    .as_ref()
+                                    .is_some_and(|s| s.selected.contains(&row_idx));
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                (
+                                    open_gen,
+                                    revision,
+                                    row_idx,
+                                    selected,
+                                    show_mod,
+                                    show_packed,
+                                    palette_key,
+                                )
+                                    .hash(&mut h);
+                                memo(format!("archive-row-memo-{row_idx}"), h.finish(), || {
+                                    archive_row(state, row_idx, palette, row_h, show_mod, show_packed)
+                                })
                             },
                         ),
                 ),
@@ -1540,9 +1632,14 @@ pub(super) fn view(state: &AppState, palette: Palette, width: f32) -> Option<El>
 
     let mut content = row().w_full().grow(1.0).min_h(0.0).child(table);
     if let Some(preview) = &session.preview {
+        let preview_key = (
+            state.explorer.archive.open_gen,
+            session.preview_seq,
+            session.preview_rev,
+        );
         content = content
             .child(v_div(palette.border))
-            .child(preview_pane(preview, palette, preview_width));
+            .child(preview_pane(preview, preview_key, palette, preview_width));
     }
 
     let mut body = col()
@@ -1623,18 +1720,10 @@ fn archive_row(
             .min_w(0.0)
             .truncate(),
     );
+    let meta = session.row_meta(session.order[row_idx]);
     if show_mod {
-        let modified = entry
-            .modified
-            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
-            .map(|dt| {
-                dt.with_timezone(&chrono::Local)
-                    .format("%Y-%m-%d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_default();
         line = line.child(
-            text(modified)
+            text(meta.modified.as_ref().to_owned())
                 .w(152.0)
                 .truncate()
                 .font(fs(12.0))
@@ -1642,31 +1731,16 @@ fn archive_row(
         );
     }
     if show_packed {
-        let packed_text = match (entry.packed_size, entry.savings_pct()) {
-            (Some(packed), Some(pct)) if pct >= 0.0 => {
-                format!("{} (-{pct:.0}%)", format_bytes(packed))
-            }
-            (Some(packed), Some(pct)) => {
-                format!("{} (+{:.0}%)", format_bytes(packed), pct.abs())
-            }
-            (Some(packed), None) => format_bytes(packed),
-            (None, _) => entry.method.clone().unwrap_or_default(),
-        };
         line = line.child(
-            text(packed_text)
+            text(meta.packed.as_ref().to_owned())
                 .w(142.0)
                 .truncate()
                 .font(fs(12.0))
                 .color(palette.text_muted),
         );
     }
-    let size_text = if entry.dir && entry.size == 0 {
-        String::new()
-    } else {
-        format_bytes(entry.size)
-    };
     line.child(
-        text(size_text)
+        text(meta.size.as_ref().to_owned())
             .w(104.0)
             .truncate()
             .font(fs(12.0))
@@ -1674,7 +1748,12 @@ fn archive_row(
     )
 }
 
-fn preview_pane(preview: &PreviewContent, palette: Palette, width: f32) -> El {
+fn preview_pane(
+    preview: &PreviewContent,
+    preview_key: (u64, u64, u64),
+    palette: Palette,
+    width: f32,
+) -> El {
     let header_title = match preview {
         PreviewContent::Loading(name)
         | PreviewContent::Text { entry_name: name, .. }
@@ -1773,20 +1852,25 @@ fn preview_pane(preview: &PreviewContent, palette: Palette, width: f32) -> El {
                         .wrap(),
                 );
             }
+            let text_body = memo(
+                "archive-preview-body",
+                (preview_key, palette.cache_key()),
+                || {
+                    text(body.clone())
+                        .w_full()
+                        .wrap_anywhere()
+                        .font(fs(12.0).mono())
+                        .color(palette.text)
+                        .selectable(true)
+                },
+            );
             pane = pane.child(
                 col()
                     .scroll(ScrollSpec::default())
                     .grow(1.0)
                     .min_h(0.0)
                     .w_full()
-                    .child(
-                        text(body.clone())
-                            .w_full()
-                            .wrap_anywhere()
-                            .font(fs(12.0).mono())
-                            .color(palette.text)
-                            .selectable(true),
-                    ),
+                    .child(text_body),
             );
         }
     }
@@ -1820,7 +1904,7 @@ fn archive_entry_menu(state: &mut AppState, index: usize, at: PointerPress, tx: 
     let selected_paths: Vec<String> = session
         .selected
         .iter()
-        .map(|&i| session.entry(i).full_path.clone())
+        .map(|&i| session.entry(i).full_path.to_string())
         .collect();
 
     tx.popup_menu(
@@ -1868,6 +1952,7 @@ pub(crate) fn dialog_view(state: &AppState, palette: Palette) -> Option<El> {
     match dialog {
         ArchiveDialog::Create {
             inputs,
+            single_file,
             destination_dir,
             name,
             format,
@@ -1876,6 +1961,7 @@ pub(crate) fn dialog_view(state: &AppState, palette: Palette) -> Option<El> {
             error,
         } => Some(create_dialog_view(
             inputs,
+            *single_file,
             destination_dir,
             name,
             *format,
@@ -1918,6 +2004,7 @@ fn backdrop(child: El, p: Palette) -> El {
 #[allow(clippy::too_many_arguments)]
 fn create_dialog_view(
     inputs: &[PathBuf],
+    single_file: bool,
     destination_dir: &Path,
     name: &TextEdit,
     format: ArchiveFormat,
@@ -1926,7 +2013,6 @@ fn create_dialog_view(
     error: Option<&str>,
     p: Palette,
 ) -> El {
-    let single_file = inputs.len() == 1 && inputs[0].is_file();
     let formats: &[ArchiveFormat] = if single_file {
         &ArchiveFormat::CREATABLE
     } else {
@@ -2369,6 +2455,7 @@ fn submit_create_dialog(state: &mut AppState) {
         level,
         password,
         error,
+        ..
     }) = state.explorer.archive.dialog.as_mut()
     else {
         return;

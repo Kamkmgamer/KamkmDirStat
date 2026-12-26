@@ -109,9 +109,14 @@ fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(n)
 }
 
-/// Reads one message and returns its JSON. Errors read like Go's: "EOF" at a clean end,
-/// "unexpected EOF" in the middle of a frame.
-pub fn read_frame<R: Read>(r: &mut R, encoding: FrameEncoding) -> Result<Vec<u8>, String> {
+/// Reads one message into reusable `payload` and `data` buffers (returning JSON in `data`).
+/// Errors read like Go's: "EOF" at a clean end, "unexpected EOF" in the middle of a frame.
+pub fn read_frame_into<R: Read>(
+    r: &mut R,
+    encoding: FrameEncoding,
+    payload: &mut Vec<u8>,
+    data: &mut Vec<u8>,
+) -> Result<(), String> {
     let mut len = [0u8; 4];
     let n = read_full(r, &mut len).map_err(|e| e.to_string())?;
     if n == 0 {
@@ -124,25 +129,33 @@ pub fn read_frame<R: Read>(r: &mut R, encoding: FrameEncoding) -> Result<Vec<u8>
     if length == 0 || length > MAX_FRAME {
         return Err("The remote report frame is too large.".into());
     }
-    let mut payload = vec![0u8; length as usize];
-    if read_full(r, &mut payload).map_err(|e| e.to_string())? < payload.len() {
+    payload.resize(length as usize, 0);
+    if read_full(r, payload).map_err(|e| e.to_string())? < payload.len() {
         return Err("unexpected EOF".into());
     }
     // Accept either encoding whatever the header said: gzip starts with 1f 8b.
     let gzipped = payload.starts_with(&[0x1f, 0x8b]) || (encoding == FrameEncoding::Gzip && !payload.starts_with(b"{"));
-    let data = if gzipped {
-        let mut data = Vec::new();
+    data.clear();
+    if gzipped {
         flate2::read::GzDecoder::new(&payload[..])
             .take(MAX_MESSAGE + 1)
-            .read_to_end(&mut data)
+            .read_to_end(data)
             .map_err(|e| format!("gzip: {e}"))?;
-        data
     } else {
-        payload
-    };
+        std::mem::swap(payload, data);
+    }
     if data.len() as u64 > MAX_MESSAGE {
         return Err("The remote report is too large.".into());
     }
+    Ok(())
+}
+
+/// Reads one message and returns its JSON. Errors read like Go's: "EOF" at a clean end,
+/// "unexpected EOF" in the middle of a frame.
+pub fn read_frame<R: Read>(r: &mut R, encoding: FrameEncoding) -> Result<Vec<u8>, String> {
+    let mut payload = Vec::new();
+    let mut data = Vec::new();
+    read_frame_into(r, encoding, &mut payload, &mut data)?;
     Ok(data)
 }
 
@@ -295,9 +308,19 @@ fn convert_process(p: WireProcess, local_app_pid: Option<u32>) -> ProcessSample 
     }
 }
 
-/// Turns a `sample` message into the sample model. `hello` fills the host, OS and CPU names.
-pub fn convert_sample(value: serde_json::Value, hello: Option<&MonitorHello>, opts: &ProtocolOptions) -> Result<MonitorSample, String> {
-    let w: WireSample = serde_json::from_value(value).map_err(|_| "The monitor sent an invalid message.".to_string())?;
+#[derive(Deserialize)]
+struct MsgType<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WireError {
+    error: String,
+}
+
+fn convert_wire_sample(w: WireSample, hello: Option<&MonitorHello>, opts: &ProtocolOptions) -> MonitorSample {
     let hello = hello.cloned().unwrap_or_default();
     // Run locally, the script also lists every process for the history; use that list.
     let complete = !w.process_activity.is_empty() || w.process_count == w.processes.len();
@@ -353,21 +376,89 @@ pub fn convert_sample(value: serde_json::Value, hello: Option<&MonitorHello>, op
         ..Default::default()
     };
     sum_network(&mut s);
-    Ok(s)
+    s
+}
+
+/// Turns a `sample` message into the sample model. `hello` fills the host, OS and CPU names.
+pub fn convert_sample(value: serde_json::Value, hello: Option<&MonitorHello>, opts: &ProtocolOptions) -> Result<MonitorSample, String> {
+    let w: WireSample = serde_json::from_value(value).map_err(|_| "The monitor sent an invalid message.".to_string())?;
+    Ok(convert_wire_sample(w, hello, opts))
+}
+
+/// Fast prefix scan for `{"type":"<kind>"...}` so `parse_message` parses JSON in a single pass
+/// in the common case where `"type"` is the first key. Returns `None` if `"type"` is not first
+/// or contains escapes, in which case `parse_message` falls back to `MsgType`.
+fn fast_msg_type(data: &[u8]) -> Option<&str> {
+    let skip_ws = |mut i: usize| -> usize {
+        while i < data.len() && matches!(data[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        i
+    };
+    let mut i = skip_ws(0);
+    if data.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    const TYPE_KEY: &[u8] = b"\"type\"";
+    if !data.get(i..)?.starts_with(TYPE_KEY) {
+        return None;
+    }
+    i = skip_ws(i + TYPE_KEY.len());
+    if data.get(i) != Some(&b':') {
+        return None;
+    }
+    i = skip_ws(i + 1);
+    if data.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < data.len() {
+        match data[i] {
+            b'"' => return std::str::from_utf8(&data[start..i]).ok(),
+            b'\\' | 0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Reads one message's JSON. Unknown or malformed messages are errors with Go's wording.
 pub fn parse_message(data: &[u8], hello: Option<&MonitorHello>, opts: &ProtocolOptions) -> Result<ProtoMessage, String> {
     let invalid = || "The monitor sent an invalid message.".to_string();
-    let value: serde_json::Value = serde_json::from_slice(data).map_err(|_| invalid())?;
-    let kind = value.get("type").and_then(|t| t.as_str()).unwrap_or_default().to_string();
-    match kind.as_str() {
-        "hello" => Ok(ProtoMessage::Hello(serde_json::from_value(value).map_err(|_| invalid())?)),
-        "sample" => Ok(ProtoMessage::Sample(Box::new(convert_sample(value, hello, opts)?))),
-        "result" => Ok(ProtoMessage::Result(serde_json::from_value(value).map_err(|_| invalid())?)),
-        "error" => Ok(ProtoMessage::Error(
-            value.get("error").and_then(|e| e.as_str()).unwrap_or_default().to_string(),
-        )),
+    if let Some(kind) = fast_msg_type(data) {
+        return match kind {
+            "hello" => Ok(ProtoMessage::Hello(serde_json::from_slice(data).map_err(|_| invalid())?)),
+            "sample" => {
+                let w: WireSample = serde_json::from_slice(data).map_err(|_| invalid())?;
+                Ok(ProtoMessage::Sample(Box::new(convert_wire_sample(w, hello, opts))))
+            }
+            "result" => Ok(ProtoMessage::Result(serde_json::from_slice(data).map_err(|_| invalid())?)),
+            "error" => {
+                let e: WireError = serde_json::from_slice(data).map_err(|_| invalid())?;
+                Ok(ProtoMessage::Error(e.error))
+            }
+            _ => {
+                // Ensure malformed JSON with an unknown `"type"` prefix still reports invalid JSON.
+                let _: MsgType<'_> = serde_json::from_slice(data).map_err(|_| invalid())?;
+                Err("The monitor sent an unknown message.".into())
+            }
+        };
+    }
+    // Fallback when `"type"` is not the first JSON key.
+    let tag: MsgType<'_> = serde_json::from_slice(data).map_err(|_| invalid())?;
+    match tag.kind.as_deref().unwrap_or_default() {
+        "hello" => Ok(ProtoMessage::Hello(serde_json::from_slice(data).map_err(|_| invalid())?)),
+        "sample" => {
+            let w: WireSample = serde_json::from_slice(data).map_err(|_| invalid())?;
+            Ok(ProtoMessage::Sample(Box::new(convert_wire_sample(w, hello, opts))))
+        }
+        "result" => Ok(ProtoMessage::Result(serde_json::from_slice(data).map_err(|_| invalid())?)),
+        "error" => {
+            let e: WireError = serde_json::from_slice(data).map_err(|_| invalid())?;
+            Ok(ProtoMessage::Error(e.error))
+        }
         _ => Err("The monitor sent an unknown message.".into()),
     }
 }
@@ -389,6 +480,8 @@ pub struct ProtocolClient<R: Read, W: Write> {
     encoding: FrameEncoding,
     hello: Option<MonitorHello>,
     options: ProtocolOptions,
+    payload_buf: Vec<u8>,
+    data_buf: Vec<u8>,
 }
 
 impl<R: Read, W: Write> ProtocolClient<R, W> {
@@ -399,6 +492,8 @@ impl<R: Read, W: Write> ProtocolClient<R, W> {
             encoding: FrameEncoding::Gzip,
             hello: None,
             options,
+            payload_buf: Vec::new(),
+            data_buf: Vec::new(),
         }
     }
 
@@ -411,9 +506,9 @@ impl<R: Read, W: Write> ProtocolClient<R, W> {
 
     /// The next message. An `error` message from the script is returned as an error.
     pub fn next_message(&mut self) -> Result<ProtoMessage, String> {
-        let data = read_frame(&mut self.reader, self.encoding)
+        read_frame_into(&mut self.reader, self.encoding, &mut self.payload_buf, &mut self.data_buf)
             .map_err(|e| format!("The monitor stopped unexpectedly: {e}"))?;
-        let message = parse_message(&data, self.hello.as_ref(), &self.options)?;
+        let message = parse_message(&self.data_buf, self.hello.as_ref(), &self.options)?;
         match &message {
             ProtoMessage::Hello(h) => self.hello = Some(h.clone()),
             ProtoMessage::Error(e) => return Err(e.clone()),
@@ -464,6 +559,7 @@ where
     W: Write + Send + 'static,
 {
     let (tx, rx) = mpsc::sync_channel::<Event>(8);
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(8);
     let spawned = std::thread::Builder::new().name("monitor-read".into()).spawn(move || {
         let mut r = BufReader::with_capacity(64 << 10, reader);
         let header = read_header(&mut r, HEADER_PREFIX);
@@ -472,9 +568,11 @@ where
             return;
         }
         let Some(encoding) = encoding else { return };
+        let mut payload = Vec::new();
         loop {
-            match read_frame(&mut r, encoding) {
-                Ok(data) => {
+            let mut data = recycle_rx.try_recv().unwrap_or_default();
+            match read_frame_into(&mut r, encoding, &mut payload, &mut data) {
+                Ok(()) => {
                     if tx.send(Event::Frame(data)).is_err() {
                         return;
                     }
@@ -543,8 +641,13 @@ where
     let mut hello: Option<MonitorHello> = None;
     let result = loop {
         match rx.recv_timeout(tick) {
-            Ok(Event::Frame(data)) => {
-                let current = match parse_message(&data, hello.as_ref(), opts) {
+            Ok(Event::Frame(mut data)) => {
+                let parsed = parse_message(&data, hello.as_ref(), opts);
+                data.clear();
+                if data.capacity() <= (1 << 20) {
+                    let _ = recycle_tx.try_send(data);
+                }
+                let current = match parsed {
                     Err(e) => break Err(RunError::Failed(e)),
                     Ok(ProtoMessage::Hello(h)) => {
                         hello = Some(h.clone());

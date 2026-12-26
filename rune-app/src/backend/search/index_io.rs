@@ -11,8 +11,25 @@
 #![allow(dead_code)]
 
 use super::{INFO_GONE, Index, IndexData, TypeStat, TypesState};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::{Mutex, RwLock};
+
+#[cfg(target_endian = "little")]
+unsafe trait PodInt: Copy + Default {}
+
+#[cfg(target_endian = "little")]
+unsafe impl PodInt for u16 {}
+#[cfg(target_endian = "little")]
+unsafe impl PodInt for i32 {}
+#[cfg(target_endian = "little")]
+unsafe impl PodInt for i64 {}
+
+#[cfg(target_endian = "little")]
+fn as_le_bytes<T: PodInt>(s: &[T]) -> &[u8] {
+    // SAFETY: T is a primitive integer (u16/i32/i64) with no padding bytes, and on
+    // little-endian targets its in-memory representation matches the KDSIDX2 wire format.
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
 
 const INDEX_MAGIC: &[u8] = b"KDSIDX2\n";
 
@@ -99,6 +116,13 @@ impl Index {
     /// [`read_index`]. A live index may be changed while it is saved; the file holds it as
     /// it was at one moment.
     pub fn save(&self, dst: impl Write) -> std::io::Result<()> {
+        let mut w = BufWriter::with_capacity(1 << 20, dst);
+        self.save_to(&mut w)?;
+        w.flush()
+    }
+
+    /// Writes the index directly into an already-buffered writer without double-buffering.
+    pub(crate) fn save_to(&self, w: &mut impl Write) -> std::io::Result<()> {
         let x = self.read();
         let types_guard;
         let types: &[TypeStat] = if self.live {
@@ -107,7 +131,6 @@ impl Index {
             types_guard = self.types.lock().unwrap_or_else(|e| e.into_inner());
             &types_guard.types
         };
-        let mut w = BufWriter::with_capacity(1 << 20, dst);
         let name_bytes = x.names.len() - x.unused;
         let mut head = INDEX_MAGIC.to_vec();
         for v in [
@@ -120,42 +143,77 @@ impl Index {
             put_uvarint(&mut head, v as u64);
         }
         w.write_all(&head)?;
+        let mut buf: Vec<u8> = Vec::with_capacity(64 << 10);
         // Names are written in entry order without the gaps left by changes.
-        let mut written = 0;
-        for (i, &info) in x.info.iter().enumerate() {
-            if info & INFO_GONE == 0 {
-                let n = x.name(i);
-                w.write_all(n)?;
-                written += n.len();
+        if !self.live && x.unused == 0 {
+            w.write_all(&x.names)?;
+        } else {
+            let mut written = 0;
+            for (i, &info) in x.info.iter().enumerate() {
+                if info & INFO_GONE == 0 {
+                    let n = x.name(i);
+                    w.write_all(n)?;
+                    written += n.len();
+                }
+            }
+            if written != name_bytes {
+                return Err(std::io::Error::other("search index names do not add up"));
             }
         }
-        if written != name_bytes {
-            return Err(std::io::Error::other("search index names do not add up"));
+        #[cfg(target_endian = "little")]
+        {
+            if !self.live {
+                w.write_all(as_le_bytes(&x.nlen))?;
+            } else {
+                for (i, &v) in x.nlen.iter().enumerate() {
+                    let v = if x.info[i] & INFO_GONE != 0 { 0 } else { v };
+                    buf.extend_from_slice(&v.to_le_bytes());
+                    if buf.len() >= 60 << 10 {
+                        w.write_all(&buf)?;
+                        buf.clear();
+                    }
+                }
+                if !buf.is_empty() {
+                    w.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            w.write_all(as_le_bytes(&x.parent))?;
+            w.write_all(as_le_bytes(&x.id))?;
+            w.write_all(as_le_bytes(&x.folder))?;
+            w.write_all(as_le_bytes(&x.size))?;
         }
-        let mut buf: Vec<u8> = Vec::with_capacity(64 << 10);
-        let flush = |buf: &mut Vec<u8>, w: &mut BufWriter<_>, force: bool| -> std::io::Result<()> {
-            if force || buf.len() >= 60 << 10 {
-                w.write_all(buf)?;
+        #[cfg(not(target_endian = "little"))]
+        {
+            for (i, &v) in x.nlen.iter().enumerate() {
+                let v = if x.info[i] & INFO_GONE != 0 { 0 } else { v };
+                buf.extend_from_slice(&v.to_le_bytes());
+                if buf.len() >= 60 << 10 {
+                    w.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            for list in [&x.parent, &x.id, &x.folder] {
+                for &v in list.iter() {
+                    buf.extend_from_slice(&(v as u32).to_le_bytes());
+                    if buf.len() >= 60 << 10 {
+                        w.write_all(&buf)?;
+                        buf.clear();
+                    }
+                }
+            }
+            for &v in &x.size {
+                buf.extend_from_slice(&(v as u64).to_le_bytes());
+                if buf.len() >= 60 << 10 {
+                    w.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            if !buf.is_empty() {
+                w.write_all(&buf)?;
                 buf.clear();
             }
-            Ok(())
-        };
-        for (i, &v) in x.nlen.iter().enumerate() {
-            let v = if x.info[i] & INFO_GONE != 0 { 0 } else { v };
-            buf.extend_from_slice(&v.to_le_bytes());
-            flush(&mut buf, &mut w, false)?;
         }
-        for list in [&x.parent, &x.id, &x.folder] {
-            for &v in list.iter() {
-                buf.extend_from_slice(&(v as u32).to_le_bytes());
-                flush(&mut buf, &mut w, false)?;
-            }
-        }
-        for &v in &x.size {
-            buf.extend_from_slice(&(v as u64).to_le_bytes());
-            flush(&mut buf, &mut w, false)?;
-        }
-        flush(&mut buf, &mut w, true)?;
         w.write_all(&x.info)?;
         for t in types {
             put_uvarint(&mut buf, t.ext.len() as u64);
@@ -164,18 +222,67 @@ impl Index {
             buf.extend_from_slice(t.kind.as_bytes());
             put_uvarint(&mut buf, t.files);
             put_varint(&mut buf, t.size);
+            if buf.len() >= 60 << 10 {
+                w.write_all(&buf)?;
+                buf.clear();
+            }
         }
-        flush(&mut buf, &mut w, true)?;
-        w.flush()
+        if !buf.is_empty() {
+            w.write_all(&buf)?;
+        }
+        Ok(())
     }
 }
 
 /// Reads an index saved by [`Index::save`] (or by the Go app).
 pub fn read_index(src: impl Read) -> Result<Index, String> {
-    read(src).ok_or_else(|| INDEX_DAMAGED.to_string())
+    let mut r = BufReader::with_capacity(1 << 20, src);
+    read_from(&mut r).ok_or_else(|| INDEX_DAMAGED.to_string())
 }
 
-fn read_le<const W: usize, T>(r: &mut impl Read, count: usize, conv: impl Fn([u8; W]) -> T) -> Option<Vec<T>> {
+/// Reads an index directly from an already-buffered reader without double-buffering.
+pub(crate) fn read_index_buffered(src: &mut impl BufRead) -> Result<Index, String> {
+    read_from(src).ok_or_else(|| INDEX_DAMAGED.to_string())
+}
+
+#[cfg(target_endian = "little")]
+fn read_le<const W: usize, T: PodInt>(
+    r: &mut impl Read,
+    count: usize,
+    _conv: impl Fn([u8; W]) -> T,
+) -> Option<Vec<T>> {
+    debug_assert_eq!(std::mem::size_of::<T>(), W);
+    const CHUNK_BYTES: usize = 4 << 20;
+    let chunk_elems = (CHUNK_BYTES / W).max(1);
+    let mut out = Vec::new();
+    let mut left = count;
+    while left > 0 {
+        let k = left.min(chunk_elems);
+        let old_len = out.len();
+        if out.capacity() < old_len + k {
+            // Exponential growth capped at `count` keeps OOM safety on corrupt headers while
+            // avoiding quadratic reallocs and final doubling slack.
+            let next_cap = (out.capacity() * 2).max(old_len + k).min(count);
+            out.reserve_exact(next_cap - old_len);
+        }
+        out.resize(old_len + k, T::default());
+        // SAFETY: T is a primitive integer initialized by `resize`, and on little-endian
+        // targets its backing bytes match the wire format directly.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr().add(old_len) as *mut u8, k * W)
+        };
+        r.read_exact(dst).ok()?;
+        left -= k;
+    }
+    Some(out)
+}
+
+#[cfg(not(target_endian = "little"))]
+fn read_le<const W: usize, T>(
+    r: &mut impl Read,
+    count: usize,
+    conv: impl Fn([u8; W]) -> T,
+) -> Option<Vec<T>> {
     let mut out = Vec::with_capacity(count.min(1 << 24));
     let mut buf = vec![0u8; 64 << 10];
     let mut left = count;
@@ -191,8 +298,7 @@ fn read_le<const W: usize, T>(r: &mut impl Read, count: usize, conv: impl Fn([u8
     Some(out)
 }
 
-fn read(src: impl Read) -> Option<Index> {
-    let mut r = BufReader::with_capacity(1 << 20, src);
+fn read_from<R: Read>(r: &mut R) -> Option<Index> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).ok()?;
     if magic != INDEX_MAGIC {
@@ -200,7 +306,7 @@ fn read(src: impl Read) -> Option<Index> {
     }
     let mut counts = [0usize; 5];
     for c in counts.iter_mut() {
-        let v = read_uvarint(&mut r)?;
+        let v = read_uvarint(r)?;
         if v > 1 << 32 {
             return None;
         }
@@ -211,13 +317,23 @@ fn read(src: impl Read) -> Option<Index> {
     if n > (1 << 31) - 1 || live && folders != 0 {
         return None;
     }
-    // Read the names in steps so a damaged count cannot ask for a huge buffer up front.
-    let mut names = Vec::with_capacity(name_bytes.min(1 << 26));
-    (&mut r).take(name_bytes as u64).read_to_end(&mut names).ok()?;
-    if names.len() != name_bytes {
-        return None;
+    // Read names in bounded chunks with exact-capped growth so a damaged count cannot
+    // OOM up front and the finished buffer has exact capacity `name_bytes`.
+    const NAME_CHUNK: usize = 8 << 20;
+    let mut names = Vec::new();
+    let mut left = name_bytes;
+    while left > 0 {
+        let k = left.min(NAME_CHUNK);
+        let old_len = names.len();
+        if names.capacity() < old_len + k {
+            let next_cap = (names.capacity() * 2).max(old_len + k).min(name_bytes);
+            names.reserve_exact(next_cap - old_len);
+        }
+        names.resize(old_len + k, 0);
+        r.read_exact(&mut names[old_len..old_len + k]).ok()?;
+        left -= k;
     }
-    let nlen = read_le(&mut r, n, u16::from_le_bytes)?;
+    let nlen = read_le(r, n, u16::from_le_bytes)?;
     let mut start = Vec::with_capacity(n);
     let mut offset = 0usize;
     for &l in &nlen {
@@ -227,13 +343,13 @@ fn read(src: impl Read) -> Option<Index> {
     if offset != name_bytes {
         return None;
     }
-    let parent = read_le(&mut r, n, i32::from_le_bytes)?;
-    let id = if live { Vec::new() } else { read_le(&mut r, n, i32::from_le_bytes)? };
-    let folder = read_le(&mut r, folders, i32::from_le_bytes)?;
-    let size = read_le(&mut r, n, i64::from_le_bytes)?;
+    let parent = read_le(r, n, i32::from_le_bytes)?;
+    let id = if live { Vec::new() } else { read_le(r, n, i32::from_le_bytes)? };
+    let folder = read_le(r, folders, i32::from_le_bytes)?;
+    let size = read_le(r, n, i64::from_le_bytes)?;
     let mut info = vec![0u8; n];
     r.read_exact(&mut info).ok()?;
-    let str = |r: &mut BufReader<_>| -> Option<String> {
+    let read_str = |r: &mut R| -> Option<String> {
         let l = read_uvarint(r)?;
         if l > 1 << 16 {
             return None;
@@ -244,10 +360,10 @@ fn read(src: impl Read) -> Option<Index> {
     };
     let mut type_list = Vec::with_capacity(types.min(1 << 16));
     for _ in 0..types {
-        let ext = str(&mut r)?;
-        let kind = str(&mut r)?;
-        let files = read_uvarint(&mut r)?;
-        let size = read_varint(&mut r)?;
+        let ext = read_str(r)?;
+        let kind = read_str(r)?;
+        let files = read_uvarint(r)?;
+        let size = read_varint(r)?;
         type_list.push(TypeStat { ext, kind, files, size });
     }
     // Ids must stay in range, so a damaged file cannot make a search panic.
@@ -286,8 +402,16 @@ fn read(src: impl Read) -> Option<Index> {
             folder,
             used,
             unused: 0,
+            bits: None,
+            revision: 0,
         }),
-        types: Mutex::new(TypesState { types: type_list, stale: live }),
+        types: Mutex::new(TypesState {
+            types: type_list,
+            stale: live,
+            live_counts: None,
+            sorted_dirty: false,
+        }),
+        types_tracked: std::sync::atomic::AtomicBool::new(false),
         live,
     })
 }

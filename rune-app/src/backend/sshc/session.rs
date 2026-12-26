@@ -87,6 +87,8 @@ fn client_config() -> Arc<client::Config> {
         keepalive_max: 3,
         inactivity_timeout: None,
         nodelay: true,
+        window_size: 16 * 1024 * 1024,
+        channel_buffer_size: 256,
         ..Default::default()
     })
 }

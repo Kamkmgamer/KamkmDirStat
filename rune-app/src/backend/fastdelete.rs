@@ -18,6 +18,7 @@
 //! in use) is left for the caller's slower way to finish.
 
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -147,33 +148,48 @@ fn attributes(h: &Handle) -> io::Result<(u32, u32)> {
     Ok((info.FileAttributes, info.ReparseTag))
 }
 
-struct Item {
-    name: Vec<u16>,
-    attrs: u32,
-    tag: u32,
+thread_local! {
+    static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; BUFFER_SIZE / 8]);
 }
 
-/// Every entry of an open folder, links included.
-fn read_all(h: &Handle) -> io::Result<Vec<Item>> {
-    let mut buf = vec![0u64; BUFFER_SIZE / 8];
-    let mut out = Vec::new();
-    loop {
-        let res = unsafe { GetFileInformationByHandleEx(h.0, FileFullDirectoryInfo, buf.as_mut_ptr() as *mut _, BUFFER_SIZE as u32) };
-        if let Err(e) = res {
-            if e.code() == ERROR_NO_MORE_FILES.to_hresult() {
-                return Ok(out);
+/// Every entry of one folder, with all UTF-16 names packed into a single flat slab.
+struct DirItems {
+    names: Vec<u16>,
+    /// `(name_start, name_len, attrs, tag)`
+    entries: Vec<(u32, u16, u32, u32)>,
+}
+
+/// Every entry of an open folder, links included. The thread-local buffer is borrowed only
+/// for the duration of this call and dropped before callers recurse into Rayon tasks.
+fn read_all(h: &Handle) -> io::Result<DirItems> {
+    BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let mut out = DirItems { names: Vec::new(), entries: Vec::new() };
+        loop {
+            let res = unsafe {
+                GetFileInformationByHandleEx(
+                    h.0,
+                    FileFullDirectoryInfo,
+                    buf.as_mut_ptr() as *mut _,
+                    BUFFER_SIZE as u32,
+                )
+            };
+            if let Err(e) = res {
+                if e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                    return Ok(out);
+                }
+                return Err(win_error(e));
             }
-            return Err(win_error(e));
+            // SAFETY: the buffer is BUFFER_SIZE bytes of initialised u64s.
+            let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, BUFFER_SIZE) };
+            parse(b, &mut out);
         }
-        // SAFETY: the buffer is BUFFER_SIZE bytes of initialised u64s.
-        let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, BUFFER_SIZE) };
-        parse(b, &mut out);
-    }
+    })
 }
 
 /// FILE_FULL_DIR_INFO records: next offset, attributes at 56, name length at 60, the reparse
 /// tag (in the EA size field) at 64 and the name at 68.
-fn parse(b: &[u8], out: &mut Vec<Item>) {
+fn parse(b: &[u8], out: &mut DirItems) {
     let u32_at = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
     let mut offset = 0usize;
     while offset + 68 <= b.len() {
@@ -183,10 +199,18 @@ fn parse(b: &[u8], out: &mut Vec<Item>) {
         if 68 + 2 * name_len > e.len() {
             break;
         }
-        let name: Vec<u16> = (0..name_len).map(|i| u16::from_le_bytes([e[68 + 2 * i], e[69 + 2 * i]])).collect();
-        let dot = name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16];
-        if !dot {
-            out.push(Item { name, attrs: u32_at(e, 56), tag: u32_at(e, 64) });
+        let raw_name = &e[68..68 + 2 * name_len];
+        let dot = (name_len == 1 && raw_name == [b'.', 0])
+            || (name_len == 2 && raw_name == [b'.', 0, b'.', 0]);
+        if !dot && name_len <= u16::MAX as usize {
+            if let Ok(start) = u32::try_from(out.names.len()) {
+                out.names.extend(
+                    raw_name
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+                );
+                out.entries.push((start, name_len as u16, u32_at(e, 56), u32_at(e, 64)));
+            }
         }
         if next == 0 {
             break;
@@ -214,21 +238,23 @@ fn remove_open_dir(dir: &Handle, cancel: &AtomicBool, failed: &Failure) {
         Ok(items) => items,
         Err(e) => return failed.note(e),
     };
-    items.par_iter().for_each(|it| {
+    let names = &items.names;
+    items.entries.par_iter().for_each(|&(start, len, attrs, tag)| {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let folder = it.attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && !is_link(it.attrs, it.tag);
+        let name = &names[start as usize..start as usize + len as usize];
+        let folder = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 && !is_link(attrs, tag);
         if folder {
-            match open(Some(dir), &it.name, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE) {
+            match open(Some(dir), name, DELETE | FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_DIRECTORY_FILE) {
                 Ok(sub) => remove_checked(&sub, cancel, failed),
                 Err(e) => failed.note(e),
             }
         } else {
             // A file, or a link deleted as itself. NON_DIRECTORY_FILE would refuse a link to
             // a folder, so it is only asked for files.
-            let options = if it.attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0 { FILE_NON_DIRECTORY_FILE } else { NTCREATEFILE_CREATE_OPTIONS(0) };
-            match open(Some(dir), &it.name, DELETE, options).and_then(|h| delete_open(&h)) {
+            let options = if attrs & FILE_ATTRIBUTE_DIRECTORY.0 == 0 { FILE_NON_DIRECTORY_FILE } else { NTCREATEFILE_CREATE_OPTIONS(0) };
+            match open(Some(dir), name, DELETE, options).and_then(|h| delete_open(&h)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => failed.note(e),

@@ -254,16 +254,45 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{FileLockEntry, FileLockReport};
+    use rayon::prelude::*;
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        let first = needle[0];
+        let mut pos = 0;
+        while pos + needle.len() <= haystack.len() {
+            let Some(rel) = haystack[pos..].iter().position(|&b| b == first) else {
+                return false;
+            };
+            let idx = pos + rel;
+            if idx + needle.len() <= haystack.len() && &haystack[idx..idx + needle.len()] == needle {
+                return true;
+            }
+            pos = idx + 1;
+        }
+        false
+    }
 
     pub(super) fn find_file_locks(path: &Path) -> Result<FileLockReport, String> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let is_dir = canonical.is_dir();
-        let target_str = canonical.to_string_lossy();
+        let target_bytes = canonical.to_string_lossy().into_owned().into_bytes();
         let me = std::process::id();
-        let mut by_pid: BTreeMap<u32, FileLockEntry> = BTreeMap::new();
+
+        let proc_dir = fs::read_dir("/proc").map_err(|e| format!("Could not read /proc: {e}"))?;
+        let pids: Vec<(u32, PathBuf)> = proc_dir
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let pid = name.parse::<u32>().ok()?;
+                Some((pid, entry.path()))
+            })
+            .collect();
 
         let matches = |candidate: &Path| {
             if is_dir {
@@ -273,47 +302,42 @@ mod platform {
             }
         };
 
-        let proc_dir = fs::read_dir("/proc").map_err(|e| format!("Could not read /proc: {e}"))?;
-        for entry in proc_dir.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Ok(pid) = name.parse::<u32>() else {
-                continue;
-            };
-            let pdir = entry.path();
-            let mut matched_how: Option<String> = None;
+        let found: Vec<(u32, FileLockEntry)> = pids
+            .into_par_iter()
+            .filter_map(|(pid, pdir)| {
+                let mut matched_how: Option<String> = None;
 
-            if let Ok(cwd) = fs::read_link(pdir.join("cwd")) {
-                if matches(&cwd) {
-                    matched_how = Some(format!("cwd: {}", cwd.display()));
+                if let Ok(cwd) = fs::read_link(pdir.join("cwd")) {
+                    if matches(&cwd) {
+                        matched_how = Some(format!("cwd: {}", cwd.display()));
+                    }
                 }
-            }
-            if matched_how.is_none() {
-                if let Ok(fds) = fs::read_dir(pdir.join("fd")) {
-                    for fd in fds.flatten() {
-                        if let Ok(link) = fs::read_link(fd.path()) {
-                            if matches(&link) {
-                                matched_how = Some(format!("fd {}", fd.file_name().to_string_lossy()));
-                                break;
+                if matched_how.is_none() {
+                    if let Ok(fds) = fs::read_dir(pdir.join("fd")) {
+                        for fd in fds.flatten() {
+                            if let Ok(link) = fs::read_link(fd.path()) {
+                                if matches(&link) {
+                                    matched_how =
+                                        Some(format!("fd {}", fd.file_name().to_string_lossy()));
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if matched_how.is_none() {
-                if let Ok(maps) = fs::read_to_string(pdir.join("maps")) {
-                    if maps.lines().any(|line| line.contains(target_str.as_ref())) {
-                        matched_how = Some("memory-mapped".into());
+                if matched_how.is_none() {
+                    if let Ok(maps) = fs::read(pdir.join("maps")) {
+                        if contains_bytes(&maps, &target_bytes) {
+                            matched_how = Some("memory-mapped".into());
+                        }
                     }
                 }
-            }
 
-            if let Some(detail) = matched_how {
+                let detail = matched_how?;
                 let comm = fs::read_to_string(pdir.join("comm"))
                     .map(|s| s.trim().to_owned())
                     .unwrap_or_else(|_| format!("PID {pid}"));
-                by_pid.insert(
+                Some((
                     pid,
                     FileLockEntry {
                         pid,
@@ -322,9 +346,11 @@ mod platform {
                         app_type: "Process".into(),
                         is_self: pid == me,
                     },
-                );
-            }
-        }
+                ))
+            })
+            .collect();
+
+        let by_pid: BTreeMap<u32, FileLockEntry> = found.into_iter().collect();
 
         Ok(FileLockReport {
             target: canonical,

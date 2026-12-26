@@ -114,8 +114,7 @@ pub fn parse_usn_records(b: &[u8]) -> Vec<UsnRecord> {
         if name_off + name_len > rec.len() || name_len % 2 != 0 {
             continue;
         }
-        let units: Vec<u16> = (0..name_len / 2).map(|i| u16_at(rec, name_off + 2 * i)).collect();
-        r.name = String::from_utf16_lossy(&units);
+        r.name = ntfs::decode_utf16_le_name(&rec[name_off..name_off + name_len]);
         out.push(r);
     }
     out
@@ -222,9 +221,27 @@ pub fn mft_to_index(m: &ntfs::Index, root: &str) -> Index {
         }
         result
     };
+    // First pass: resolve directory reachability into `state` and compute total active name bytes.
+    let mut total_bytes = root.len();
+    for (r, e) in entries.iter().enumerate() {
+        let want = ntfs::USED | ntfs::NAMED;
+        if r < 16 || e.flags & want != want || e.flags & ntfs::LINK != 0 {
+            continue;
+        }
+        let p = e.parent;
+        if p as usize >= n || entries[p as usize].seq != e.parent_seq {
+            continue;
+        }
+        let dir = e.flags & ntfs::DIR != 0;
+        if (dir && !within(r as u32)) || (!dir && !within(p)) {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(e.name_len as usize);
+    }
     let x = Index::new_live();
     x.update(|u| {
         u.grow(n);
+        u.reserve_names(total_bytes);
         u.set(i64::from(ntfs::ROOT_RECORD), root, -1, 0, true);
         for (r, e) in entries.iter().enumerate() {
             let want = ntfs::USED | ntfs::NAMED;
@@ -236,10 +253,11 @@ pub fn mft_to_index(m: &ntfs::Index, root: &str) -> Index {
                 continue;
             }
             let dir = e.flags & ntfs::DIR != 0;
-            if (dir && !within(r as u32)) || (!dir && !within(p)) {
+            let ok = if dir { state[r] == INSIDE } else { state[p as usize] == INSIDE };
+            if !ok {
                 continue;
             }
-            u.set(r as i64, &e.name, i64::from(p), e.size, dir);
+            u.set(r as i64, m.name(r), i64::from(p), e.size, dir);
         }
     });
     x
@@ -248,9 +266,23 @@ pub fn mft_to_index(m: &ntfs::Index, root: &str) -> Index {
 /// The path of a folder from its trail of names, the first being the drive's root, as Go's
 /// `filepath.Join` makes it.
 pub fn join_drive_path(names: &[String]) -> String {
-    let mut out = String::new();
+    let mut cap = 0usize;
+    let mut has_any = false;
+    let mut ends_with_sep = false;
     for n in names.iter().filter(|n| !n.is_empty()) {
-        out = ntfs::join_path(&out, '\\', n);
+        if has_any && !ends_with_sep {
+            cap += 1;
+        }
+        cap += n.len();
+        ends_with_sep = n.ends_with('\\');
+        has_any = true;
+    }
+    let mut out = String::with_capacity(cap);
+    for n in names.iter().filter(|n| !n.is_empty()) {
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(n);
     }
     out
 }

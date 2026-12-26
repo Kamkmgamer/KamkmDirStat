@@ -2,15 +2,21 @@ use super::{AppState, Explorer, MachineTab, Palette, Tx, actions, button, format
 use super::actions::Action;
 use rune::{El, col, el, row, text};
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
+    ffi::OsStr,
     fs::{self as disk, File, Metadata, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 const HISTORY_LIMIT: usize = 16;
+const MAX_COPY_UNDO_ENTRIES: usize = 25_000;
+const MAX_TOTAL_UNDO_ENTRIES: usize = 50_000;
 
 #[derive(Default)]
 pub(super) struct Transfers {
@@ -38,13 +44,26 @@ struct Active {
     action: Option<Action>,
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
     #[default]
-    Running,
-    Paused,
-    Cancelled,
-    Finishing,
+    Running = 0,
+    Paused = 1,
+    Cancelled = 2,
+    Finishing = 3,
+}
+
+impl Mode {
+    #[inline]
+    fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Paused,
+            2 => Self::Cancelled,
+            3 => Self::Finishing,
+            _ => Self::Running,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -59,55 +78,119 @@ struct Progress {
 
 #[derive(Default)]
 struct Control {
-    progress: Mutex<Progress>,
+    mode: AtomicU8,
+    index: AtomicUsize,
+    items: AtomicUsize,
+    bytes: AtomicU64,
+    total: AtomicU64,
+    has_total: AtomicBool,
+    elapsed_ns: AtomicU64,
+    pause_lock: Mutex<()>,
     wake: Condvar,
 }
 
 impl Control {
+    #[inline]
+    fn mode(&self) -> Mode {
+        Mode::from_u8(self.mode.load(Ordering::Acquire))
+    }
+
+    #[inline]
     fn check(&self) -> io::Result<()> {
-        let mut progress = self.progress.lock().unwrap();
-        while progress.mode == Mode::Paused {
-            progress = self.wake.wait(progress).unwrap();
+        match self.mode() {
+            Mode::Running | Mode::Finishing => Ok(()),
+            Mode::Cancelled => Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled")),
+            Mode::Paused => self.wait_while_paused(),
         }
-        if progress.mode == Mode::Cancelled {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+    }
+
+    #[cold]
+    fn wait_while_paused(&self) -> io::Result<()> {
+        let mut guard = self.pause_lock.lock().unwrap();
+        loop {
+            match self.mode() {
+                Mode::Paused => {
+                    guard = self.wake.wait(guard).unwrap();
+                }
+                Mode::Cancelled => {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                }
+                Mode::Running | Mode::Finishing => return Ok(()),
+            }
         }
-        Ok(())
     }
 
     fn finish(&self) -> io::Result<()> {
-        let mut progress = self.progress.lock().unwrap();
-        while progress.mode == Mode::Paused {
-            progress = self.wake.wait(progress).unwrap();
+        let mut guard = self.pause_lock.lock().unwrap();
+        loop {
+            match self.mode() {
+                Mode::Paused => {
+                    guard = self.wake.wait(guard).unwrap();
+                }
+                Mode::Cancelled => {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                }
+                Mode::Running | Mode::Finishing => {
+                    self.mode.store(Mode::Finishing as u8, Ordering::Release);
+                    return Ok(());
+                }
+            }
         }
-        if progress.mode == Mode::Cancelled {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
-        }
-        progress.mode = Mode::Finishing;
-        Ok(())
     }
 
     fn next(&self, index: usize) {
-        let mut progress = self.progress.lock().unwrap();
-        if progress.mode == Mode::Finishing {
-            progress.mode = Mode::Running;
+        let _guard = self.pause_lock.lock().unwrap();
+        if self.mode() == Mode::Finishing {
+            self.mode.store(Mode::Running as u8, Ordering::Release);
         }
-        progress.index = index;
-        progress.total = None;
-        progress.bytes = 0;
-        progress.elapsed = Duration::ZERO;
+        self.index.store(index, Ordering::Relaxed);
+        self.has_total.store(false, Ordering::Release);
+        self.total.store(0, Ordering::Relaxed);
+        self.bytes.store(0, Ordering::Relaxed);
+        self.elapsed_ns.store(0, Ordering::Relaxed);
     }
 
     fn set(&self, mode: Mode) {
-        let mut progress = self.progress.lock().unwrap();
-        if matches!(progress.mode, Mode::Running | Mode::Paused) {
-            progress.mode = mode;
+        let _guard = self.pause_lock.lock().unwrap();
+        if matches!(self.mode(), Mode::Running | Mode::Paused) {
+            self.mode.store(mode as u8, Ordering::Release);
             self.wake.notify_all();
+        }
+    }
+
+    #[inline]
+    fn set_items(&self, items: usize) {
+        self.items.store(items, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn set_total(&self, total: u64) {
+        self.total.store(total, Ordering::Relaxed);
+        self.has_total.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn add_progress(&self, bytes: u64, elapsed: Duration) {
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        self.elapsed_ns.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> Progress {
+        let has_total = self.has_total.load(Ordering::Acquire);
+        let total = has_total.then(|| self.total.load(Ordering::Relaxed));
+        Progress {
+            mode: self.mode(),
+            index: self.index.load(Ordering::Relaxed),
+            items: self.items.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            total,
+            elapsed: Duration::from_nanos(self.elapsed_ns.load(Ordering::Relaxed)),
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
     directory: bool,
     bytes: u64,
@@ -116,7 +199,98 @@ struct Stamp {
     permissions: u32,
 }
 
-type Inventory = BTreeMap<PathBuf, Stamp>;
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InventoryEntry {
+    start: u32,
+    len: u32,
+    stamp: Stamp,
+}
+
+/// Compact flat sorted inventory backed by a single contiguous encoded-path arena.
+#[derive(Debug, Clone, Default)]
+struct Inventory {
+    paths: Vec<u8>,
+    entries: Vec<InventoryEntry>,
+}
+
+impl Inventory {
+    fn with_capacity(entries: usize, path_bytes: usize) -> Self {
+        Self {
+            paths: Vec::with_capacity(path_bytes),
+            entries: Vec::with_capacity(entries),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .fold(0u64, |total, entry| total.saturating_add(entry.stamp.bytes))
+    }
+
+    fn push(&mut self, relative: &Path, stamp: Stamp) -> io::Result<()> {
+        let bytes = relative.as_os_str().as_encoded_bytes();
+        let start = u32::try_from(self.paths.len())
+            .map_err(|_| io::Error::other("Transfer inventory path buffer overflow."))?;
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::other("Transfer path too long."))?;
+        self.paths.extend_from_slice(bytes);
+        self.entries.push(InventoryEntry { start, len, stamp });
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        let paths = &self.paths;
+        self.entries.sort_unstable_by(|a, b| {
+            let a_start = a.start as usize;
+            let b_start = b.start as usize;
+            let pa = &paths[a_start..a_start + a.len as usize];
+            let pb = &paths[b_start..b_start + b.len as usize];
+            pa.cmp(pb)
+        });
+    }
+
+    #[inline]
+    fn path_bytes(&self, entry: &InventoryEntry) -> &[u8] {
+        let start = entry.start as usize;
+        &self.paths[start..start + entry.len as usize]
+    }
+
+    #[inline]
+    fn path_for(&self, entry: &InventoryEntry) -> &Path {
+        // SAFETY: every byte range stored in `self.paths` came verbatim from `OsStr::as_encoded_bytes`.
+        let os = unsafe { OsStr::from_encoded_bytes_unchecked(self.path_bytes(entry)) };
+        Path::new(os)
+    }
+
+    #[inline]
+    fn path_at(&self, index: usize) -> &Path {
+        self.path_for(&self.entries[index])
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&Path, &Stamp)> {
+        self.entries
+            .iter()
+            .map(|entry| (self.path_for(entry), &entry.stamp))
+    }
+}
+
+impl PartialEq for Inventory {
+    fn eq(&self, other: &Self) -> bool {
+        if self.entries.len() != other.entries.len() {
+            return false;
+        }
+        self.entries.iter().zip(other.entries.iter()).all(|(a, b)| {
+            a.stamp == b.stamp && self.path_bytes(a) == other.path_bytes(b)
+        })
+    }
+}
+
+impl Eq for Inventory {}
 
 enum ChangeKind {
     Copy {
@@ -130,6 +304,15 @@ struct Change {
     source: PathBuf,
     target: PathBuf,
     kind: ChangeKind,
+}
+
+impl Change {
+    fn copy_entries(&self) -> usize {
+        match &self.kind {
+            ChangeKind::Copy { source, target } => source.len().max(target.len()),
+            ChangeKind::Move(_) => 0,
+        }
+    }
 }
 
 fn describe_error(path: &Path, error: io::Error) -> String {
@@ -170,9 +353,9 @@ fn open_file(path: &Path, attributes_only: bool) -> io::Result<File> {
         use windows::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         };
-        let mut flags = 0;
+        let mut flags = FILE_FLAG_OPEN_REPARSE_POINT.0;
         if attributes_only {
-            flags |= FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0;
+            flags |= FILE_FLAG_BACKUP_SEMANTICS.0;
             options.access_mode(FILE_READ_ATTRIBUTES.0);
         }
         options.custom_flags(flags);
@@ -232,13 +415,7 @@ fn directory(path: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn with_safe_parent(path: &Path) -> io::Result<PathBuf> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("Missing parent folder."))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("Missing file name."))?;
+fn check_no_ads(name: &std::ffi::OsStr) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -248,6 +425,19 @@ fn with_safe_parent(path: &Path) -> io::Result<PathBuf> {
             ));
         }
     }
+    #[cfg(not(windows))]
+    let _ = name;
+    Ok(())
+}
+
+fn with_safe_parent(path: &Path) -> io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing parent folder."))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("Missing file name."))?;
+    check_no_ads(name)?;
     Ok(directory(parent)?.join(name))
 }
 
@@ -276,15 +466,21 @@ fn vacant(path: &Path) -> io::Result<()> {
 }
 
 fn inventory(root: &Path, control: &Control) -> io::Result<Inventory> {
-    let root_stamp = stamp_path(root)?;
+    let root_canon = with_safe_parent(root)?;
+    let root_stamp = stamp_path(&root_canon)?;
     let device = root_stamp.identity.0;
-    let mut found = BTreeMap::new();
+    let mut found = Inventory::default();
     let mut directories = HashSet::new();
-    let mut pending = vec![PathBuf::new()];
-    while let Some(relative) = pending.pop() {
+    // Each queued `(relative, canonical_path)` sits inside a parent already verified to be a
+    // non-link regular directory on `device`, avoiding per-file `fs::canonicalize` syscalls.
+    let mut pending = vec![(PathBuf::new(), root_canon)];
+    while let Some((relative, path)) = pending.pop() {
         control.check()?;
-        let path = with_safe_parent(&join_relative(root, &relative))?;
-        let item = stamp_path(&path)?;
+        let item = if relative.as_os_str().is_empty() {
+            root_stamp.clone()
+        } else {
+            stamp_path(&path)?
+        };
         if item.identity.0 != device {
             return Err(io::Error::other(
                 "A mounted filesystem occurs inside the source tree.",
@@ -298,11 +494,14 @@ fn inventory(root: &Path, control: &Control) -> io::Result<Inventory> {
             }
             for child in disk::read_dir(&path)? {
                 control.check()?;
-                pending.push(relative.join(child?.file_name()));
+                let name = child?.file_name();
+                check_no_ads(&name)?;
+                pending.push((relative.join(&name), path.join(&name)));
             }
         }
-        found.insert(relative, item);
+        found.push(&relative, item)?;
     }
+    found.finish();
     Ok(found)
 }
 
@@ -321,11 +520,8 @@ fn copy_tree(
     source_inventory: &Inventory,
     control: &Control,
 ) -> io::Result<Inventory> {
-    control.progress.lock().unwrap().total = Some(
-        source_inventory
-            .values()
-            .fold(0u64, |total, item| total.saturating_add(item.bytes)),
-    );
+    control.set_total(source_inventory.total_bytes());
+    let source_canon = with_safe_parent(source)?;
     let parent = target
         .parent()
         .ok_or_else(|| io::Error::other("Missing parent folder."))?;
@@ -336,25 +532,31 @@ fn copy_tree(
     let staged = stage.path().join("payload");
     let mut buffer = vec![0u8; 1024 * 1024];
     let copied = (|| {
-        for (relative, original) in source_inventory {
+        let mut target_inventory =
+            Inventory::with_capacity(source_inventory.len(), source_inventory.paths.len());
+        let mut dir_indices: Vec<usize> = Vec::new();
+        for (idx, (relative, original)) in source_inventory.iter().enumerate() {
             control.check()?;
-            let input = with_safe_parent(&join_relative(source, relative))?;
-            let output = join_relative(&staged, relative);
-            if stamp_path(&input)? != *original {
-                return Err(io::Error::other("The source changed during the copy."));
-            }
+            let input = join_relative(&source_canon, relative);
+            let output_path = join_relative(&staged, relative);
             if original.directory {
+                if stamp_path(&input)? != *original {
+                    return Err(io::Error::other("The source changed during the copy."));
+                }
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::DirBuilderExt;
                     disk::DirBuilder::new()
                         .mode((original.permissions & 0o777) | 0o700)
-                        .create(output)?;
+                        .create(&output_path)?;
                 }
                 #[cfg(windows)]
-                disk::create_dir(output)?;
+                disk::create_dir(&output_path)?;
+                dir_indices.push(idx);
                 continue;
             }
+            // Open with O_NOFOLLOW / FILE_FLAG_OPEN_REPARSE_POINT once and verify stamp on
+            // the open handle instead of double-opening + canonicalizing every file.
             let mut file = open_file(&input, false)?;
             if stamp(&input, file.metadata()?, Some(&file))? != *original {
                 return Err(io::Error::other("The source changed during the copy."));
@@ -366,7 +568,7 @@ fn copy_tree(
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(original.permissions & 0o777);
             }
-            let mut output = options.open(output)?;
+            let mut output = options.open(&output_path)?;
             let mut written = 0u64;
             loop {
                 control.check()?;
@@ -380,18 +582,21 @@ fn copy_tree(
                     return Err(io::Error::other("The source grew during the copy."));
                 }
                 output.write_all(&buffer[..count])?;
-                let mut progress = control.progress.lock().unwrap();
-                progress.bytes += count as u64;
-                progress.elapsed += start.elapsed();
+                control.add_progress(count as u64, start.elapsed());
             }
-            if written != original.bytes || stamp(&input, file.metadata()?, Some(&file))? != *original {
+            if written != original.bytes
+                || stamp(&input, file.metadata()?, Some(&file))? != *original
+            {
                 return Err(io::Error::other("The source changed during the copy."));
             }
             output.set_modified(original.modified)?;
-            output.sync_all()?;
+            // Record the target file's Stamp directly from the open handle (preserving volume
+            // serial + file index across same-volume atomic rename) instead of re-walking
+            // the entire destination tree or calling per-file sync_all().
+            let out_stamp = stamp(&output_path, output.metadata()?, Some(&output))?;
+            target_inventory.push(relative, out_stamp)?;
         }
-        assert_unchanged(&inventory(source, control)?, source_inventory)?;
-        let _staged_inventory = inventory(&staged, control)?;
+        assert_unchanged(&inventory(&source_canon, control)?, source_inventory)?;
         if directory(parent)? != parent || stamp_path(parent)?.identity != parent_id {
             return Err(io::Error::other(
                 "The destination folder changed during the copy.",
@@ -399,7 +604,15 @@ fn copy_tree(
         }
         control.finish()?;
         rename_noreplace(&staged, target)?;
-        inventory(target, control)
+        // Stamp directories once after all children exist and the atomic rename completed
+        // so directory mtimes match `inventory(target)` for undo verification.
+        for idx in dir_indices {
+            let rel = source_inventory.path_at(idx);
+            let p = join_relative(target, rel);
+            target_inventory.push(rel, stamp_path(&p)?)?;
+        }
+        target_inventory.finish();
+        Ok(target_inventory)
     })();
     close_stage(stage, copied)
 }
@@ -606,7 +819,7 @@ pub(super) fn busy(explorer: &Explorer) -> bool {
 pub(super) fn toolbar_status(explorer: &Explorer, action: Action) -> Option<&'static str> {
     let transfers = &explorer.transfers;
     if let Some(active) = transfers.active.as_ref().filter(|active| active.action == Some(action)) {
-        return Some(match active.control.progress.lock().unwrap().mode {
+        return Some(match active.control.mode() {
             Mode::Paused => "Paused",
             Mode::Cancelled => "Cancelling…",
             _ if action == Action::Rename => "Renaming…",
@@ -659,11 +872,63 @@ pub(super) fn enqueue(
     start_next(state);
 }
 
-fn push_history(history: &mut VecDeque<Change>, change: Change) {
+fn push_batch_change(history: &mut VecDeque<Change>, change: Change) {
+    if change.copy_entries() > MAX_COPY_UNDO_ENTRIES {
+        return;
+    }
     if history.len() >= HISTORY_LIMIT {
         history.pop_front();
     }
     history.push_back(change);
+}
+
+fn evict_oldest_copy(stack: &mut VecDeque<Change>) -> bool {
+    if let Some(pos) = stack
+        .iter()
+        .position(|change| matches!(change.kind, ChangeKind::Copy { .. }))
+    {
+        stack.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+impl Transfers {
+    fn retained_copy_entries(&self) -> usize {
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .map(Change::copy_entries)
+            .sum()
+    }
+
+    fn push_history(&mut self, to_undo: bool, change: Change) {
+        if change.copy_entries() > MAX_COPY_UNDO_ENTRIES {
+            return;
+        }
+        {
+            let stack = if to_undo {
+                &mut self.undo
+            } else {
+                &mut self.redo
+            };
+            if stack.len() >= HISTORY_LIMIT {
+                stack.pop_front();
+            }
+            stack.push_back(change);
+        }
+        while self.retained_copy_entries() > MAX_TOTAL_UNDO_ENTRIES {
+            let evicted = if to_undo {
+                evict_oldest_copy(&mut self.redo) || evict_oldest_copy(&mut self.undo)
+            } else {
+                evict_oldest_copy(&mut self.undo) || evict_oldest_copy(&mut self.redo)
+            };
+            if !evicted {
+                break;
+            }
+        }
+    }
 }
 
 pub(super) fn rename(state: &mut AppState, pairs: Vec<(PathBuf, PathBuf)>) {
@@ -694,7 +959,7 @@ fn worker<T: Send + 'static>(
     done: impl FnOnce(&mut AppState, T) + Send + 'static,
 ) {
     let control = Arc::new(Control::default());
-    control.progress.lock().unwrap().items = items;
+    control.set_items(items);
     state.explorer.transfers.active = Some(Active {
         label,
         control: control.clone(),
@@ -808,7 +1073,7 @@ fn start_next(state: &mut AppState) {
                         for (src, tmp, dst) in staged {
                             rename_noreplace(&tmp, &dst).map_err(|e| describe_error(&dst, e))?;
                             let st = stamp_path(&dst).map_err(|e| describe_error(&dst, e))?;
-                            push_history(
+                            push_batch_change(
                                 &mut changes,
                                 Change {
                                     source: src,
@@ -824,7 +1089,7 @@ fn start_next(state: &mut AppState) {
                             control.check().map_err(|error| error.to_string())?;
                             let change = transfer(&source, &target, batch.moving, control)
                                 .map_err(|error| describe_error(&source, error))?;
-                            push_history(&mut changes, change);
+                            push_batch_change(&mut changes, change);
                             completed += 1;
                         }
                     }
@@ -836,7 +1101,7 @@ fn start_next(state: &mut AppState) {
                         let target = destination.join(name);
                         let change = transfer(&source, &target, batch.moving, control)
                             .map_err(|error| describe_error(&source, error))?;
-                        push_history(&mut changes, change);
+                        push_batch_change(&mut changes, change);
                         completed += 1;
                     }
                 }
@@ -849,7 +1114,7 @@ fn start_next(state: &mut AppState) {
                 let transfers = &mut state.explorer.transfers;
                 transfers.redo.clear();
                 for change in changes {
-                    push_history(&mut transfers.undo, change);
+                    transfers.push_history(true, change);
                 }
                 refresh(state);
             }
@@ -905,22 +1170,12 @@ fn history(state: &mut AppState, backward: bool) {
             let transfers = &mut state.explorer.transfers;
             let message = match result {
                 Ok(()) => {
-                    let stack = if backward {
-                        &mut transfers.redo
-                    } else {
-                        &mut transfers.undo
-                    };
-                    push_history(stack, change);
+                    transfers.push_history(!backward, change);
                     refresh(state);
                     format!("{label} complete.")
                 }
                 Err(error) => {
-                    let stack = if backward {
-                        &mut transfers.undo
-                    } else {
-                        &mut transfers.redo
-                    };
-                    push_history(stack, change);
+                    transfers.push_history(backward, change);
                     format!("{label} stopped. {error}")
                 }
             };
@@ -957,7 +1212,7 @@ pub(super) fn poll(state: &mut AppState, tx: &mut Tx) -> bool {
             return false;
         }
     }
-    let current = *active.control.progress.lock().unwrap();
+    let current = active.control.snapshot();
     let changed = transfers
         .last_sample
         .is_none_or(|(_, previous)| previous != current);
@@ -1000,7 +1255,7 @@ pub(super) fn panel(state: &AppState, palette: Palette) -> Option<El> {
     }
     let mut panel = col().gap(3.0).px(8.0).py(4.0).fill(palette.surface);
     if let Some(active) = &transfers.active {
-        let progress = active.control.progress.lock().unwrap();
+        let progress = active.control.snapshot();
         let detail = match progress.mode {
             Mode::Running if progress.total.is_none() => "Preparing",
             Mode::Running => "Transferring",
@@ -1235,5 +1490,91 @@ mod tests {
                 .is_ok()
         );
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn compact_inventory_orders_and_compares_independently_of_insertion_order() {
+        let dummy = |dir: bool, bytes: u64| Stamp {
+            directory: dir,
+            bytes,
+            modified: SystemTime::UNIX_EPOCH,
+            identity: (1, u128::from(bytes)),
+            permissions: 0,
+        };
+        let mut a = Inventory::default();
+        a.push(Path::new("sub/file.txt"), dummy(false, 42)).unwrap();
+        a.push(Path::new(""), dummy(true, 0)).unwrap();
+        a.push(Path::new("sub"), dummy(true, 0)).unwrap();
+        a.finish();
+
+        let mut b = Inventory::default();
+        b.push(Path::new(""), dummy(true, 0)).unwrap();
+        b.push(Path::new("sub"), dummy(true, 0)).unwrap();
+        b.push(Path::new("sub/file.txt"), dummy(false, 42)).unwrap();
+        b.finish();
+
+        assert_eq!(a, b);
+        assert_eq!(a.total_bytes(), 42);
+        let ordered: Vec<&Path> = a.iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            ordered,
+            vec![Path::new(""), Path::new("sub"), Path::new("sub/file.txt")]
+        );
+    }
+
+    #[test]
+    fn copy_undo_budget_skips_oversized_and_evicts_oldest_copies_preserving_moves() {
+        let dummy_stamp = Stamp {
+            directory: false,
+            bytes: 1,
+            modified: SystemTime::UNIX_EPOCH,
+            identity: (1, 1),
+            permissions: 0,
+        };
+        let make_copy = |count: usize, tag: &str| {
+            let mut inv = Inventory::with_capacity(count, count * 8);
+            for i in 0..count {
+                inv.push(Path::new(&format!("f{i}")), dummy_stamp.clone())
+                    .unwrap();
+            }
+            inv.finish();
+            Change {
+                source: PathBuf::from(format!("/src/{tag}")),
+                target: PathBuf::from(format!("/dst/{tag}")),
+                kind: ChangeKind::Copy {
+                    source: inv.clone(),
+                    target: inv,
+                },
+            }
+        };
+        let make_move = |tag: &str| Change {
+            source: PathBuf::from(format!("/src/{tag}")),
+            target: PathBuf::from(format!("/dst/{tag}")),
+            kind: ChangeKind::Move(dummy_stamp.clone()),
+        };
+
+        let mut transfers = Transfers::default();
+        transfers.push_history(true, make_move("m1"));
+        // Oversized copy (> MAX_COPY_UNDO_ENTRIES) is skipped.
+        transfers.push_history(true, make_copy(MAX_COPY_UNDO_ENTRIES + 1, "huge"));
+        assert_eq!(transfers.undo.len(), 1);
+        assert_eq!(transfers.retained_copy_entries(), 0);
+
+        // Add two 20k copies and a move: 40k <= 50k, all kept.
+        transfers.push_history(true, make_copy(20_000, "c1"));
+        transfers.push_history(true, make_move("m2"));
+        transfers.push_history(true, make_copy(20_000, "c2"));
+        assert_eq!(transfers.undo.len(), 4);
+        assert_eq!(transfers.retained_copy_entries(), 40_000);
+
+        // Adding a third 20k copy pushes total to 60k > 50k: evicts oldest copy (c1) while keeping m1 and m2.
+        transfers.push_history(true, make_copy(20_000, "c3"));
+        assert_eq!(transfers.retained_copy_entries(), 40_000);
+        let tags: Vec<String> = transfers
+            .undo
+            .iter()
+            .map(|c| c.source.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(tags, vec!["/src/m1", "/src/m2", "/src/c2", "/src/c3"]);
     }
 }

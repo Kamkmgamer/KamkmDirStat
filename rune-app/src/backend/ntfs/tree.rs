@@ -2,7 +2,6 @@
 
 use super::{DIR, Index, LINK, NAMED, USED};
 use crate::backend::tree::ScanTree;
-use std::collections::HashMap;
 
 /// The full path of `name` inside the folder whose full path is `parent`.
 pub(crate) fn join_path(parent: &str, sep: char, name: &str) -> String {
@@ -20,32 +19,53 @@ pub(crate) fn join_path(parent: &str, sep: char, name: &str) -> String {
 /// folder, are left out because folder listings do not show them either. Each file is
 /// added once, at its first long name, so hard links are counted once.
 pub fn add_mft_to_tree(idx: &Index, t: &mut ScanTree, top: usize, root: u32) -> usize {
-    const UNKNOWN: u8 = 0;
-    const INSIDE: u8 = 1;
-    const OUTSIDE: u8 = 2;
+    const UNKNOWN: u32 = u32::MAX;
+    const OUTSIDE: u32 = u32::MAX - 1;
     let entries = &idx.entries;
     let len = entries.len();
     if root as usize >= len {
         return 0;
     }
-    let mut state = vec![UNKNOWN; len];
-    let mut nodes: HashMap<u32, usize> = HashMap::new();
-    state[root as usize] = INSIDE;
-    nodes.insert(root, top);
+    // Pre-reserve the ScanTree SoA arrays and contiguous name arena once to avoid repeated
+    // multi-million-node reallocations.
+    let mut active_est = 0usize;
+    let mut active_name_bytes = 0usize;
+    for e in entries.iter().skip(16) {
+        if e.flags & (USED | NAMED) == USED | NAMED && e.flags & LINK == 0 {
+            active_est += 1;
+            active_name_bytes = active_name_bytes.saturating_add(e.name_len as usize);
+        }
+    }
+    t.reserve(active_est, active_name_bytes);
+
+    // Compact 4 B/record directory-record -> ScanTree node id table (UNKNOWN / OUTSIDE sentinels).
+    let mut dir_node = vec![UNKNOWN; len];
+    dir_node[root as usize] = top as u32;
     let mut chain: Vec<u32> = Vec::new();
-    let sep = t.separator;
 
     // resolve returns the tree node for directory record r, creating it and any missing
     // parents, or None if r is not beneath root.
     let mut resolve = |t: &mut ScanTree, mut r: u32| -> Option<usize> {
+        if (r as usize) < len {
+            let fast = dir_node[r as usize];
+            if fast < OUTSIDE {
+                return Some(fast as usize);
+            }
+            if fast == OUTSIDE {
+                return None;
+            }
+        }
         chain.clear();
         loop {
-            if r as usize >= len || state[r as usize] == INSIDE {
+            if r as usize >= len {
+                break;
+            }
+            let st = dir_node[r as usize];
+            if st != UNKNOWN {
                 break;
             }
             let e = &entries[r as usize];
-            if state[r as usize] == OUTSIDE
-                || r < 16
+            if r < 16
                 || e.flags & (USED | DIR | NAMED) != USED | DIR | NAMED
                 || e.flags & LINK != 0
                 || chain.len() > 4096
@@ -54,27 +74,26 @@ pub fn add_mft_to_tree(idx: &Index, t: &mut ScanTree, top: usize, root: u32) -> 
             }
             chain.push(r);
             let parent = e.parent;
-            if parent as usize >= len || entries[parent as usize].seq != e.parent_seq || parent == r {
+            if parent as usize >= len || entries[parent as usize].seq != e.parent_seq || parent == r
+            {
                 r = len as u32; // the parent was deleted and its record reused
                 continue;
             }
             r = parent;
         }
-        let mut node = if (r as usize) < len && state[r as usize] == INSIDE {
-            nodes.get(&r).copied()
+        let mut node = if (r as usize) < len && dir_node[r as usize] < OUTSIDE {
+            Some(dir_node[r as usize] as usize)
         } else {
             None
         };
         for &c in chain.iter().rev() {
             let Some(parent_node) = node else {
-                state[c as usize] = OUTSIDE;
+                dir_node[c as usize] = OUTSIDE;
                 continue;
             };
-            let name = entries[c as usize].name.clone();
-            let path = join_path(&t.nodes[parent_node].full_path, sep, &name);
-            let id = t.add_node(parent_node, name, path, 0, true, false);
-            state[c as usize] = INSIDE;
-            nodes.insert(c, id);
+            // Inherit path from `top` via parent chain (zero per-dir String allocation).
+            let id = t.add_node_str(parent_node, idx.name(c as usize), "", 0, true, false);
+            dir_node[c as usize] = id as u32;
             node = Some(id);
         }
         node
@@ -94,8 +113,7 @@ pub fn add_mft_to_tree(idx: &Index, t: &mut ScanTree, top: usize, root: u32) -> 
             continue;
         }
         if let Some(node) = resolve(t, parent) {
-            // Files keep no path of their own (see `ScanTree::path_of`).
-            t.add_node(node, e.name.clone(), String::new(), e.size.max(0) as u64, false, false);
+            t.add_node_str(node, idx.name(r), "", e.size.max(0) as u64, false, false);
             files += 1;
         }
     }

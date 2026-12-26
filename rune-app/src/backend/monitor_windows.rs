@@ -46,7 +46,7 @@ const CRITICAL_PROCESS_NAMES: [&str; 11] = [
 ];
 
 fn is_critical(name: &str) -> bool {
-    CRITICAL_PROCESS_NAMES.contains(&name.to_lowercase().as_str())
+    CRITICAL_PROCESS_NAMES.iter().any(|c| name.eq_ignore_ascii_case(c))
 }
 
 #[repr(C)]
@@ -295,15 +295,17 @@ fn token_user(token: &Handle, names: &mut HashMap<String, String>) -> Option<(St
 
 // ---- System queries ----
 
-fn read_processor_times() -> Vec<ProcessorTimes> {
-    let mut buf = vec![ProcessorTimes::default(); 256];
+fn read_processor_times_into(buf: &mut Vec<ProcessorTimes>) {
+    if buf.len() < 256 {
+        buf.resize(256, ProcessorTimes::default());
+    }
     let mut size = 0u32;
     let len = (buf.len() * std::mem::size_of::<ProcessorTimes>()) as u32;
     if nt_query(SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, buf.as_mut_ptr() as *mut c_void, len, &mut size) < 0 {
-        return Vec::new();
+        buf.clear();
+        return;
     }
     buf.truncate((size as usize / std::mem::size_of::<ProcessorTimes>()).min(buf.len()));
-    buf
 }
 
 fn read_memory_lists() -> Option<MemoryLists> {
@@ -457,6 +459,8 @@ struct Owner {
 
 // ---- The sampler ----
 
+const NET_ADAPTER_REFRESH: Duration = Duration::from_secs(8);
+
 /// Samples this PC.
 pub struct WindowsSampler {
     elevated: bool,
@@ -467,11 +471,16 @@ pub struct WindowsSampler {
     cpu_model: String,
     last: Option<Instant>,
     cores: Vec<ProcessorTimes>,
+    cores_buf: Vec<ProcessorTimes>,
     proc_times: HashMap<(u32, i64), i64>,
     owners: HashMap<(u32, i64), Owner>,
     sid_names: HashMap<String, String>,
     network: HashMap<u64, (u64, u64)>,
+    net_adapters: Vec<(windows::Win32::NetworkManagement::Ndis::NET_LUID_LH, String)>,
+    net_adapters_at: Option<Instant>,
+    net_buf: Vec<u64>,
     proc_buf: Vec<u64>,
+    path_buf: Vec<u16>,
     gpu: GpuSampler,
 }
 
@@ -500,11 +509,16 @@ impl WindowsSampler {
             cpu_model: cpu_model(),
             last: None,
             cores: Vec::new(),
+            cores_buf: Vec::new(),
             proc_times: HashMap::new(),
             owners: HashMap::new(),
             sid_names,
             network: HashMap::new(),
+            net_adapters: Vec::new(),
+            net_adapters_at: None,
+            net_buf: Vec::new(),
             proc_buf: Vec::new(),
+            path_buf: Vec::new(),
             gpu: GpuSampler::new(),
         }
     }
@@ -537,10 +551,14 @@ impl WindowsSampler {
                     o.user = name;
                 }
             }
-            let mut buf = vec![0u16; 32768];
-            let mut n = buf.len() as u32;
-            if unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut n) }.is_ok() {
-                o.path = String::from_utf16_lossy(&buf[..n as usize]);
+            if self.path_buf.is_empty() {
+                self.path_buf.resize(32768, 0);
+            }
+            let mut n = self.path_buf.len() as u32;
+            if unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, PWSTR(self.path_buf.as_mut_ptr()), &mut n) }
+                .is_ok()
+            {
+                o.path = String::from_utf16_lossy(&self.path_buf[..n as usize]);
             }
         }
         self.owners.insert((pid, created), o.clone());
@@ -569,8 +587,8 @@ impl WindowsSampler {
         let mut rows: Vec<ProcessSample> = Vec::with_capacity(list.len());
         for p in &list {
             let o = self.owner(p.pid, p.created);
-            let lower = p.name.to_lowercase();
-            let kernel = p.pid == 4 || (p.ppid == 4 && !lower.ends_with(".exe"));
+            let ends_exe = p.name.len() >= 4 && p.name.as_bytes()[p.name.len() - 4..].eq_ignore_ascii_case(b".exe");
+            let kernel = p.pid == 4 || (p.ppid == 4 && !ends_exe);
             let user = if o.user.is_empty() && kernel { "SYSTEM".to_string() } else { o.user };
             rows.push(ProcessSample {
                 pid: p.pid,
@@ -591,23 +609,25 @@ impl WindowsSampler {
         rows
     }
 
-    fn read_network(&mut self, elapsed: f64) -> Vec<NetIfaceSample> {
+    fn refresh_net_adapters(&mut self) {
         use windows::Win32::NetworkManagement::IpHelper::{
-            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, GetIfEntry2Ex,
-            IP_ADAPTER_ADDRESSES_LH, MIB_IF_ROW2, MibIfEntryNormal,
+            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses,
+            IP_ADAPTER_ADDRESSES_LH,
         };
         use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-        let mut size = 32u32 << 10;
-        let mut buf: Vec<u64> = Vec::new();
+        let mut size = (self.net_buf.len() * 8).max(32 << 10) as u32;
         let mut ok = false;
         for _ in 0..4 {
-            buf = vec![0u64; (size as usize).div_ceil(8)];
+            let need = (size as usize).div_ceil(8);
+            if self.net_buf.len() < need {
+                self.net_buf.resize(need, 0);
+            }
             let r = unsafe {
                 GetAdaptersAddresses(
                     0, // AF_UNSPEC
                     GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
                     None,
-                    Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                    Some(self.net_buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
                     &mut size,
                 )
             };
@@ -617,23 +637,43 @@ impl WindowsSampler {
             ok = r == 0;
             break;
         }
+        self.net_adapters.clear();
         if !ok {
-            return Vec::new();
+            return;
         }
-        let mut current = HashMap::new();
-        let mut interfaces = Vec::new();
-        let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        let mut a = self.net_buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
         while !a.is_null() {
             let adapter = unsafe { &*a };
             a = adapter.Next;
             if adapter.OperStatus != IfOperStatusUp || adapter.IfType == 24 {
                 continue; // down, or the software loopback
             }
-            let mut row = MIB_IF_ROW2 { InterfaceLuid: adapter.Luid, ..Default::default() };
+            let name = unsafe { adapter.FriendlyName.to_string().unwrap_or_default() };
+            self.net_adapters.push((adapter.Luid, name));
+        }
+        self.net_adapters_at = Some(Instant::now());
+    }
+
+    fn read_network(&mut self, elapsed: f64) -> Vec<NetIfaceSample> {
+        use windows::Win32::NetworkManagement::IpHelper::{GetIfEntry2Ex, MIB_IF_ROW2, MibIfEntryNormal};
+        use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        if self.net_adapters_at.is_none_or(|t| t.elapsed() >= NET_ADAPTER_REFRESH) {
+            self.refresh_net_adapters();
+        }
+        let mut current = HashMap::with_capacity(self.net_adapters.len());
+        let mut interfaces = Vec::with_capacity(self.net_adapters.len());
+        let mut stale = false;
+        for (luid_struct, name) in &self.net_adapters {
+            let mut row = MIB_IF_ROW2 { InterfaceLuid: *luid_struct, ..Default::default() };
             if unsafe { GetIfEntry2Ex(MibIfEntryNormal, &mut row) }.is_err() {
+                stale = true;
                 continue;
             }
-            let luid = unsafe { adapter.Luid.Value };
+            if row.OperStatus != IfOperStatusUp {
+                stale = true;
+                continue;
+            }
+            let luid = unsafe { luid_struct.Value };
             current.insert(luid, (row.InOctets, row.OutOctets));
             let (mut rx, mut tx) = (0.0, 0.0);
             if let Some(&(old_rx, old_tx)) = self.network.get(&luid) {
@@ -646,8 +686,16 @@ impl WindowsSampler {
                     }
                 }
             }
-            let name = unsafe { adapter.FriendlyName.to_string().unwrap_or_default() };
-            interfaces.push(NetIfaceSample { name, rx_bps: rx, tx_bps: tx, total_rx: row.InOctets, total_tx: row.OutOctets });
+            interfaces.push(NetIfaceSample {
+                name: name.clone(),
+                rx_bps: rx,
+                tx_bps: tx,
+                total_rx: row.InOctets,
+                total_tx: row.OutOctets,
+            });
+        }
+        if stale {
+            self.net_adapters_at = None;
         }
         self.network = current;
         interfaces
@@ -660,10 +708,10 @@ impl WindowsSampler {
         self.last = Some(now);
 
         // CPU. Kernel time includes idle time.
-        let cores = read_processor_times();
-        let mut core_use = Vec::with_capacity(cores.len());
+        read_processor_times_into(&mut self.cores_buf);
+        let mut core_use = Vec::with_capacity(self.cores_buf.len());
         let (mut d_idle, mut d_kernel, mut d_user) = (0i64, 0i64, 0i64);
-        for (i, c) in cores.iter().enumerate() {
+        for (i, c) in self.cores_buf.iter().enumerate() {
             let Some(p) = self.cores.get(i).filter(|_| !first) else {
                 core_use.push(0.0);
                 continue;
@@ -674,7 +722,7 @@ impl WindowsSampler {
             d_user += user;
             core_use.push(round1(100.0 - percent(idle, kernel + user)) as f32);
         }
-        self.cores = cores;
+        std::mem::swap(&mut self.cores, &mut self.cores_buf);
         let total = d_kernel + d_user;
 
         let mut s = MonitorSample {
@@ -938,11 +986,12 @@ impl GpuSampler {
         }
         let now = Instant::now();
         let times: Vec<Vec<i64>> = self.adapters.iter().map(engine_times).collect();
-        let readings = self.state.lock().unwrap().nvidia.clone();
-        let last = self.last.replace((now, times.clone()));
-        let mut gpus = Vec::new();
+        let mut gpus = Vec::with_capacity(self.adapters.len());
         for (i, a) in self.adapters.iter().enumerate() {
-            let util = last.as_ref().and_then(|(at, before)| busiest_share(&times[i], before.get(i)?, now.duration_since(*at)));
+            let util = self
+                .last
+                .as_ref()
+                .and_then(|(at, before)| busiest_share(&times[i], before.get(i)?, now.duration_since(*at)));
             let (mut used, mut total) = (None, None);
             if let Some((dedicated, shared)) = memory_use(a) {
                 if a.dedicated >= 256 << 20 {
@@ -953,10 +1002,22 @@ impl GpuSampler {
                     total = Some(a.shared as f64);
                 }
             }
-            let (temp, power) = readings.get(&a.name).copied().unwrap_or((None, None));
-            gpus.push(GpuSample::new(&a.vendor, &a.name, util, used, total, temp, power));
+            gpus.push(GpuSample::new(&a.vendor, &a.name, util, used, total, None, None));
         }
-        if times.iter().all(|t| t.is_empty()) {
+        {
+            let st = self.state.lock().unwrap();
+            if !st.nvidia.is_empty() {
+                for (gpu, a) in gpus.iter_mut().zip(&self.adapters) {
+                    if let Some(&(temp, power)) = st.nvidia.get(&a.name) {
+                        gpu.temp_c = temp.filter(|v| v.is_finite()).map(|v| v as f32);
+                        gpu.power_w = power.filter(|v| v.is_finite()).map(|v| v as f32);
+                    }
+                }
+            }
+        }
+        let all_empty = times.iter().all(|t| t.is_empty());
+        self.last = Some((now, times));
+        if all_empty {
             return (gpus, "GPU use is unavailable because Windows did not report it for this graphics card.".into());
         }
         (gpus, String::new())
@@ -1042,7 +1103,136 @@ fn parse_nvidia_readings(text: &str) -> HashMap<String, (Option<f64>, Option<f64
     readings
 }
 
+struct NvmlSession {
+    module: windows::Win32::Foundation::HMODULE,
+    shutdown: unsafe extern "C" fn() -> i32,
+    device_count: unsafe extern "C" fn(*mut u32) -> i32,
+    device_handle: unsafe extern "C" fn(u32, *mut *mut c_void) -> i32,
+    device_name: unsafe extern "C" fn(*mut c_void, *mut u8, u32) -> i32,
+    device_temp: unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32,
+    device_power: unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
+}
+
+impl NvmlSession {
+    fn open() -> Option<Self> {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let module = unsafe { LoadLibraryW(w!("nvml.dll")) }
+            .or_else(|_| unsafe { LoadLibraryW(w!(r"C:\Windows\System32\nvml.dll")) })
+            .ok()?;
+        unsafe {
+            let load_sym = |name: windows::core::PCSTR| GetProcAddress(module, name);
+            let Some(init_raw) = load_sym(windows::core::s!("nvmlInit_v2")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let Some(shutdown_raw) = load_sym(windows::core::s!("nvmlShutdown")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let Some(count_raw) = load_sym(windows::core::s!("nvmlDeviceGetCount_v2")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let Some(handle_raw) = load_sym(windows::core::s!("nvmlDeviceGetHandleByIndex_v2")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let Some(name_raw) = load_sym(windows::core::s!("nvmlDeviceGetName")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let Some(temp_raw) = load_sym(windows::core::s!("nvmlDeviceGetTemperature")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let Some(power_raw) = load_sym(windows::core::s!("nvmlDeviceGetPowerUsage")) else {
+                let _ = FreeLibrary(module);
+                return None;
+            };
+            let init: unsafe extern "C" fn() -> i32 = std::mem::transmute(init_raw);
+            let shutdown: unsafe extern "C" fn() -> i32 = std::mem::transmute(shutdown_raw);
+            if init() != 0 {
+                let _ = FreeLibrary(module);
+                return None;
+            }
+            Some(Self {
+                module,
+                shutdown,
+                device_count: std::mem::transmute(count_raw),
+                device_handle: std::mem::transmute(handle_raw),
+                device_name: std::mem::transmute(name_raw),
+                device_temp: std::mem::transmute(temp_raw),
+                device_power: std::mem::transmute(power_raw),
+            })
+        }
+    }
+
+    fn query(&self) -> HashMap<String, (Option<f64>, Option<f64>)> {
+        const NVML_TEMPERATURE_GPU: u32 = 0;
+        let mut readings = HashMap::new();
+        let mut count = 0u32;
+        if unsafe { (self.device_count)(&mut count) } != 0 {
+            return readings;
+        }
+        let mut name_buf = [0u8; 128];
+        for i in 0..count.min(16) {
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            if unsafe { (self.device_handle)(i, &mut dev) } != 0 || dev.is_null() {
+                continue;
+            }
+            name_buf.fill(0);
+            if unsafe { (self.device_name)(dev, name_buf.as_mut_ptr(), name_buf.len() as u32) } != 0 {
+                continue;
+            }
+            let len = name_buf.iter().position(|&b| b == 0).unwrap_or(name_buf.len());
+            let name = String::from_utf8_lossy(&name_buf[..len]).trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let mut temp_c = 0u32;
+            let temp = if unsafe { (self.device_temp)(dev, NVML_TEMPERATURE_GPU, &mut temp_c) } == 0
+                && temp_c > 0
+            {
+                Some(temp_c as f64)
+            } else {
+                None
+            };
+            let mut power_mw = 0u32;
+            let power = if unsafe { (self.device_power)(dev, &mut power_mw) } == 0 && power_mw > 0 {
+                Some(power_mw as f64 / 1000.0)
+            } else {
+                None
+            };
+            readings.insert(name, (temp, power));
+        }
+        readings
+    }
+}
+
+impl Drop for NvmlSession {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.shutdown)();
+            let _ = windows::Win32::Foundation::FreeLibrary(self.module);
+        }
+    }
+}
+
 fn watch_nvidia(state: Arc<Mutex<GpuState>>, stop: super::monitor::CancelToken) {
+    // Prefer direct in-process NVML queries over spawning `nvidia-smi.exe` every 3 seconds:
+    // eliminates ~100ms subprocess overhead per poll and prevents spamming process-start/exit
+    // events in HistoryStore.
+    if let Some(nvml) = NvmlSession::open() {
+        loop {
+            let readings = nvml.query();
+            state.lock().unwrap().nvidia = readings;
+            if !stop.sleep(Duration::from_secs(3)) {
+                return;
+            }
+        }
+    }
+
     use std::os::windows::process::CommandExt;
     loop {
         let child = std::process::Command::new("nvidia-smi")

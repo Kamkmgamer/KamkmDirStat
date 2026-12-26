@@ -205,7 +205,7 @@ pub fn diff_files(left: &Path, right: &Path) -> Result<FileDiff, String> {
     let right_size = right_meta.len();
 
     let can_try_text = left_size <= MAX_DIFF_TEXT_BYTES && right_size <= MAX_DIFF_TEXT_BYTES;
-    if can_try_text {
+    let (left_sha, right_sha) = if can_try_text {
         let left_bytes = fs::read(left).map_err(|e| format!("Could not read {left_name}: {e}"))?;
         let right_bytes = fs::read(right).map_err(|e| format!("Could not read {right_name}: {e}"))?;
         if !left_bytes.contains(&0) && !right_bytes.contains(&0) {
@@ -229,15 +229,9 @@ pub fn diff_files(left: &Path, right: &Path) -> Result<FileDiff, String> {
             let right_str = String::from_utf8_lossy(&right_bytes);
             let left_lines: Vec<&str> = left_str.lines().collect();
             let right_lines: Vec<&str> = right_str.lines().collect();
-            let (raw_lines, note) = compute_line_diff(&left_lines, &right_lines);
-            let added = raw_lines.iter().filter(|l| l.kind == DiffKind::Added).count();
-            let removed = raw_lines.iter().filter(|l| l.kind == DiffKind::Removed).count();
+            let (added, removed, collapsed, note) =
+                compute_collapsed_diff(&left_lines, &right_lines, 3, 600);
             let identical = added == 0 && removed == 0;
-            let collapsed = if identical {
-                Vec::new()
-            } else {
-                collapse_context(raw_lines, 3, 600)
-            };
             let note = if identical {
                 Some("Text lines match (only line endings or trailing newline differ).".into())
             } else {
@@ -258,10 +252,16 @@ pub fn diff_files(left: &Path, right: &Path) -> Result<FileDiff, String> {
                 note,
             });
         }
-    }
+        // Binary file already loaded into memory: hash in-memory in parallel without re-reading disk.
+        rayon::join(
+            || hex_lower(&Sha256::digest(&left_bytes)),
+            || hex_lower(&Sha256::digest(&right_bytes)),
+        )
+    } else {
+        let (left_res, right_res) = rayon::join(|| sha256_file(left), || sha256_file(right));
+        (left_res?, right_res?)
+    };
 
-    let left_sha = sha256_file(left)?;
-    let right_sha = sha256_file(right)?;
     let identical = left_size == right_size && left_sha == right_sha;
     let note = if !can_try_text {
         Some("Large file (> 1 MiB) — compared by SHA-256 digest.".into())
@@ -290,8 +290,122 @@ fn file_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-fn compute_line_diff(left: &[&str], right: &[&str]) -> (Vec<DiffLine>, Option<String>) {
-    // Trim common prefix and suffix before DP so large mostly-equal files stay tiny.
+#[derive(Clone, Copy)]
+enum DiffOp {
+    Equal(usize, usize),
+    Removed(usize),
+    Added(usize),
+}
+
+const MYERS_MAX_D: usize = 4096;
+
+/// Computes shortest edit script via Myers O((N+M)D) diff on interned line IDs.
+/// Returns `None` if edit distance exceeds `MYERS_MAX_D`.
+fn myers_diff_ops(a: &[u32], b: &[u32], prefix: usize) -> Option<Vec<DiffOp>> {
+    let n = a.len();
+    let m = b.len();
+    if n == 0 {
+        return Some((0..m).map(|j| DiffOp::Added(prefix + j)).collect());
+    }
+    if m == 0 {
+        return Some((0..n).map(|i| DiffOp::Removed(prefix + i)).collect());
+    }
+    let max_d = (n + m).min(MYERS_MAX_D);
+    let offset = max_d as isize;
+    let mut v = vec![0u32; 2 * max_d + 1];
+    let mut trace: Vec<Vec<u32>> = Vec::new();
+
+    let mut x = 0usize;
+    let mut y = 0usize;
+    while x < n && y < m && a[x] == b[y] {
+        x += 1;
+        y += 1;
+    }
+    v[offset as usize] = x as u32;
+    let mut found_d: Option<usize> = if x == n && y == m { Some(0) } else { None };
+
+    if found_d.is_none() {
+        'outer: for d in 1..=max_d {
+            // Save the d active diagonals of step (d - 1): k = -(d-1), -(d-1)+2, ..., (d-1).
+            let prev_d = (d - 1) as isize;
+            let mut snap = Vec::with_capacity(d);
+            let mut pk = -prev_d;
+            while pk <= prev_d {
+                snap.push(v[(offset + pk) as usize]);
+                pk += 2;
+            }
+            trace.push(snap);
+
+            let d_i = d as isize;
+            let mut k = -d_i;
+            while k <= d_i {
+                let down = k == -d_i
+                    || (k != d_i && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize]);
+                let mut cx = if down {
+                    v[(offset + k + 1) as usize] as usize
+                } else {
+                    v[(offset + k - 1) as usize] as usize + 1
+                };
+                let mut cy = (cx as isize - k) as usize;
+                while cx < n && cy < m && a[cx] == b[cy] {
+                    cx += 1;
+                    cy += 1;
+                }
+                v[(offset + k) as usize] = cx as u32;
+                if cx == n && cy == m {
+                    found_d = Some(d);
+                    break 'outer;
+                }
+                k += 2;
+            }
+        }
+    }
+
+    let d_final = found_d?;
+    let mut ops = Vec::with_capacity(n.max(m) + d_final);
+    let (mut cx, mut cy) = (n, m);
+    for d in (1..=d_final).rev() {
+        let prev_v = &trace[d - 1];
+        let prev_d = (d - 1) as isize;
+        let d_i = d as isize;
+        let k = cx as isize - cy as isize;
+        let at_prev = |diag: isize| prev_v[((diag + prev_d) / 2) as usize];
+        let prev_k = if k == -d_i || (k != d_i && at_prev(k - 1) < at_prev(k + 1)) {
+            k + 1
+        } else {
+            k - 1
+        };
+        let prev_x = at_prev(prev_k) as usize;
+        let prev_y = (prev_x as isize - prev_k) as usize;
+        while cx > prev_x && cy > prev_y {
+            cx -= 1;
+            cy -= 1;
+            ops.push(DiffOp::Equal(prefix + cx, prefix + cy));
+        }
+        if cx == prev_x {
+            cy -= 1;
+            ops.push(DiffOp::Added(prefix + cy));
+        } else {
+            cx -= 1;
+            ops.push(DiffOp::Removed(prefix + cx));
+        }
+    }
+    while cx > 0 && cy > 0 {
+        cx -= 1;
+        cy -= 1;
+        ops.push(DiffOp::Equal(prefix + cx, prefix + cy));
+    }
+    ops.reverse();
+    Some(ops)
+}
+
+fn compute_collapsed_diff(
+    left: &[&str],
+    right: &[&str],
+    context: usize,
+    max_lines: usize,
+) -> (usize, usize, Vec<DiffLine>, Option<String>) {
+    // Trim common prefix and suffix before diffing so unchanged regions never clone Strings.
     let mut prefix = 0usize;
     let max_prefix = left.len().min(right.len());
     while prefix < max_prefix && left[prefix] == right[prefix] {
@@ -305,23 +419,19 @@ fn compute_line_diff(left: &[&str], right: &[&str]) -> (Vec<DiffLine>, Option<St
 
     let mid_left = &left[prefix..left.len() - suffix];
     let mid_right = &right[prefix..right.len() - suffix];
-
-    let mut out = Vec::with_capacity(left.len().max(right.len()) + 16);
-    for (idx, line) in left[..prefix].iter().enumerate() {
-        out.push(DiffLine {
-            kind: DiffKind::Equal,
-            left_line: Some(idx + 1),
-            right_line: Some(idx + 1),
-            text: (*line).to_owned(),
-        });
+    if mid_left.is_empty() && mid_right.is_empty() {
+        return (0, 0, Vec::new(), None);
     }
 
-    let mut note = None;
     let n = mid_left.len();
     let m = mid_right.len();
-    if n.saturating_mul(m) <= 4_000_000 {
-        // Intern unique lines into u32 IDs so the O(n*m) LCS loop compares integers
-        // instead of walking UTF-8 slices on every cell.
+    let mut note = None;
+    let mid_ops = if n == 0 {
+        (0..m).map(|j| DiffOp::Added(prefix + j)).collect()
+    } else if m == 0 {
+        (0..n).map(|i| DiffOp::Removed(prefix + i)).collect()
+    } else {
+        // Intern unique lines into u32 IDs so Myers compares integers instead of UTF-8 slices.
         let mut intern: HashMap<&str, u32> = HashMap::with_capacity(n + m);
         let mut next_id = 0u32;
         let left_ids: Vec<u32> = mid_left
@@ -346,142 +456,88 @@ fn compute_line_diff(left: &[&str], right: &[&str]) -> (Vec<DiffLine>, Option<St
             .collect();
         drop(intern);
 
-        let cols = m + 1;
-        let mut dp = vec![0u32; (n + 1) * cols];
-        for i in (0..n).rev() {
-            let li = left_ids[i];
-            let row = i * cols;
-            let next_row = (i + 1) * cols;
-            for j in (0..m).rev() {
-                dp[row + j] = if li == right_ids[j] {
-                    dp[next_row + j + 1] + 1
+        if let Some(ops) = myers_diff_ops(&left_ids, &right_ids, prefix) {
+            ops
+        } else {
+            // Fallback for very large divergent files whose edit distance exceeds MYERS_MAX_D.
+            note = Some("Large divergent diff — showing simplified positional comparison.".into());
+            let mut ops = Vec::with_capacity(n + m);
+            let common = n.min(m);
+            for k in 0..common {
+                if left_ids[k] == right_ids[k] {
+                    ops.push(DiffOp::Equal(prefix + k, prefix + k));
                 } else {
-                    dp[next_row + j].max(dp[row + j + 1])
-                };
+                    ops.push(DiffOp::Removed(prefix + k));
+                    ops.push(DiffOp::Added(prefix + k));
+                }
             }
-        }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < n && j < m {
-            if left_ids[i] == right_ids[j] {
-                out.push(DiffLine {
-                    kind: DiffKind::Equal,
-                    left_line: Some(prefix + i + 1),
-                    right_line: Some(prefix + j + 1),
-                    text: mid_left[i].to_owned(),
-                });
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                out.push(DiffLine {
-                    kind: DiffKind::Removed,
-                    left_line: Some(prefix + i + 1),
-                    right_line: None,
-                    text: mid_left[i].to_owned(),
-                });
-                i += 1;
-            } else {
-                out.push(DiffLine {
-                    kind: DiffKind::Added,
-                    left_line: None,
-                    right_line: Some(prefix + j + 1),
-                    text: mid_right[j].to_owned(),
-                });
-                j += 1;
+            for k in common..n {
+                ops.push(DiffOp::Removed(prefix + k));
             }
+            for k in common..m {
+                ops.push(DiffOp::Added(prefix + k));
+            }
+            ops
         }
-        while i < n {
-            out.push(DiffLine {
-                kind: DiffKind::Removed,
-                left_line: Some(prefix + i + 1),
-                right_line: None,
-                text: mid_left[i].to_owned(),
-            });
-            i += 1;
+    };
+
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for op in &mid_ops {
+        match op {
+            DiffOp::Added(_) => added += 1,
+            DiffOp::Removed(_) => removed += 1,
+            DiffOp::Equal(_, _) => {}
         }
-        while j < m {
+    }
+    if added == 0 && removed == 0 {
+        return (0, 0, Vec::new(), None);
+    }
+
+    // Build collapsed output, cloning Strings only for kept display lines.
+    let mut out = Vec::with_capacity(max_lines.min(mid_ops.len() + context * 2 + 4));
+
+    if prefix > 0 {
+        let prefix_skip = prefix.saturating_sub(context);
+        if prefix_skip > 0 {
             out.push(DiffLine {
-                kind: DiffKind::Added,
+                kind: DiffKind::Context,
                 left_line: None,
-                right_line: Some(prefix + j + 1),
-                text: mid_right[j].to_owned(),
-            });
-            j += 1;
-        }
-    } else {
-        // Fallback for very large divergent files: line-by-line positional comparison.
-        note = Some("Large divergent diff — showing simplified positional comparison.".into());
-        let common = n.min(m);
-        for k in 0..common {
-            if mid_left[k] == mid_right[k] {
-                out.push(DiffLine {
-                    kind: DiffKind::Equal,
-                    left_line: Some(prefix + k + 1),
-                    right_line: Some(prefix + k + 1),
-                    text: mid_left[k].to_owned(),
-                });
-            } else {
-                out.push(DiffLine {
-                    kind: DiffKind::Removed,
-                    left_line: Some(prefix + k + 1),
-                    right_line: None,
-                    text: mid_left[k].to_owned(),
-                });
-                out.push(DiffLine {
-                    kind: DiffKind::Added,
-                    left_line: None,
-                    right_line: Some(prefix + k + 1),
-                    text: mid_right[k].to_owned(),
-                });
-            }
-        }
-        for k in common..n {
-            out.push(DiffLine {
-                kind: DiffKind::Removed,
-                left_line: Some(prefix + k + 1),
                 right_line: None,
-                text: mid_left[k].to_owned(),
+                text: format!("··· {prefix_skip} unchanged line(s) ···"),
             });
         }
-        for k in common..m {
+        for idx in prefix_skip..prefix {
+            if out.len() >= max_lines {
+                out.push(DiffLine {
+                    kind: DiffKind::Context,
+                    left_line: None,
+                    right_line: None,
+                    text: format!("··· diff truncated at {max_lines} lines ···"),
+                });
+                return (added, removed, out, note);
+            }
             out.push(DiffLine {
-                kind: DiffKind::Added,
-                left_line: None,
-                right_line: Some(prefix + k + 1),
-                text: mid_right[k].to_owned(),
+                kind: DiffKind::Equal,
+                left_line: Some(idx + 1),
+                right_line: Some(idx + 1),
+                text: left[idx].to_owned(),
             });
         }
     }
 
-    for k in 0..suffix {
-        let li = left.len() - suffix + k;
-        let ri = right.len() - suffix + k;
-        out.push(DiffLine {
-            kind: DiffKind::Equal,
-            left_line: Some(li + 1),
-            right_line: Some(ri + 1),
-            text: left[li].to_owned(),
-        });
-    }
-
-    (out, note)
-}
-
-fn collapse_context(raw: Vec<DiffLine>, context: usize, max_lines: usize) -> Vec<DiffLine> {
-    let len = raw.len();
+    let len = mid_ops.len();
     let mut keep = vec![false; len];
-    for (idx, line) in raw.iter().enumerate() {
-        if line.kind != DiffKind::Equal {
+    for (idx, op) in mid_ops.iter().enumerate() {
+        if !matches!(op, DiffOp::Equal(_, _)) {
             let start = idx.saturating_sub(context);
             let end = (idx + context + 1).min(len);
-            for slot in &mut keep[start..end] {
-                *slot = true;
-            }
+            keep[start..end].fill(true);
         }
     }
 
-    let mut out = Vec::new();
     let mut skipped = 0usize;
-    for (idx, line) in raw.into_iter().enumerate() {
+    for (idx, op) in mid_ops.into_iter().enumerate() {
         if keep[idx] {
             if skipped > 0 {
                 out.push(DiffLine {
@@ -499,8 +555,28 @@ fn collapse_context(raw: Vec<DiffLine>, context: usize, max_lines: usize) -> Vec
                     right_line: None,
                     text: format!("··· diff truncated at {max_lines} lines ···"),
                 });
-                return out;
+                return (added, removed, out, note);
             }
+            let line = match op {
+                DiffOp::Equal(li, ri) => DiffLine {
+                    kind: DiffKind::Equal,
+                    left_line: Some(li + 1),
+                    right_line: Some(ri + 1),
+                    text: left[li].to_owned(),
+                },
+                DiffOp::Removed(li) => DiffLine {
+                    kind: DiffKind::Removed,
+                    left_line: Some(li + 1),
+                    right_line: None,
+                    text: left[li].to_owned(),
+                },
+                DiffOp::Added(ri) => DiffLine {
+                    kind: DiffKind::Added,
+                    left_line: None,
+                    right_line: Some(ri + 1),
+                    text: right[ri].to_owned(),
+                },
+            };
             out.push(line);
         } else {
             skipped += 1;
@@ -514,7 +590,40 @@ fn collapse_context(raw: Vec<DiffLine>, context: usize, max_lines: usize) -> Vec
             text: format!("··· {skipped} unchanged line(s) ···"),
         });
     }
-    out
+
+    if suffix > 0 {
+        let suffix_keep = suffix.min(context);
+        let left_tail = left.len() - suffix;
+        let right_tail = right.len() - suffix;
+        for k in 0..suffix_keep {
+            if out.len() >= max_lines {
+                out.push(DiffLine {
+                    kind: DiffKind::Context,
+                    left_line: None,
+                    right_line: None,
+                    text: format!("··· diff truncated at {max_lines} lines ···"),
+                });
+                return (added, removed, out, note);
+            }
+            out.push(DiffLine {
+                kind: DiffKind::Equal,
+                left_line: Some(left_tail + k + 1),
+                right_line: Some(right_tail + k + 1),
+                text: left[left_tail + k].to_owned(),
+            });
+        }
+        let suffix_skip = suffix - suffix_keep;
+        if suffix_skip > 0 {
+            out.push(DiffLine {
+                kind: DiffKind::Context,
+                left_line: None,
+                right_line: None,
+                text: format!("··· {suffix_skip} unchanged line(s) ···"),
+            });
+        }
+    }
+
+    (added, removed, out, note)
 }
 
 /// Comparison status of one item relative to the opposite pane.
@@ -592,17 +701,12 @@ fn compare_key(name: &str) -> String {
     }
 }
 
-fn files_equal_bytes(
+fn files_equal_bytes_raw(
     left: &Path,
     right: &Path,
     buf_a: &mut [u8],
     buf_b: &mut [u8],
 ) -> io::Result<bool> {
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(left), fs::canonicalize(right))
-        && ca == cb
-    {
-        return Ok(true);
-    }
     let mut a = File::open(left)?;
     let mut b = File::open(right)?;
     loop {
@@ -615,6 +719,21 @@ fn files_equal_bytes(
             return Ok(true);
         }
     }
+}
+
+#[allow(dead_code)]
+fn files_equal_bytes(
+    left: &Path,
+    right: &Path,
+    buf_a: &mut [u8],
+    buf_b: &mut [u8],
+) -> io::Result<bool> {
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(left), fs::canonicalize(right))
+        && ca == cb
+    {
+        return Ok(true);
+    }
+    files_equal_bytes_raw(left, right, buf_a, buf_b)
 }
 
 fn read_full(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
@@ -640,6 +759,11 @@ pub fn compare_folders(
     let (right_entries, _) =
         explorer::list(right_dir).map_err(|e| format!("Could not read right folder: {e}"))?;
 
+    let same_dir = match (fs::canonicalize(left_dir), fs::canonicalize(right_dir)) {
+        (Ok(cl), Ok(cr)) => cl == cr,
+        _ => false,
+    };
+
     let mut left_map = HashMap::with_capacity(left_entries.len());
     for entry in &left_entries {
         left_map.insert(compare_key(&entry.name), entry);
@@ -661,6 +785,12 @@ pub fn compare_folders(
                 summary.only_left += 1;
             }
             Some(right_item) => {
+                if same_dir {
+                    left_status.insert(key.clone(), CompareStatus::Same);
+                    right_status.insert(key.clone(), CompareStatus::Same);
+                    summary.same += 1;
+                    continue;
+                }
                 if left_item.dir != right_item.dir {
                     left_status.insert(key.clone(), CompareStatus::DifferentContent);
                     right_status.insert(key.clone(), CompareStatus::DifferentContent);
@@ -716,7 +846,7 @@ pub fn compare_folders(
             .map_init(
                 || (vec![0u8; CMP_BUF], vec![0u8; CMP_BUF]),
                 |(buf_a, buf_b), (key, lp, rp)| {
-                    let equal = files_equal_bytes(&lp, &rp, buf_a, buf_b).unwrap_or(false);
+                    let equal = files_equal_bytes_raw(&lp, &rp, buf_a, buf_b).unwrap_or(false);
                     (key, equal)
                 },
             )

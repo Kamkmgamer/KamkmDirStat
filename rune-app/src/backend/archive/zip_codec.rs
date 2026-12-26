@@ -6,13 +6,15 @@ use super::paths::{SafeDestRoot, collect_sources, matches_selection, normalize_e
 use super::preview::{ArchivePreview, classify_preview, max_bytes_for};
 use super::{
     ArchiveError, ArchiveFormat, ArchiveInfo, ArchiveItem, ArchiveResult, CompressionLevel,
-    VerifyResult, build_result, default_threads,
+    VerifyResult, build_result, copy_buffered, default_threads,
 };
 use chrono::{Datelike, Timelike};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use zip::result::ZipError;
 use zip::write::{PreparedZipFile, SimpleFileOptions, ZipFileBuilder};
 use zip::{AesMode, CompressionMethod, DateTime, ZipArchive, ZipWriter};
@@ -44,7 +46,7 @@ pub fn inspect(path: &Path) -> Result<ArchiveInfo, ArchiveError> {
             Some(entry.compressed_size()),
             zip_time_to_unix(entry.last_modified()),
             entry.encrypted(),
-            Some(format!("{:?}", entry.compression())),
+            Some(compression_method_label(entry.compression())),
             Some(entry.crc32()),
         )?);
     }
@@ -108,20 +110,28 @@ pub fn extract(
         ));
     }
 
+    let metadata = index_archive.metadata();
+    drop(index_archive);
+
     let pool = build_pool(threads)?;
     let pw_owned = password.map(str::to_owned);
-    let chunk_size = (work_items.len() / threads.max(1)).clamp(1, 32);
+    let chunk_size = (work_items.len() / (threads.max(1) * 4)).clamp(1, 256);
 
     pool.install(|| {
-        work_items
-            .par_chunks(chunk_size)
-            .try_for_each(|chunk| -> Result<(), ArchiveError> {
-                let mut local = ZipArchive::new(BufReader::with_capacity(
-                    IO_BUF,
-                    File::open(archive_path)?,
-                ))
-                .map_err(map_zip_err)?;
-                let mut buf = vec![0u8; IO_BUF];
+        work_items.par_chunks(chunk_size).try_for_each_init(
+            || None::<(ZipArchive<BufReader<File>>, Vec<u8>)>,
+            |state, chunk| -> Result<(), ArchiveError> {
+                let (local, buf) = match state {
+                    Some(pair) => pair,
+                    None => {
+                        let reader = BufReader::with_capacity(IO_BUF, File::open(archive_path)?);
+                        // SAFETY: `reader` opens the exact same archive file from which
+                        // `metadata` was just parsed.
+                        let archive =
+                            unsafe { ZipArchive::unsafe_new_with_metadata(reader, metadata.clone()) };
+                        state.insert((archive, vec![0u8; IO_BUF]))
+                    }
+                };
 
                 for (idx, norm, target) in chunk {
                     control.check()?;
@@ -137,23 +147,15 @@ pub fn extract(
 
                     control.set_current(norm);
                     let out_file = open_extract_file(target, overwrite)?;
-                    let mut writer = MeteredWriter::new(
-                        BufWriter::with_capacity(IO_BUF, out_file),
-                        control.clone(),
-                        Some(budget.clone()),
-                    );
-                    loop {
-                        let n = entry.read(&mut buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        writer.write_all(&buf[..n])?;
-                    }
+                    let mut writer =
+                        MeteredWriter::new(out_file, control.clone(), Some(budget.clone()));
+                    copy_buffered(&mut entry, &mut writer, buf)?;
                     writer.flush()?;
                     control.inc_files(1);
                 }
                 Ok(())
-            })
+            },
+        )
     })?;
 
     Ok(build_result(
@@ -213,6 +215,7 @@ fn create_inner(
     let pool = build_pool(threads)?;
     let mut batch: Vec<&super::paths::SourceEntry> = Vec::new();
     let mut batch_bytes = 0u64;
+    let mut seq_buf: Vec<u8> = Vec::new();
 
     let flush_batch = |writer: &mut ZipWriter<BufWriter<File>>,
                        batch: &mut Vec<&super::paths::SourceEntry>,
@@ -224,22 +227,25 @@ fn create_inner(
         let prepared: Vec<PreparedZipFile> = pool.install(|| {
             batch
                 .par_iter()
-                .map(|entry| -> Result<PreparedZipFile, ArchiveError> {
-                    control.check()?;
-                    control.set_current(&entry.archive_path);
-                    let mut opts = file_opts;
-                    if let Some(dt) = disk_mtime(&entry.disk_path) {
-                        opts = opts.last_modified_time(dt);
-                    }
-                    let mut builder =
-                        ZipFileBuilder::new(&entry.archive_path, opts).map_err(map_zip_err)?;
-                    let mut reader = MeteredReader::new(
-                        BufReader::with_capacity(IO_BUF.min(128 * 1024), File::open(&entry.disk_path)?),
-                        control.clone(),
-                    );
-                    io::copy(&mut reader, &mut builder)?;
-                    builder.finish().map_err(map_zip_err)
-                })
+                .map_init(
+                    || vec![0u8; IO_BUF.min(128 * 1024)],
+                    |buf, entry| -> Result<PreparedZipFile, ArchiveError> {
+                        control.check()?;
+                        control.set_current(&entry.archive_path);
+                        let mut opts = file_opts;
+                        if let Some(dt) = system_time_to_zip(entry.mtime) {
+                            opts = opts.last_modified_time(dt);
+                        }
+                        let mut builder =
+                            ZipFileBuilder::new(&entry.archive_path, opts).map_err(map_zip_err)?;
+                        if entry.size > 0 {
+                            let mut reader =
+                                MeteredReader::new(File::open(&entry.disk_path)?, control.clone());
+                            copy_buffered(&mut reader, &mut builder, buf)?;
+                        }
+                        builder.finish().map_err(map_zip_err)
+                    },
+                )
                 .collect::<Result<Vec<PreparedZipFile>, ArchiveError>>()
         })?;
         for prep in prepared {
@@ -252,22 +258,22 @@ fn create_inner(
         Ok(())
     };
 
-    for entry in sources {
+    // Emit directory entries first so directory boundaries do not break parallel file batches.
+    for entry in sources.iter().filter(|e| e.dir) {
         control.check()?;
-        if entry.dir {
-            flush_batch(&mut writer, &mut batch, &mut batch_bytes)?;
-            let mut dir_opts = SimpleFileOptions::default();
-            if let Some(dt) = disk_mtime(&entry.disk_path) {
-                dir_opts = dir_opts.last_modified_time(dt);
-            }
-            writer
-                .add_directory(&entry.archive_path, dir_opts)
-                .map_err(map_zip_err)?;
-            continue;
+        let mut dir_opts = SimpleFileOptions::default();
+        if let Some(dt) = system_time_to_zip(entry.mtime) {
+            dir_opts = dir_opts.last_modified_time(dt);
         }
+        writer
+            .add_directory(&entry.archive_path, dir_opts)
+            .map_err(map_zip_err)?;
+    }
 
+    for entry in sources.iter().filter(|e| !e.dir) {
+        control.check()?;
         if password.is_none() && threads > 1 && entry.size <= PARALLEL_FILE_CAP {
-            if batch_bytes + entry.size > PARALLEL_BATCH_BYTES {
+            if !batch.is_empty() && batch_bytes + entry.size > PARALLEL_BATCH_BYTES {
                 flush_batch(&mut writer, &mut batch, &mut batch_bytes)?;
             }
             batch.push(entry);
@@ -278,17 +284,19 @@ fn create_inner(
         flush_batch(&mut writer, &mut batch, &mut batch_bytes)?;
         control.set_current(&entry.archive_path);
         let mut opts = file_opts;
-        if let Some(dt) = disk_mtime(&entry.disk_path) {
+        if let Some(dt) = system_time_to_zip(entry.mtime) {
             opts = opts.last_modified_time(dt);
         }
         writer
             .start_file(&entry.archive_path, opts)
             .map_err(map_zip_err)?;
-        let mut reader = MeteredReader::new(
-            BufReader::with_capacity(IO_BUF, File::open(&entry.disk_path)?),
-            control.clone(),
-        );
-        io::copy(&mut reader, &mut writer)?;
+        if entry.size > 0 {
+            if seq_buf.is_empty() {
+                seq_buf.resize(IO_BUF, 0);
+            }
+            let mut reader = MeteredReader::new(File::open(&entry.disk_path)?, control.clone());
+            copy_buffered(&mut reader, &mut writer, &mut seq_buf)?;
+        }
         control.inc_files(1);
     }
 
@@ -330,22 +338,40 @@ pub fn verify(
         }
     }
     control.set_totals(file_indices.len() as u64, total_bytes);
+    if file_indices.is_empty() {
+        let snap = control.snapshot();
+        return Ok(VerifyResult {
+            archive: archive_path.to_path_buf(),
+            format: ArchiveFormat::Zip,
+            files: snap.files_done,
+            bytes: snap.bytes_done,
+            elapsed_ms: snap.active_elapsed.as_millis() as u64,
+        });
+    }
+
+    let metadata = archive.metadata();
+    drop(archive);
 
     let threads = default_threads(0);
     let pool = build_pool(threads)?;
     let pw_owned = password.map(str::to_owned);
-    let chunk_size = (file_indices.len() / threads.max(1)).clamp(1, 32);
+    let chunk_size = (file_indices.len() / (threads.max(1) * 4)).clamp(1, 256);
 
     pool.install(|| {
-        file_indices
-            .par_chunks(chunk_size)
-            .try_for_each(|chunk| -> Result<(), ArchiveError> {
-                let mut local = ZipArchive::new(BufReader::with_capacity(
-                    IO_BUF,
-                    File::open(archive_path)?,
-                ))
-                .map_err(map_zip_err)?;
-                let mut buf = vec![0u8; IO_BUF];
+        file_indices.par_chunks(chunk_size).try_for_each_init(
+            || None::<(ZipArchive<BufReader<File>>, Vec<u8>)>,
+            |state, chunk| -> Result<(), ArchiveError> {
+                let (local, buf) = match state {
+                    Some(pair) => pair,
+                    None => {
+                        let reader = BufReader::with_capacity(IO_BUF, File::open(archive_path)?);
+                        // SAFETY: `reader` opens the exact same archive file from which
+                        // `metadata` was just parsed.
+                        let archive =
+                            unsafe { ZipArchive::unsafe_new_with_metadata(reader, metadata.clone()) };
+                        state.insert((archive, vec![0u8; IO_BUF]))
+                    }
+                };
 
                 for (idx, norm, is_enc) in chunk {
                     control.check()?;
@@ -361,7 +387,7 @@ pub fn verify(
                     let mut sink =
                         MeteredWriter::new(io::sink(), control.clone(), Some(budget.clone()));
                     loop {
-                        let n = entry.read(&mut buf)?;
+                        let n = entry.read(buf)?;
                         if n == 0 {
                             break;
                         }
@@ -370,7 +396,8 @@ pub fn verify(
                     control.inc_files(1);
                 }
                 Ok(())
-            })
+            },
+        )
     })?;
 
     let snap = control.snapshot();
@@ -393,35 +420,44 @@ pub fn preview(
     let mut archive = ZipArchive::new(BufReader::with_capacity(IO_BUF, File::open(archive_path)?))
         .map_err(map_zip_err)?;
 
-    for i in 0..archive.len() {
-        let (matches, is_dir, is_enc, total) = {
+    let idx = if let Some(i) = archive.index_for_name(&wanted) {
+        Some(i)
+    } else {
+        let mut found = None;
+        for i in 0..archive.len() {
             let meta = archive.by_index_data(i).map_err(map_zip_err)?;
             let raw = meta.name().map_err(map_zip_err)?;
-            let norm_ok = normalize_entry_path(raw.as_ref()).is_ok_and(|n| n == wanted);
-            (norm_ok, meta.is_dir(), meta.encrypted(), meta.size())
-        };
-        if !matches {
-            continue;
+            if normalize_entry_path(raw.as_ref()).is_ok_and(|n| n == wanted) {
+                found = Some(i);
+                break;
+            }
         }
-        if is_dir {
-            return Err(ArchiveError::InvalidInput(
-                "Directories cannot be previewed.".into(),
-            ));
-        }
-        let entry = if is_enc {
-            let pw = password.ok_or(ArchiveError::PasswordRequired)?;
-            archive
-                .by_index_decrypt(i, pw.as_bytes())
-                .map_err(map_zip_err)?
-        } else {
-            archive.by_index(i).map_err(map_zip_err)?
-        };
-        let mut buf = Vec::new();
-        entry.take((cap + 1) as u64).read_to_end(&mut buf)?;
-        return Ok(classify_preview(&wanted, &buf, total));
-    }
+        found
+    };
+    let Some(i) = idx else {
+        return Err(ArchiveError::EntryNotFound(entry_path.to_owned()));
+    };
 
-    Err(ArchiveError::EntryNotFound(entry_path.to_owned()))
+    let (is_dir, is_enc, total) = {
+        let meta = archive.by_index_data(i).map_err(map_zip_err)?;
+        (meta.is_dir(), meta.encrypted(), meta.size())
+    };
+    if is_dir {
+        return Err(ArchiveError::InvalidInput(
+            "Directories cannot be previewed.".into(),
+        ));
+    }
+    let entry = if is_enc {
+        let pw = password.ok_or(ArchiveError::PasswordRequired)?;
+        archive
+            .by_index_decrypt(i, pw.as_bytes())
+            .map_err(map_zip_err)?
+    } else {
+        archive.by_index(i).map_err(map_zip_err)?
+    };
+    let mut buf = Vec::new();
+    entry.take((cap + 1) as u64).read_to_end(&mut buf)?;
+    Ok(classify_preview(&wanted, buf, total))
 }
 
 fn open_extract_file(target: &Path, overwrite: bool) -> Result<File, ArchiveError> {
@@ -465,9 +501,20 @@ fn zip_time_to_unix(dt: Option<DateTime>) -> Option<i64> {
         .map(|ndt| ndt.and_utc().timestamp())
 }
 
-fn disk_mtime(path: &Path) -> Option<DateTime> {
-    let mtime = fs::metadata(path).ok()?.modified().ok()?;
-    let dt: chrono::DateTime<chrono::Utc> = mtime.into();
+fn compression_method_label(method: CompressionMethod) -> Cow<'static, str> {
+    match method {
+        CompressionMethod::Stored => Cow::Borrowed("Stored"),
+        CompressionMethod::Deflated => Cow::Borrowed("Deflated"),
+        CompressionMethod::Bzip2 => Cow::Borrowed("Bzip2"),
+        CompressionMethod::Zstd => Cow::Borrowed("Zstd"),
+        CompressionMethod::Lzma => Cow::Borrowed("Lzma"),
+        CompressionMethod::Aes => Cow::Borrowed("Aes"),
+        other => Cow::Owned(format!("{other:?}")),
+    }
+}
+
+fn system_time_to_zip(mtime: Option<SystemTime>) -> Option<DateTime> {
+    let dt: chrono::DateTime<chrono::Utc> = mtime?.into();
     DateTime::from_date_and_time(
         u16::try_from(dt.year()).ok()?,
         dt.month() as u8,

@@ -300,12 +300,52 @@ pub enum EventTypeFilter {
 
 impl EventTypeFilter {
     pub fn accepts(self, e: &SystemEvent) -> bool {
+        self.accepts_kind(&e.type_name)
+    }
+
+    pub fn accepts_kind(self, type_name: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Alerts => event_group(&e.type_name) == "alerts",
-            Self::Processes => event_group(&e.type_name) == "processes",
-            Self::Kind(k) => e.kind == k,
+            Self::Alerts => event_group(type_name) == "alerts",
+            Self::Processes => event_group(type_name) == "processes",
+            Self::Kind(k) => EventKind::from_type(type_name) == k,
         }
+    }
+}
+
+fn stored_matches_search(e: &StoredEvent, needle: &str, scratch: &mut String) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    scratch.clear();
+    let mut push_part = |s: &str| {
+        if s.is_empty() {
+            return;
+        }
+        if !scratch.is_empty() {
+            scratch.push(' ');
+        }
+        scratch.push_str(s);
+    };
+    push_part(&e.title);
+    push_part(&e.message);
+    push_part(&e.kind);
+    if let Some(p) = &e.process {
+        push_part(&p.name);
+        push_part(&p.cmd);
+        push_part(&p.user);
+        push_part(&p.publisher);
+        if !scratch.is_empty() {
+            scratch.push(' ');
+        }
+        use std::fmt::Write;
+        let _ = write!(scratch, "{}", p.pid);
+    }
+    if scratch.is_ascii() {
+        scratch.make_ascii_lowercase();
+        scratch.contains(needle)
+    } else {
+        scratch.to_lowercase().contains(needle)
     }
 }
 
@@ -471,6 +511,10 @@ pub struct EventWatcher {
     machine: String,
     known: HashSet<String>,
     baseline: bool,
+    events_gen: u64,
+    clear_gen: u64,
+    last_len: usize,
+    last_id: Option<String>,
 }
 
 impl EventWatcher {
@@ -499,18 +543,106 @@ impl EventWatcher {
     /// The new events since the last poll, newest first, and the pop-up to show for them.
     pub fn poll(&mut self, store: &HistoryStore, prefs: &PopupPrefs) -> (Vec<SystemEvent>, Option<Popup>) {
         let machine = if self.machine.is_empty() { LOCAL.to_string() } else { self.machine.clone() };
-        let Ok(all) = store.with_store(&machine, |h| {
-            h.all_events().iter().map(|e| SystemEvent::from_stored(&machine, e)).collect::<Vec<_>>()
+        enum PollDelta {
+            Unchanged,
+            Incremental {
+                fresh: Vec<SystemEvent>,
+                events_gen: u64,
+                clear_gen: u64,
+                last_len: usize,
+                last_id: Option<String>,
+                compact_known: Option<HashSet<String>>,
+            },
+            Reset {
+                fresh: Vec<SystemEvent>,
+                known: HashSet<String>,
+                events_gen: u64,
+                clear_gen: u64,
+                last_len: usize,
+                last_id: Option<String>,
+            },
+        }
+        let Ok(delta) = store.with_store(&machine, |h| {
+            let cur_gen = h.events_gen();
+            let cur_clear = h.clear_gen();
+            let all = h.all_events();
+            let cur_len = all.len();
+            let cur_last = all.back().map(|e| e.id.as_str());
+            if self.baseline
+                && cur_gen == self.events_gen
+                && cur_clear == self.clear_gen
+                && cur_len == self.last_len
+                && cur_last == self.last_id.as_deref()
+            {
+                return PollDelta::Unchanged;
+            }
+            let last_id = cur_last.map(str::to_owned);
+            if !self.baseline || cur_clear != self.clear_gen {
+                let known: HashSet<String> = all.iter().map(|e| e.id.clone()).collect();
+                let fresh = if self.baseline {
+                    all.iter()
+                        .rev()
+                        .filter(|e| !self.known.contains(&e.id))
+                        .map(|e| SystemEvent::from_stored(&machine, e))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                return PollDelta::Reset {
+                    fresh,
+                    known,
+                    events_gen: cur_gen,
+                    clear_gen: cur_clear,
+                    last_len: cur_len,
+                    last_id,
+                };
+            }
+            let mut fresh = Vec::new();
+            for e in all.iter().rev() {
+                if self.known.contains(&e.id) {
+                    break;
+                }
+                fresh.push(SystemEvent::from_stored(&machine, e));
+            }
+            let compact_known = (self.known.len() + fresh.len() > 6000)
+                .then(|| all.iter().map(|e| e.id.clone()).collect());
+            PollDelta::Incremental {
+                fresh,
+                events_gen: cur_gen,
+                clear_gen: cur_clear,
+                last_len: cur_len,
+                last_id,
+                compact_known,
+            }
         }) else {
             return (Vec::new(), None);
         };
-        let fresh: Vec<SystemEvent> = if self.baseline {
-            all.iter().rev().filter(|e| !self.known.contains(&e.id)).cloned().collect()
-        } else {
-            Vec::new()
+        let fresh = match delta {
+            PollDelta::Unchanged => return (Vec::new(), None),
+            PollDelta::Reset { fresh, known, events_gen, clear_gen, last_len, last_id } => {
+                self.known = known;
+                self.baseline = true;
+                self.events_gen = events_gen;
+                self.clear_gen = clear_gen;
+                self.last_len = last_len;
+                self.last_id = last_id;
+                fresh
+            }
+            PollDelta::Incremental { fresh, events_gen, clear_gen, last_len, last_id, compact_known } => {
+                if let Some(known) = compact_known {
+                    self.known = known;
+                } else {
+                    for e in &fresh {
+                        self.known.insert(e.id.clone());
+                    }
+                }
+                self.events_gen = events_gen;
+                self.clear_gen = clear_gen;
+                self.last_len = last_len;
+                self.last_id = last_id;
+                fresh
+            }
         };
-        self.known = all.into_iter().map(|e| e.id).collect();
-        self.baseline = true;
         let popup = popup_for(&fresh, prefs);
         (fresh, popup)
     }
@@ -588,13 +720,30 @@ struct Slot {
     closed: bool,
 }
 
+struct PendingSample {
+    point: Point,
+    processes: Vec<HistProcess>,
+    /// When `None`, `processes` serves as both the snapshot candidate list and the activity list
+    /// without duplicating the `Vec<HistProcess>`.
+    activity: Option<Vec<HistProcess>>,
+    activity_complete: bool,
+}
+
+impl PendingSample {
+    fn record_into(&self, h: &mut MachineHistory, pre_identified: Option<&HashMap<(i64, i64), HistProcess>>) {
+        let activity = self.activity.as_deref().unwrap_or(&self.processes);
+        h.record_parts(&self.point, &self.processes, activity, self.activity_complete, pre_identified);
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     slots: HashMap<String, Arc<Mutex<Slot>>>,
     /// Samples that arrived while their computer's file was loading.
-    pending: HashMap<String, Vec<HistorySample>>,
-    /// Executable paths of this computer's processes, by PID and start time.
-    paths: HashMap<String, String>,
+    pending: HashMap<String, Vec<PendingSample>>,
+    /// Fallback executable paths of this computer's processes (when `p.cmd` was empty),
+    /// keyed by `(pid, start_time)`.
+    paths: HashMap<(u32, u64), String>,
 }
 
 /// Every computer's history. See the module documentation.
@@ -689,7 +838,7 @@ impl HistoryStore {
         let h = slot.history.as_mut().ok_or("Monitoring history is unavailable")?;
         let pending = lock(&self.inner).pending.remove(machine).unwrap_or_default();
         for s in &pending {
-            h.record(s);
+            s.record_into(h, None);
         }
         Ok(f(h))
     }
@@ -704,32 +853,42 @@ impl HistoryStore {
     /// loading: the sample is kept and recorded once the file is ready.
     pub fn record(&self, machine: &str, sample: &MonitorSample) {
         let machine = normalize_machine(machine);
-        let s = self.sample_from_monitor(&machine, sample);
-        self.record_sample(&machine, s);
+        let pending = self.pending_from_monitor(&machine, sample);
+        self.record_pending(&machine, pending);
     }
 
     /// Stores a sample that is already in the history's own terms, for monitors that report
     /// more than [`MonitorSample`] holds (disk, temperature, the full process list).
     pub fn record_sample(&self, machine: &str, sample: HistorySample) {
         let machine = normalize_machine(machine);
-        let slot = self.slot(&machine);
+        let pending = PendingSample {
+            point: sample.point,
+            processes: sample.processes,
+            activity: Some(sample.activity),
+            activity_complete: sample.activity_complete,
+        };
+        self.record_pending(&machine, pending);
+    }
+
+    fn record_pending(&self, machine: &str, sample: PendingSample) {
+        let slot = self.slot(machine);
         let mut guard = match slot.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(e)) => e.into_inner(),
             Err(TryLockError::WouldBlock) => {
-                lock(&self.inner).pending.entry(machine).or_default().push(sample);
+                lock(&self.inner).pending.entry(machine.to_string()).or_default().push(sample);
                 return;
             }
         };
         if guard.history.is_none() && guard.error.is_none() && self.dir.is_some() {
             // Load the file on another thread; the sample is recorded once it is ready.
-            lock(&self.inner).pending.entry(machine.clone()).or_default().push(sample);
+            lock(&self.inner).pending.entry(machine.to_string()).or_default().push(sample);
             if guard.loading {
                 return;
             }
             guard.loading = true;
             drop(guard);
-            let (store, slot2, m) = (self.clone(), slot.clone(), machine.clone());
+            let (store, slot2, m) = (self.clone(), slot.clone(), machine.to_string());
             let spawned = std::thread::Builder::new().name("history-load".into()).spawn(move || {
                 let mut g = lock(&slot2);
                 if !g.closed {
@@ -741,13 +900,34 @@ impl HistoryStore {
             if spawned.is_err() {
                 let mut g = lock(&slot);
                 g.loading = false;
-                self.load_slot(&machine, &mut g);
-                let _ = self.run_loaded(&machine, &mut g, |_| ());
+                self.load_slot(machine, &mut g);
+                let _ = self.run_loaded(machine, &mut g, |_| ());
             }
             return;
         }
-        self.load_slot(&machine, &mut guard);
-        let _ = self.run_loaded(&machine, &mut guard, |h| h.record(&sample));
+        self.load_slot(machine, &mut guard);
+        // Run slow Authenticode/signature checks for newly started processes outside the
+        // Slot mutex so UI queries never block on disk/crypto verification.
+        let pre_identified = if let Some(h) = guard.history.as_ref() {
+            let activity = sample.activity.as_deref().unwrap_or(&sample.processes);
+            let unseen = h.unseen_activity(sample.point.time, activity, sample.activity_complete);
+            if !unseen.is_empty() {
+                let identify = h.identify_fn();
+                drop(guard);
+                let mut map = HashMap::with_capacity(unseen.len());
+                for p in unseen {
+                    let key = (p.pid, p.start);
+                    map.insert(key, identify(p));
+                }
+                guard = lock(&slot);
+                Some(map)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = self.run_loaded(machine, &mut guard, |h| sample.record_into(h, pre_identified.as_ref()));
     }
 
     pub(crate) fn live_point(s: &MonitorSample) -> Point {
@@ -763,12 +943,13 @@ impl HistoryStore {
         }
     }
 
-    fn sample_from_monitor(&self, machine: &str, s: &MonitorSample) -> HistorySample {
+    fn pending_from_monitor(&self, machine: &str, s: &MonitorSample) -> PendingSample {
         let point = Self::live_point(s);
-        // Paths are looked up only for this computer's real processes, once per process.
+        // Only fall back to process_image_path for this computer's processes whose `cmd` is empty.
         let resolve = machine == LOCAL && self.dir.is_some();
-        let mut inner = if resolve { Some(lock(&self.inner)) } else { None };
-        let mut seen = HashSet::new();
+        let need_fallback = resolve && s.processes.iter().any(|p| p.cmd.is_empty());
+        let mut inner = if need_fallback { Some(lock(&self.inner)) } else { None };
+        let mut seen = if need_fallback { HashSet::with_capacity(s.processes.len()) } else { HashSet::new() };
         let processes: Vec<HistProcess> = s
             .processes
             .iter()
@@ -778,19 +959,22 @@ impl HistoryStore {
                     start: p.start_time as i64,
                     name: p.name.clone(),
                     user: p.user.clone(),
+                    cmd: p.cmd.clone(),
                     cpu: p.cpu_pct as f64,
                     rss: p.mem_bytes as i64,
                     memory: if s.mem_total > 0 { 100.0 * p.mem_bytes as f64 / s.mem_total as f64 } else { 0.0 },
                     ..Default::default()
                 };
-                if let Some(inner) = inner.as_mut() {
-                    let id = hp.identity();
+                if hp.cmd.is_empty()
+                    && let Some(inner) = inner.as_mut()
+                {
+                    let key = (p.pid, p.start_time);
                     let path = inner
                         .paths
-                        .entry(id.clone())
+                        .entry(key)
                         .or_insert_with(|| identity::process_image_path(p.pid).unwrap_or_default());
                     hp.cmd = path.clone();
-                    seen.insert(id);
+                    seen.insert(key);
                 }
                 hp
             })
@@ -802,7 +986,7 @@ impl HistoryStore {
             }
         }
         let complete = s.total_process_count > 0 && processes.len() >= s.total_process_count;
-        HistorySample { point, activity: processes.clone(), processes, activity_complete: complete }
+        PendingSample { point, processes, activity: None, activity_complete: complete }
     }
 
     /// The Go app's `monitorHistory` call: points, events and a snapshot for a range.
@@ -884,28 +1068,47 @@ impl HistoryStore {
         let machine = normalize_machine(machine);
         let page_size = if page_size == 0 { EVENT_PAGE } else { page_size };
         let skip = page.saturating_mul(page_size);
+        let needle = q.search.trim().to_lowercase();
+        let sev = q.severity.map(EventSeverity::as_str);
         let result = self.with_store(&machine, |h| {
+            let all = h.all_events();
             let mut out = EventPage {
                 page,
                 page_size,
-                total: h.all_events().len(),
+                total: all.len(),
                 storage_warning: h.storage_warning().to_string(),
                 ..Default::default()
             };
-            for e in h.all_events().iter().rev() {
+            // Events are appended in chronological order; narrow by binary search when time
+            // bounds are set (with 2 ms float-rounding slack, followed by exact ms check).
+            let lo = q
+                .from_ms
+                .map(|f| {
+                    let lo_sec = ms_to_secs(f) - 0.002;
+                    all.partition_point(|e| e.time < lo_sec)
+                })
+                .unwrap_or(0);
+            let hi = q
+                .to_ms
+                .map(|to| {
+                    let hi_sec = ms_to_secs(to) + 0.002;
+                    all.partition_point(|e| e.time <= hi_sec).max(lo)
+                })
+                .unwrap_or(all.len());
+            let mut scratch = String::with_capacity(if needle.is_empty() { 0 } else { 256 });
+            for e in all.range(lo..hi).rev() {
                 let t = secs_to_ms(e.time);
                 if q.from_ms.is_some_and(|f| t < f) || q.to_ms.is_some_and(|to| t > to) {
                     continue;
                 }
-                if q.severity.is_some_and(|s| s.as_str() != e.severity.as_str()) {
+                if sev.is_some_and(|s| s != e.severity.as_str()) {
                     continue;
                 }
-                let ev = SystemEvent::from_stored(&machine, e);
-                if !q.kind.accepts(&ev) || !ev.matches_search(&q.search) {
+                if !q.kind.accepts_kind(&e.kind) || !stored_matches_search(e, &needle, &mut scratch) {
                     continue;
                 }
                 if out.matching >= skip && out.events.len() < page_size {
-                    out.events.push(ev);
+                    out.events.push(SystemEvent::from_stored(&machine, e));
                 }
                 out.matching += 1;
             }

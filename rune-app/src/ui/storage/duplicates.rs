@@ -6,10 +6,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+#[cfg(not(windows))]
 use std::time::SystemTime;
 
 const SAMPLE: usize = 16 * 1024;
 const BUFFER: usize = 128 * 1024;
+const VERIFY_BATCH: usize = 16;
 type Identity = (u64, u64);
 
 #[derive(PartialEq, Eq)]
@@ -17,51 +19,56 @@ struct Stamp {
     id: Identity,
     links: u64,
     bytes: u64,
+    #[cfg(windows)]
+    modified: u64,
+    #[cfg(not(windows))]
     modified: SystemTime,
 }
 
 #[cfg(unix)]
-fn file_identity(_file: &File, meta: &std::fs::Metadata) -> io::Result<(Identity, u64)> {
+fn stamp(file: &File) -> io::Result<Stamp> {
     use std::os::unix::fs::MetadataExt;
-    Ok(((meta.dev(), meta.ino()), meta.nlink()))
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::other("Not a regular file."));
+    }
+    Ok(Stamp {
+        id: (meta.dev(), meta.ino()),
+        links: meta.nlink(),
+        bytes: meta.len(),
+        modified: meta.modified()?,
+    })
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File, meta: &std::fs::Metadata) -> io::Result<(Identity, u64)> {
-    use std::os::windows::fs::MetadataExt;
+fn stamp(file: &File) -> io::Result<Stamp> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
-    if meta.file_attributes() & 0x400 != 0 {
-        return Err(io::Error::other("Reparse point."));
-    }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // The borrowed handle is valid for the duration of this call.
+    // Single syscall obtains attributes, size, mtime, volume serial, file index, and link count.
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
         .map_err(io::Error::other)?;
+    if info.dwFileAttributes & 0x400 != 0 {
+        return Err(io::Error::other("Reparse point."));
+    }
+    if info.dwFileAttributes & 0x10 != 0 {
+        return Err(io::Error::other("Not a regular file."));
+    }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     if index == 0 || info.nNumberOfLinks == 0 {
         return Err(io::Error::other("File identity unavailable."));
     }
-    Ok((
-        (u64::from(info.dwVolumeSerialNumber), index),
-        u64::from(info.nNumberOfLinks),
-    ))
-}
-
-fn stamp(file: &File) -> io::Result<Stamp> {
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::other("Not a regular file."));
-    }
-    let (id, links) = file_identity(file, &meta)?;
+    let bytes = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    let modified = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+        | u64::from(info.ftLastWriteTime.dwLowDateTime);
     Ok(Stamp {
-        id,
-        links,
-        bytes: meta.len(),
-        modified: meta.modified()?,
+        id: (u64::from(info.dwVolumeSerialNumber), index),
+        links: u64::from(info.nNumberOfLinks),
+        bytes,
+        modified,
     })
 }
 
@@ -165,49 +172,191 @@ fn fingerprint(
     Ok(hash.finalize().into())
 }
 
-fn same(
-    a: &Candidate,
-    b: &Candidate,
-    left: &mut [u8],
-    right: &mut [u8],
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Active,
+    Different,
+    Failed,
+}
+
+struct BatchSlot {
+    candidate: Candidate,
+    file: File,
+    state: SlotState,
+}
+
+fn verify_bucket(
+    bytes: u64,
+    mut bucket: Vec<Candidate>,
+    anchor_buf: &mut [u8],
+    cand_buf: &mut [u8],
     cancel: &AtomicBool,
-) -> io::Result<bool> {
-    let (mut fa, mut fb) = (reopen(a)?, reopen(b)?);
-    let mut remaining = a.stamp.bytes;
-    while remaining != 0 {
-        cancelled(cancel)?;
-        let count = remaining.min(left.len() as u64) as usize;
-        fa.read_exact(&mut left[..count])?;
-        fb.read_exact(&mut right[..count])?;
-        if left[..count] != right[..count] {
-            return Ok(false);
-        }
-        remaining -= count as u64;
+) -> (Vec<Group>, usize) {
+    let mut local_groups = Vec::new();
+    let mut local_skipped = 0usize;
+    if cancelled(cancel).is_err() {
+        return (local_groups, local_skipped);
     }
-    unchanged(&fa, &a.stamp)?;
-    unchanged(&fb, &b.stamp)?;
-    Ok(true)
+    bucket.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+
+    let mut remaining = bucket;
+    while remaining.len() > 1 {
+        if cancelled(cancel).is_err() {
+            return (local_groups, local_skipped);
+        }
+        let anchor = remaining.remove(0);
+        let Ok(mut fa) = reopen(&anchor) else {
+            local_skipped += 1;
+            continue;
+        };
+
+        let mut group = vec![anchor];
+        let mut unmatched: Vec<Candidate> = Vec::new();
+        let mut rest = remaining.into_iter();
+        let mut anchor_failed = false;
+        let mut need_rewind = false;
+
+        loop {
+            let batch: Vec<Candidate> = rest.by_ref().take(VERIFY_BATCH).collect();
+            if batch.is_empty() {
+                break;
+            }
+            if cancelled(cancel).is_err() {
+                return (local_groups, local_skipped);
+            }
+            if need_rewind && fa.seek(SeekFrom::Start(0)).is_err() {
+                anchor_failed = true;
+                unmatched.extend(batch);
+                unmatched.extend(rest);
+                break;
+            }
+
+            let mut slots: Vec<BatchSlot> = Vec::with_capacity(batch.len());
+            for candidate in batch {
+                match reopen(&candidate) {
+                    Ok(file) => slots.push(BatchSlot {
+                        candidate,
+                        file,
+                        state: SlotState::Active,
+                    }),
+                    Err(_) => local_skipped += 1,
+                }
+            }
+            if slots.is_empty() {
+                continue;
+            }
+
+            need_rewind = true;
+
+            let mut bytes_left = bytes;
+            let mut batch_anchor_failed = false;
+            while bytes_left != 0 {
+                if cancelled(cancel).is_err() {
+                    return (local_groups, local_skipped);
+                }
+                let count = bytes_left.min(anchor_buf.len() as u64) as usize;
+                if fa.read_exact(&mut anchor_buf[..count]).is_err() {
+                    batch_anchor_failed = true;
+                    break;
+                }
+                let mut any_active = false;
+                for slot in &mut slots {
+                    if slot.state != SlotState::Active {
+                        continue;
+                    }
+                    if slot.file.read_exact(&mut cand_buf[..count]).is_err() {
+                        slot.state = SlotState::Failed;
+                        local_skipped += 1;
+                    } else if anchor_buf[..count] != cand_buf[..count] {
+                        slot.state = SlotState::Different;
+                    } else {
+                        any_active = true;
+                    }
+                }
+                if !any_active {
+                    break;
+                }
+                bytes_left -= count as u64;
+            }
+
+            if !batch_anchor_failed && unchanged(&fa, &group[0].stamp).is_err() {
+                batch_anchor_failed = true;
+            }
+
+            if batch_anchor_failed {
+                anchor_failed = true;
+                for slot in slots {
+                    if slot.state != SlotState::Failed {
+                        unmatched.push(slot.candidate);
+                    }
+                }
+                unmatched.extend(rest);
+                break;
+            }
+
+            for slot in slots {
+                match slot.state {
+                    SlotState::Active => {
+                        if unchanged(&slot.file, &slot.candidate.stamp).is_ok() {
+                            group.push(slot.candidate);
+                        } else {
+                            local_skipped += 1;
+                        }
+                    }
+                    SlotState::Different => unmatched.push(slot.candidate),
+                    SlotState::Failed => {}
+                }
+            }
+        }
+
+        if anchor_failed {
+            local_skipped += 1;
+            // Drop the failed anchor; any previously verified matches remain identical to each other.
+            group.remove(0);
+        }
+        if group.len() > 1 {
+            let copies: Vec<Copy> = group
+                .into_iter()
+                .map(|candidate| Copy {
+                    path: candidate.path,
+                    links: candidate.stamp.links,
+                })
+                .collect();
+            let single = copies.iter().filter(|copy| copy.links == 1).count();
+            let recoverable = bytes.saturating_mul(single.min(copies.len() - 1) as u64);
+            local_groups.push(Group {
+                bytes,
+                copies,
+                recoverable,
+            });
+        }
+        remaining = unmatched;
+    }
+
+    (local_groups, local_skipped)
 }
 
 pub(super) fn find(snapshot: &Snapshot, cancel: &AtomicBool) -> io::Result<Duplicates> {
     let mut out = Duplicates::default();
-    let mut sizes = HashMap::<u64, bool>::new();
+    let mut sizes_map = HashMap::<u64, bool>::new();
     let mut input = Reader::open(&snapshot.path)?;
-    while let Some(entry) = input.next()? {
+    while let Some(bytes) = input.next_bytes()? {
         cancelled(cancel)?;
-        if entry.bytes > 0 {
-            sizes
-                .entry(entry.bytes)
+        if bytes > 0 {
+            sizes_map
+                .entry(bytes)
                 .and_modify(|repeated| *repeated = true)
                 .or_insert(false);
         }
     }
-    sizes.retain(|_, repeated| *repeated);
+    let sizes: HashSet<u64> = sizes_map
+        .into_iter()
+        .filter_map(|(bytes, repeated)| repeated.then_some(bytes))
+        .collect();
     let mut sample_inputs = Vec::new();
-    let mut input = Reader::open(&snapshot.path)?;
-    while let Some(entry) = input.next()? {
-        cancelled(cancel)?;
-        if sizes.contains_key(&entry.bytes) {
+    if !sizes.is_empty() {
+        let mut input = Reader::open(&snapshot.path)?;
+        while let Some(entry) = input.next_if_size_in(&sizes, cancel)? {
             sample_inputs.push((entry.path, entry.bytes));
         }
     }
@@ -243,90 +392,75 @@ pub(super) fn find(snapshot: &Snapshot, cancel: &AtomicBool) -> io::Result<Dupli
     }
     drop(seen);
 
-    let (mut left, mut right) = (vec![0; BUFFER], vec![0; BUFFER]);
-    for ((bytes, sampled), candidates) in fingerprints {
-        cancelled(cancel)?;
+    // Route small groups (already fully hashed by head+tail sample) AND 2-file groups directly
+    // to byte-for-byte verification (skipping full-file SHA-256 halves I/O and fails fast on
+    // the first differing chunk). Only K > 2 large groups need full-file SHA-256 bucketing.
+    let mut ready_buckets: Vec<(u64, Vec<Candidate>)> = Vec::new();
+    let mut to_hash: Vec<(usize, u64, Candidate)> = Vec::new();
+    let mut next_group_id = 0usize;
+    for ((bytes, _sampled), candidates) in fingerprints {
         if candidates.len() < 2 {
             continue;
         }
-        let mut buckets = HashMap::<_, Vec<Candidate>>::new();
-        if bytes <= 2 * SAMPLE as u64 {
-            buckets.insert(sampled, candidates);
+        if bytes <= 2 * SAMPLE as u64 || candidates.len() == 2 {
+            ready_buckets.push((bytes, candidates));
         } else {
-            let hashed: Vec<(Candidate, io::Result<[u8; 32]>)> = candidates
-                .into_par_iter()
-                .map_init(
-                    || vec![0u8; BUFFER],
-                    |buf, candidate| {
-                        let hash = fingerprint(&candidate, buf, cancel);
-                        (candidate, hash)
-                    },
-                )
-                .collect();
-            cancelled(cancel)?;
-            for (candidate, hash) in hashed {
-                match hash {
-                    Ok(hash) => buckets.entry(hash).or_default().push(candidate),
-                    Err(_) => out.skipped += 1,
-                }
+            let gid = next_group_id;
+            next_group_id += 1;
+            for candidate in candidates {
+                to_hash.push((gid, bytes, candidate));
             }
         }
-        for mut bucket in buckets.into_values().filter(|items| items.len() > 1) {
-            bucket.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-            let mut verified: Vec<Vec<Candidate>> = Vec::new();
-            for candidate in bucket {
-                cancelled(cancel)?;
-                let mut matching = None;
-                for (index, group) in verified.iter_mut().enumerate() {
-                    while group.last().is_some_and(|anchor| reopen(anchor).is_err()) {
-                        group.pop();
-                        out.skipped += 1;
-                    }
-                    if let Some(anchor) = group.last() {
-                        match same(anchor, &candidate, &mut left, &mut right, cancel) {
-                            Ok(true) => {
-                                matching = Some(index);
-                                break;
-                            }
-                            Ok(false) => {}
-                            Err(_) => {
-                                out.skipped += 1;
-                                matching = Some(usize::MAX);
-                                break;
-                            }
-                        }
-                    }
+    }
+
+    if !to_hash.is_empty() {
+        let hashed: Vec<(usize, u64, Candidate, io::Result<[u8; 32]>)> = to_hash
+            .into_par_iter()
+            .map_init(
+                || vec![0u8; BUFFER],
+                |buf, (gid, bytes, candidate)| {
+                    let hash = fingerprint(&candidate, buf, cancel);
+                    (gid, bytes, candidate, hash)
+                },
+            )
+            .collect();
+        cancelled(cancel)?;
+        let mut by_hash: HashMap<(usize, [u8; 32]), (u64, Vec<Candidate>)> = HashMap::new();
+        for (gid, bytes, candidate, hash) in hashed {
+            match hash {
+                Ok(h) => {
+                    by_hash
+                        .entry((gid, h))
+                        .or_insert_with(|| (bytes, Vec::new()))
+                        .1
+                        .push(candidate);
                 }
-                match matching {
-                    Some(usize::MAX) => {}
-                    Some(index) => verified[index].push(candidate),
-                    None => verified.push(vec![candidate]),
-                }
+                Err(_) => out.skipped += 1,
             }
-            for group in verified {
-                let mut copies = Vec::new();
-                for candidate in group {
-                    cancelled(cancel)?;
-                    if reopen(&candidate).is_ok() {
-                        copies.push(Copy {
-                            path: candidate.path,
-                            links: candidate.stamp.links,
-                        });
-                    } else {
-                        out.skipped += 1;
-                    }
-                }
-                if copies.len() > 1 {
-                    let single = copies.iter().filter(|copy| copy.links == 1).count();
-                    let recoverable = bytes.saturating_mul(single.min(copies.len() - 1) as u64);
-                    out.recoverable = out.recoverable.saturating_add(recoverable);
-                    out.groups.push(Group {
-                        bytes,
-                        copies,
-                        recoverable,
-                    });
-                }
+        }
+        for (bytes, bucket) in by_hash.into_values() {
+            if bucket.len() > 1 {
+                ready_buckets.push((bytes, bucket));
             }
+        }
+    }
+
+    // Verify all candidate buckets byte-for-byte in parallel with lockstep batched anchor reads.
+    let verified_results: Vec<(Vec<Group>, usize)> = ready_buckets
+        .into_par_iter()
+        .map_init(
+            || (vec![0u8; BUFFER], vec![0u8; BUFFER]),
+            |(anchor_buf, cand_buf), (bytes, bucket)| {
+                verify_bucket(bytes, bucket, anchor_buf, cand_buf, cancel)
+            },
+        )
+        .collect();
+    cancelled(cancel)?;
+    for (groups, skipped) in verified_results {
+        out.skipped += skipped;
+        for group in groups {
+            out.recoverable = out.recoverable.saturating_add(group.recoverable);
+            out.groups.push(group);
         }
     }
     out.groups.sort_unstable_by(|a, b| {

@@ -143,6 +143,48 @@ impl Signal {
 // ---------------------------------------------------------------------------------------
 // The indexer
 
+/// Limits how many volumes run heavy initial MFT builds concurrently so multi-drive
+/// startup does not multiply peak RAM.
+const MAX_CONCURRENT_MFT_BUILDS: usize = 2;
+
+#[derive(Debug, Default)]
+struct BuildGate {
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+struct BuildPermit<'a>(&'a BuildGate);
+
+impl Drop for BuildPermit<'_> {
+    fn drop(&mut self) {
+        let mut g = lock(&self.0.active);
+        *g = g.saturating_sub(1);
+        drop(g);
+        self.0.cv.notify_one();
+    }
+}
+
+impl BuildGate {
+    fn acquire(&self, signal: &Signal) -> Option<BuildPermit<'_>> {
+        let mut g = lock(&self.active);
+        while *g >= MAX_CONCURRENT_MFT_BUILDS {
+            if signal.is_cancelled() {
+                return None;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if signal.is_cancelled() {
+            return None;
+        }
+        *g += 1;
+        Some(BuildPermit(self))
+    }
+}
+
 /// What the stores of one indexer share.
 #[derive(Debug, Default)]
 pub struct IndexerConfig {
@@ -150,6 +192,7 @@ pub struct IndexerConfig {
     pub service: bool,
     /// Where indexes are saved; None for `%LOCALAPPDATA%\KamkmDirStat\drives`.
     pub dir: Option<PathBuf>,
+    build_gate: BuildGate,
 }
 
 impl IndexerConfig {
@@ -202,7 +245,10 @@ pub fn volume_key(root: &str) -> String {
 
 impl DriveIndexer {
     pub fn new(service: bool, dir: Option<PathBuf>) -> DriveIndexer {
-        DriveIndexer { cfg: Arc::new(IndexerConfig { service, dir }), state: Mutex::new(IndexerState::default()) }
+        DriveIndexer {
+            cfg: Arc::new(IndexerConfig { service, dir, build_gate: BuildGate::default() }),
+            state: Mutex::new(IndexerState::default()),
+        }
     }
 
     /// Starts indexing every drive that is not indexed yet and returns them all, by root.
@@ -621,7 +667,7 @@ impl DriveStore {
             return;
         }
         let Ok(h) = serde_json::from_slice::<DriveFileHeader>(&line) else { return };
-        let Ok(idx) = search::read_index(&mut r) else { return };
+        let Ok(idx) = search::read_index_buffered(&mut r) else { return };
         if !idx.is_live() {
             return;
         }
@@ -682,7 +728,7 @@ impl DriveStore {
             w.write_all(DRIVE_FILE_MAGIC)?;
             w.write_all(&head)?;
             w.write_all(b"\n")?;
-            idx.save(&mut w)?;
+            idx.save_to(&mut w)?;
             let f = w.into_inner().map_err(|e| e.into_error())?;
             drop(f);
             std::fs::rename(&tmp, &p)
@@ -710,6 +756,9 @@ impl DriveStore {
                 s.state = "building".into();
                 s.err.clear();
             });
+            let Some(_permit) = self.cfg.build_gate.acquire(&self.signal) else {
+                return Ok(());
+            };
             let vol = ntfs::Volume::open(&j.0).map_err(|_| LiveErr::Snapshot)?;
             let cancelled = || self.signal.is_cancelled();
             let progress = |records: i64, _files: i64, _bytes: i64| self.read.store(records, Ordering::Relaxed);
@@ -717,6 +766,7 @@ impl DriveStore {
             drop(vol);
             let idx = Arc::new(mft_to_index(&m, &self.root));
             drop(m);
+            drop(_permit);
             self.set(|s| {
                 s.idx = Some(idx);
                 s.root_slot = i64::from(ntfs::ROOT_RECORD);
@@ -728,7 +778,7 @@ impl DriveStore {
                 s.partial = false;
             });
         }
-        let mut buf = vec![0u64; (1 << 16) / 8];
+        let mut buf = vec![0u64; (1 << 18) / 8];
         let mut saved = Instant::now();
         let mut open = Some(j);
         loop {
@@ -762,9 +812,14 @@ impl DriveStore {
         }
     }
 
-    /// Applies the journal's changes until it reaches the end.
+    /// Applies the journal's changes until it reaches the end, coalescing file metadata
+    /// lookups across chunks so files written many times or created-then-deleted are only
+    /// queried once (or skipped altogether).
     fn follow(&self, j: &Journal, buf: &mut [u64]) -> Result<(), FollowErr> {
         use windows::Win32::System::IO::DeviceIoControl;
+        const NEED_FLUSH_LIMIT: usize = 16_384;
+        let idx = lock(&self.st).idx.clone();
+        let mut need: HashMap<i64, bool> = HashMap::new();
         while !self.signal.is_cancelled() {
             let input = {
                 let s = lock(&self.st);
@@ -784,6 +839,9 @@ impl DriveStore {
                 )
             };
             if let Err(e) = r {
+                if let Some(ref idx) = idx {
+                    Self::resolve_needed(idx, &mut need);
+                }
                 let gone = [
                     ERROR_JOURNAL_ENTRY_DELETED,
                     ERROR_JOURNAL_DELETE_IN_PROGRESS,
@@ -797,6 +855,9 @@ impl DriveStore {
             }
             let n = (n as usize).min(buf.len() * 8);
             if n < 8 {
+                if let Some(ref idx) = idx {
+                    Self::resolve_needed(idx, &mut need);
+                }
                 return Ok(());
             }
             // SAFETY: buf is buf.len() * 8 initialised bytes.
@@ -804,7 +865,14 @@ impl DriveStore {
             let next = i64::from_le_bytes(bytes[..8].try_into().unwrap());
             let records = parse_usn_records(&bytes[8..n]);
             if !records.is_empty() {
-                self.apply(&records);
+                if let Some(ref idx) = idx {
+                    if apply_usn_records(idx, &records, &mut need) {
+                        self.set(|s| s.dirty = true);
+                    }
+                    if need.len() >= NEED_FLUSH_LIMIT {
+                        Self::resolve_needed(idx, &mut need);
+                    }
+                }
             }
             self.set(|s| {
                 if next != s.next {
@@ -813,37 +881,68 @@ impl DriveStore {
                 }
             });
             if n == 8 || next == input.start_usn {
+                if let Some(ref idx) = idx {
+                    Self::resolve_needed(idx, &mut need);
+                }
                 return Ok(());
             }
+        }
+        if let Some(ref idx) = idx {
+            Self::resolve_needed(idx, &mut need);
         }
         Err(FollowErr::Fail("context canceled".into()))
     }
 
-    /// Changes the index as the journal records say, then reads the sizes of files that
-    /// were created or written, which the journal does not record.
-    fn apply(&self, records: &[UsnRecord]) {
-        let Some(idx) = lock(&self.st).idx.clone() else { return };
-        let mut need: HashMap<i64, bool> = HashMap::new();
-        if apply_usn_records(&idx, records, &mut need) {
-            self.set(|s| s.dirty = true);
-        }
+    /// Reads the sizes and reparse-link tags of coalesced changed files in parallel.
+    fn resolve_needed(idx: &Index, need: &mut HashMap<i64, bool>) {
+        use rayon::prelude::*;
         if need.is_empty() {
             return;
         }
         let jobs: Vec<(i64, String)> = idx.view(|v| {
+            let mut parent_paths: HashMap<i64, Option<String>> = HashMap::new();
             need.keys()
                 .filter_map(|&slot| {
-                    let (names, ok) = v.path(slot);
-                    ok.then(|| (slot, join_drive_path(&names)))
+                    let (name, parent, _, _) = v.entry(slot)?;
+                    if parent == -1 {
+                        return Some((slot, name));
+                    }
+                    let dir = parent_paths.entry(parent).or_insert_with(|| {
+                        if !matches!(v.entry(parent), Some((_, _, _, true))) {
+                            return None;
+                        }
+                        let (names, ok) = v.path(parent);
+                        ok.then(|| join_drive_path(&names))
+                    });
+                    let dir = dir.as_deref()?;
+                    let full = if name.is_empty() {
+                        dir.to_string()
+                    } else if dir.is_empty() {
+                        name
+                    } else {
+                        ntfs::join_path(dir, '\\', &name)
+                    };
+                    Some((slot, full))
                 })
                 .collect()
         });
+        need.clear();
+        if jobs.is_empty() {
+            return;
+        }
         struct Found {
             size: i64,
             link: bool,
             gone: bool,
         }
-        let results: Vec<Found> = jobs.iter().map(|(_, p)| find_file(p)).collect();
+        let results: Vec<Found> = if jobs.len() >= 16 {
+            jobs.par_iter().map(|(_, p)| find_file(p)).collect()
+        } else {
+            jobs.iter().map(|(_, p)| find_file(p)).collect()
+        };
+        if results.iter().all(|r| r.gone) {
+            return;
+        }
         idx.update(|u| {
             for ((slot, _), r) in jobs.iter().zip(&results) {
                 if r.link {
@@ -961,12 +1060,14 @@ pub fn walk_drive(cancel: &AtomicBool, root: &str, idx: &Index, read: &AtomicI64
     struct Shared {
         stack: Vec<Job>,
         active: usize,
+        waiting: usize,
         root_err: Option<String>,
     }
     let next = AtomicUsize::new(1);
     let shared = Mutex::new(Shared {
         stack: vec![Job { parent: None, name: OsString::from(fslist::nt_root(root)), slot: 0 }],
         active: 0,
+        waiting: 0,
         root_err: None,
     });
     let cond = Condvar::new();
@@ -984,19 +1085,30 @@ pub fn walk_drive(cancel: &AtomicBool, root: &str, idx: &Index, read: &AtomicI64
             }
         };
         drop(j.parent);
-        let (entries, _) = fslist::read(&h, buf);
+        let (mut entries, _) = fslist::read(&h, buf);
         if entries.is_empty() {
             return Vec::new();
         }
         let base = next.fetch_add(entries.len(), Ordering::Relaxed);
-        let mut dirs = 0;
-        idx.update(|u| {
-            for (i, e) in entries.iter().enumerate() {
+        let mut dirs = 0usize;
+        let prepared: Vec<(String, i64, bool)> = entries
+            .iter_mut()
+            .map(|e| {
                 let dir = e.kind == fslist::Kind::Dir;
-                u.set((base + i) as i64, &e.name.to_string_lossy(), j.slot, e.size as i64, dir);
-                if dir {
+                let name = if dir {
                     dirs += 1;
-                }
+                    e.name.to_string_lossy().into_owned()
+                } else {
+                    std::mem::take(&mut e.name)
+                        .into_string()
+                        .unwrap_or_else(|raw| raw.to_string_lossy().into_owned())
+                };
+                (name, e.size as i64, dir)
+            })
+            .collect();
+        idx.update(|u| {
+            for (i, (name, size, dir)) in prepared.iter().enumerate() {
+                u.set((base + i) as i64, name, j.slot, *size, *dir);
             }
         });
         read.fetch_add(entries.len() as i64, Ordering::Relaxed);
@@ -1018,21 +1130,33 @@ pub fn walk_drive(cancel: &AtomicBool, root: &str, idx: &Index, read: &AtomicI64
                 loop {
                     let mut g = lock(&shared);
                     while g.stack.is_empty() && g.active > 0 {
+                        g.waiting += 1;
                         g = cond.wait(g).unwrap_or_else(|e| e.into_inner());
+                        g.waiting -= 1;
                     }
                     let Some(j) = g.stack.pop() else {
+                        let notify = g.waiting > 0;
                         drop(g);
-                        cond.notify_all();
+                        if notify {
+                            cond.notify_all();
+                        }
                         return;
                     };
                     g.active += 1;
                     drop(g);
                     let jobs = visit(j, &mut buf);
                     let mut g = lock(&shared);
+                    let pushed = jobs.len();
                     g.stack.extend(jobs);
                     g.active -= 1;
+                    let notify_all = g.waiting > 0 && (pushed > 1 || g.active == 0);
+                    let notify_one = g.waiting > 0 && pushed == 1 && !notify_all;
                     drop(g);
-                    cond.notify_all();
+                    if notify_all {
+                        cond.notify_all();
+                    } else if notify_one {
+                        cond.notify_one();
+                    }
                 }
             });
         }

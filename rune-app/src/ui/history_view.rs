@@ -20,10 +20,10 @@ use rune::{
     col, el, row, text, text_input,
 };
 use std::borrow::Cow;
-use std::rc::Rc;
+use std::sync::Arc;
 
-fn svg_icon(d: &str, size: f32, color: Color) -> El {
-    canvas(Shape::new().view_box(16.0, 16.0).stroke_svg(d, 1.5, LineCap::Round, color)).size(size, size)
+fn svg_icon(d: &'static str, size: f32, color: Color) -> El {
+    icons::svg_stroke(d, size, color)
 }
 
 const ICON_REFRESH: &str = "M13.25 3.25v3h-3M13 6.25A5.25 5.25 0 1 0 13.25 9";
@@ -247,8 +247,24 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
     let (from, to) = (data.from_ms as f64 / 1000.0, data.to_ms as f64 / 1000.0);
     let span = (to - from).max(0.001);
     let x = move |t: f64| left + ((t - from) / span) as f32 * (right - left);
+    let palette_key = p.cache_key();
+    // Static horizontal quarter grid lines depend only on chart dimensions and palette,
+    // so live 10 Hz samples and metric switches never rebuild dashed grid geometry.
+    let grid = rune::memo("history-grid", (w.to_bits(), h.to_bits(), palette_key), || {
+        let ch = (bottom - top).max(1.0);
+        let mut shape = Shape::new().view_box(w, h);
+        for f in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let gy = (bottom - f * ch).round() + 0.5;
+            if f == 0.0 {
+                shape = shape.line([left, gy], [right, gy], 1.0, LineCap::Butt, p.border);
+            } else {
+                shape = dashed(shape, [left, gy], [right, gy], p.border);
+            }
+        }
+        canvas(shape).size(w, h)
+    });
     // Scrubbing changes the cursor and tooltip, never the underlying series.
-    let version = (s.hist.chart_revision, m as u8, w.to_bits(), h.to_bits(), p.cache_key());
+    let version = (s.hist.chart_revision, m as u8, w.to_bits(), h.to_bits(), palette_key);
     let background = rune::memo("history-plot", version, || {
         let points = &data.points;
         let max = metric_max(m, points);
@@ -266,15 +282,10 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
                 shape = dashed(shape, [gx, top], [gx, bottom], p.border);
             }
         }
-        // Quarter lines, labelled on the right.
-        for f in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+        // Quarter line labels on the right.
+        for f in [0.25f32, 0.5, 0.75, 1.0] {
             let gy = (bottom - f * ch).round() + 0.5;
-            if f == 0.0 {
-                shape = shape.line([left, gy], [right, gy], 1.0, LineCap::Butt, p.border);
-            } else {
-                shape = dashed(shape, [left, gy], [right, gy], p.border);
-                labels.push(label(scale_label(m, max * f as f64), right + 8.0, gy - 7.0, p.text_faint));
-            }
+            labels.push(label(scale_label(m, max * f as f64), right + 8.0, gy - 7.0, p.text_faint));
         }
         // About twelve points' worth of time is averaged, so the curve looks alike at every range.
         let radius = (span / (right - left).max(1.0) as f64 * 12.0).max(2.0);
@@ -320,7 +331,7 @@ fn chart(s: &AppState, data: &HistoryData, w: f32, h: f32, p: Palette) -> El {
         }
         layer
     });
-    let mut layer = el().size(w, h).child(background);
+    let mut layer = el().size(w, h).child(grid).child(background.absolute(0.0, 0.0));
     let mut shape = Shape::new().view_box(w, h);
     if let Some(sel) = &s.hist.selected_event {
         let sx = x(sel.time) + 0.5;
@@ -470,10 +481,9 @@ fn chart_area(s: &AppState, p: Palette) -> El {
         })
 }
 
-fn process_rows(stamp: i64, processes: &[HistProcess], p: Palette) -> El {
-    let rows = Rc::new(processes.to_vec());
-    let keys = rows.clone();
-    let version: u64 = rows.iter().fold(rows.len() as u64, |h, r| h.wrapping_mul(31).wrapping_add(r.pid as u64 ^ r.start as u64));
+fn process_rows(stamp: i64, version: u64, processes: &Arc<Vec<HistProcess>>, p: Palette) -> El {
+    let rows = Arc::clone(processes);
+    let keys = Arc::clone(&rows);
     let _ = p;
     col().key("history-processes").w_full().growth(GrowthSpec::default()).virtual_rows_version(version).virtual_overscan(0.5, 0.2).virtual_rows(
         rows.len(),
@@ -521,13 +531,13 @@ fn processes_panel(s: &AppState, p: Palette) -> El {
                 .child(hint("No process snapshot within 30 seconds of this time.").key("history-process-time"))
                 .child(hint("Hover over a recorded sample to find its nearest snapshot."))
         }
-        ProcessPanel::Snapshot { time_ms, processes } => {
+        ProcessPanel::Snapshot { time_ms, version, processes } => {
             let pin = if s.hist.pinned { " · pinned" } else { "" };
             body = body.child(hint(&format!("Nearest snapshot: {}{pin}", date_time_label(*time_ms))).key("history-process-time"));
             if processes.is_empty() {
                 body = body.child(hint("The snapshot contains no process details."));
             } else {
-                body = body.child(process_rows(*time_ms, processes, p));
+                body = body.child(process_rows(*time_ms, *version, processes, p));
             }
         }
     }
@@ -922,10 +932,10 @@ pub fn view_events(s: &AppState, p: Palette) -> El {
             }
         }
         Some(pg) => {
-            let rows = Rc::new(pg.events.clone());
-            let keys = rows.clone();
+            let rows = Arc::clone(&pg.events);
+            let keys = Arc::clone(&rows);
             let rest = pg.matching.saturating_sub(pg.events.len());
-            let version: u64 = rows.iter().fold(rows.len() as u64, |h, e| h.wrapping_mul(31).wrapping_add(e.timestamp_ms as u64));
+            let version = pg.version;
             let mut c = col().w_full().child(
                 col().key("event-list").w_full().growth(GrowthSpec::default()).virtual_rows_version(version).virtual_overscan(0.5, 0.2).virtual_rows(
                     rows.len(),
@@ -1067,9 +1077,9 @@ mod tests {
     fn event_counts_read_as_in_the_original() {
         let mut s = AppState::default();
         assert_eq!(event_count_text(&s), "");
-        s.hist.events = Some(crate::backend::history::EventPage { matching: 12, total: 12, ..Default::default() });
+        s.hist.events = Some(crate::ui::history_state::EventPage { matching: 12, total: 12, ..Default::default() });
         assert_eq!(event_count_text(&s), "12 events");
-        s.hist.events = Some(crate::backend::history::EventPage { matching: 3, total: 12, ..Default::default() });
+        s.hist.events = Some(crate::ui::history_state::EventPage { matching: 3, total: 12, ..Default::default() });
         assert_eq!(event_count_text(&s), "3 of 12 events");
     }
 }

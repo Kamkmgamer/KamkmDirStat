@@ -13,7 +13,8 @@
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -123,33 +124,54 @@ impl HistProcess {
 
 /// Go's `executableKey`: the cleaned, lower-cased path, or the lower-cased name.
 pub fn executable_key(name: &str, cmd: &str) -> String {
+    let mut out = String::new();
+    executable_key_into(name, cmd, &mut out);
+    out
+}
+
+/// Writes [`executable_key`] into a reused `scratch` buffer without intermediate allocations.
+pub(crate) fn executable_key_into(name: &str, cmd: &str, scratch: &mut String) {
     if !cmd.is_empty() {
-        clean_path(cmd).to_lowercase()
+        clean_path_into(cmd, scratch);
     } else {
-        name.to_lowercase()
+        scratch.clear();
+        scratch.push_str(name);
+    }
+    if scratch.is_ascii() {
+        scratch.make_ascii_lowercase();
+    } else {
+        *scratch = scratch.to_lowercase();
     }
 }
 
 /// A lexical clean like Go's `filepath.Clean`: separators are made uniform, repeated
 /// separators and `.` parts are dropped and `..` parts go back a level.
-fn clean_path(p: &str) -> String {
+fn clean_path_into(p: &str, out: &mut String) {
+    out.clear();
     let sep = if cfg!(windows) { '\\' } else { '/' };
-    let unified: String = if cfg!(windows) { p.replace('/', "\\") } else { p.to_string() };
     // Keep a Windows drive or UNC prefix as it is.
-    let (prefix, rest) = if cfg!(windows) {
-        if unified.starts_with("\\\\") {
-            ("\\\\".to_string(), &unified[2..])
-        } else if unified.len() >= 2 && unified.as_bytes()[1] == b':' {
-            (unified[..2].to_string(), &unified[2..])
+    let rest = if cfg!(windows) {
+        let bytes = p.as_bytes();
+        if bytes.len() >= 2 && (bytes[0] == b'\\' || bytes[0] == b'/') && (bytes[1] == b'\\' || bytes[1] == b'/') {
+            out.push_str("\\\\");
+            &p[2..]
+        } else if bytes.len() >= 2 && bytes[1] == b':' {
+            out.push_str(&p[..2]);
+            &p[2..]
         } else {
-            (String::new(), unified.as_str())
+            p
         }
     } else {
-        (String::new(), unified.as_str())
+        p
     };
-    let rooted = rest.starts_with(sep);
+    let rooted = if cfg!(windows) {
+        rest.starts_with('\\') || rest.starts_with('/')
+    } else {
+        rest.starts_with('/')
+    };
     let mut parts: Vec<&str> = Vec::new();
-    for part in rest.split(sep) {
+    let is_sep = |c: char| c == '/' || (cfg!(windows) && c == '\\');
+    for part in rest.split(is_sep) {
         match part {
             "" | "." => {}
             ".." => {
@@ -162,16 +184,25 @@ fn clean_path(p: &str) -> String {
             _ => parts.push(part),
         }
     }
-    let mut out = prefix;
     if rooted {
         out.push(sep);
     }
-    out.push_str(&parts.join(&sep.to_string()));
-    if out.is_empty() {
-        ".".to_string()
-    } else {
-        out
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push(sep);
+        }
+        out.push_str(part);
     }
+    if out.is_empty() {
+        out.push('.');
+    }
+}
+
+#[cfg(test)]
+fn clean_path(p: &str) -> String {
+    let mut out = String::new();
+    clean_path_into(p, &mut out);
+    out
 }
 
 /// The busiest processes at one moment (Go: `Snapshot`).
@@ -209,7 +240,7 @@ pub struct Event {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Record<'a> {
-    kind: std::borrow::Cow<'a, str>,
+    kind: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     machine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -220,29 +251,55 @@ struct Record<'a> {
     event: Option<Event>,
 }
 
+/// Borrowing view of one history line for zero-clone serialization.
+#[derive(Serialize)]
+struct RecordRef<'a> {
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point: Option<&'a Point>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<SnapshotRefSer<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<&'a Event>,
+}
+
+#[derive(Serialize)]
+struct SnapshotRefSer<'a> {
+    time: f64,
+    processes: &'a [HistProcess],
+}
+
 /// A history line read while loading. A snapshot's processes only need their executables.
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct LoadRecord {
-    kind: String,
-    machine: Option<String>,
+struct LoadRecord<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    machine: Option<Cow<'a, str>>,
     point: Option<Point>,
-    snapshot: Option<LoadSnapshot>,
+    #[serde(borrow)]
+    snapshot: Option<LoadSnapshot<'a>>,
     event: Option<Event>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct LoadSnapshot {
+struct LoadSnapshot<'a> {
     time: f64,
-    processes: Vec<LoadProcess>,
+    #[serde(borrow)]
+    processes: Vec<LoadProcess<'a>>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct LoadProcess {
-    name: String,
-    cmd: String,
+struct LoadProcess<'a> {
+    #[serde(borrow)]
+    name: Cow<'a, str>,
+    #[serde(borrow)]
+    cmd: Cow<'a, str>,
 }
 
 /// A [`Point`] as kept in memory: f32 values and NaN for a missing optional value, so three
@@ -450,15 +507,18 @@ pub struct MachineHistory {
     pub(crate) machine: String,
     file: Option<File>,
     size: u64,
-    points: Vec<StoredPoint>,
-    snapshots: Vec<SnapshotRef>,
-    pub(crate) events: Vec<Event>,
-    known: Option<HashMap<String, HistProcess>>,
+    points: VecDeque<StoredPoint>,
+    snapshots: VecDeque<SnapshotRef>,
+    pub(crate) events: VecDeque<Event>,
+    known: Option<HashMap<(i64, i64), (u64, HistProcess)>>,
+    activity_gen: u64,
     executables: HashSet<String>,
     last_activity: f64,
     last_snapshot: f64,
     resources: HashMap<&'static str, ResourceState>,
     next_event_id: u64,
+    events_gen: u64,
+    clear_gen: u64,
     pub(crate) storage_warning: String,
     identify: IdentifyFn,
     alive: AliveCheck,
@@ -500,15 +560,18 @@ impl MachineHistory {
             machine: machine.to_string(),
             file: None,
             size: 0,
-            points: Vec::new(),
-            snapshots: Vec::new(),
-            events: Vec::new(),
+            points: VecDeque::new(),
+            snapshots: VecDeque::new(),
+            events: VecDeque::new(),
             known: None,
+            activity_gen: 0,
             executables: HashSet::new(),
             last_activity: 0.0,
             last_snapshot: 0.0,
             resources: HashMap::new(),
             next_event_id: (now_secs() * 1e9) as u64,
+            events_gen: 0,
+            clear_gen: 0,
             storage_warning: String::new(),
             identify: keep_identity,
             alive: unknown_alive,
@@ -516,9 +579,7 @@ impl MachineHistory {
         }
     }
 
-    /// Opens (or creates) the history file at `path`, loads what is younger than 72 hours
-    /// and rewrites the file without the rest (Go: `openHistoryStore`).
-    pub fn open(path: &Path, now: f64) -> Result<Self, String> {
+    fn open_with_machine(path: &Path, expected_machine: Option<&str>, now: f64) -> Result<Self, String> {
         let mut h = Self::memory("");
         h.path = Some(path.to_path_buf());
         h.next_event_id = (now * 1e9) as u64;
@@ -526,22 +587,29 @@ impl MachineHistory {
             fs::create_dir_all(dir).map_err(|e| io_text(&e))?;
         }
         h.load(now)?;
+        if let Some(m) = expected_machine
+            && h.machine != m
+        {
+            h.machine = m.to_string();
+        }
         h.rewrite()?;
         h.open_append()?;
         Ok(h)
     }
 
+    /// Opens (or creates) the history file at `path`, loads what is younger than 72 hours
+    /// and rewrites the file without the rest (Go: `openHistoryStore`).
+    pub fn open(path: &Path, now: f64) -> Result<Self, String> {
+        Self::open_with_machine(path, None, now)
+    }
+
     /// Opens a computer's history (Go: `openMachineHistory`). `local` histories check the
     /// signatures of new programs against the files on this computer.
     pub fn open_machine(path: &Path, machine: &str, local: bool, now: f64) -> Result<Self, String> {
-        let mut h = Self::open(path, now)?;
+        let mut h = Self::open_with_machine(path, Some(machine), now)?;
         if local {
             h.identify = identity::identify_process;
             h.alive = identity::process_alive;
-        }
-        if h.machine != machine {
-            h.machine = machine.to_string();
-            h.compact(now)?;
         }
         Ok(h)
     }
@@ -549,6 +617,10 @@ impl MachineHistory {
     /// Replaces the identity check (tests use this).
     pub fn set_identify(&mut self, f: IdentifyFn) {
         self.identify = f;
+    }
+
+    pub(crate) fn identify_fn(&self) -> IdentifyFn {
+        self.identify
     }
 
     /// Replaces the check for whether a process that left an incomplete list still runs.
@@ -562,7 +634,7 @@ impl MachineHistory {
 
     /// The newest sample's time, 0 without samples.
     pub fn newest(&self) -> f64 {
-        self.points.last().map(|p| p.time).unwrap_or(0.0)
+        self.points.back().map(|p| p.time).unwrap_or(0.0)
     }
 
     pub fn storage_warning(&self) -> &str {
@@ -570,8 +642,18 @@ impl MachineHistory {
     }
 
     /// All events kept, oldest first.
-    pub fn all_events(&self) -> &[Event] {
+    pub fn all_events(&self) -> &VecDeque<Event> {
         &self.events
+    }
+
+    /// Monotonic counter incremented whenever events are appended, loaded, or cleared.
+    pub fn events_gen(&self) -> u64 {
+        self.events_gen
+    }
+
+    /// Monotonic counter incremented whenever the history is cleared.
+    pub fn clear_gen(&self) -> u64 {
+        self.clear_gen
     }
 
     fn open_append(&mut self) -> Result<(), String> {
@@ -593,6 +675,7 @@ impl MachineHistory {
         let latest = now + 60.0;
         let mut input = BufReader::with_capacity(256 << 10, f);
         let mut raw = Vec::with_capacity(4096);
+        let mut exe_scratch = String::with_capacity(256);
         let mut off: u64 = 0;
         loop {
             raw.clear();
@@ -609,11 +692,11 @@ impl MachineHistory {
             if line.is_empty() {
                 continue;
             }
-            let Ok(r) = serde_json::from_slice::<LoadRecord>(line) else { continue };
-            match r.kind.as_str() {
+            let Ok(r) = serde_json::from_slice::<LoadRecord<'_>>(line) else { continue };
+            match r.kind.as_ref() {
                 "meta" => {
                     if let Some(m) = r.machine.filter(|m| !m.is_empty()) {
-                        self.machine = m;
+                        self.machine = m.into_owned();
                     }
                 }
                 "point" => {
@@ -621,7 +704,7 @@ impl MachineHistory {
                         && p.time >= cutoff
                         && p.time <= latest
                     {
-                        self.points.push(StoredPoint::from_point(&p));
+                        self.points.push_back(StoredPoint::from_point(&p));
                         if self.points.len() % (1 << 15) == 0 {
                             // Keeps a long file's points from piling up while it loads.
                             self.coarsen(latest - 60.0);
@@ -633,12 +716,15 @@ impl MachineHistory {
                         && s.time >= cutoff
                         && line.len() <= i32::MAX as usize
                     {
-                        self.snapshots.push(SnapshotRef {
+                        self.snapshots.push_back(SnapshotRef {
                             time: s.time,
                             loc: SnapLoc::File { off: start, size: line.len() as u32 },
                         });
                         for p in &s.processes {
-                            self.executables.insert(executable_key(&p.name, &p.cmd));
+                            executable_key_into(&p.name, &p.cmd, &mut exe_scratch);
+                            if !self.executables.contains(exe_scratch.as_str()) {
+                                self.executables.insert(exe_scratch.clone());
+                            }
                         }
                     }
                 }
@@ -647,9 +733,12 @@ impl MachineHistory {
                         && e.time >= cutoff
                     {
                         if let Some(p) = &e.process {
-                            self.executables.insert(p.executable());
+                            executable_key_into(&p.name, &p.cmd, &mut exe_scratch);
+                            if !self.executables.contains(exe_scratch.as_str()) {
+                                self.executables.insert(exe_scratch.clone());
+                            }
                         }
-                        self.events.push(e);
+                        self.events.push_back(e);
                     }
                 }
                 _ => {}
@@ -658,6 +747,9 @@ impl MachineHistory {
         self.prune(now);
         self.trim_events(0);
         self.coarsen(now);
+        if !self.events.is_empty() {
+            self.events_gen = self.events_gen.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -686,17 +778,18 @@ impl MachineHistory {
     fn coarsen(&mut self, now: f64) {
         let before = ((now - DETAIL_WINDOW_SECS) / COARSE_STEP_SECS).floor() * COARSE_STEP_SECS;
         let points = &mut self.points;
-        let end = points.partition_point(|p| p.time < before);
+        let slice = points.make_contiguous();
+        let end = slice.partition_point(|p| p.time < before);
         let mut out = 0;
         let mut i = 0;
         while i < end {
-            let bucket = (points[i].time / COARSE_STEP_SECS).floor();
+            let bucket = (slice[i].time / COARSE_STEP_SECS).floor();
             let mut sum = PointSum::default();
-            while i < end && (points[i].time / COARSE_STEP_SECS).floor() == bucket {
-                sum.add(&points[i]);
+            while i < end && (slice[i].time / COARSE_STEP_SECS).floor() == bucket {
+                sum.add(&slice[i]);
                 i += 1;
             }
-            points[out] = sum.mean();
+            slice[out] = sum.mean();
             out += 1;
         }
         if out == end {
@@ -714,7 +807,7 @@ impl MachineHistory {
         let Some(path) = self.path.clone() else { return Ok(()) };
         let tmp = tmp_path(&path);
         let has_file_snapshots = self.snapshots.iter().any(|s| matches!(s.loc, SnapLoc::File { .. }));
-        let mut src = if has_file_snapshots {
+        let src = if has_file_snapshots {
             match File::open(&path) {
                 Ok(f) => Some(f),
                 Err(e) => return Err(io_text(&e)),
@@ -722,8 +815,9 @@ impl MachineHistory {
         } else {
             None
         };
-        let written = self.write_temp(&tmp, src.as_mut());
-        drop(src); // before the rename, which Windows may refuse over an open file
+        let written = self.write_temp(&tmp, src);
+        // `src` was moved into `write_temp` and dropped before the rename, which Windows may
+        // refuse over an open file.
         let result = written.and_then(|(snapshots, size)| {
             fs::rename(&tmp, &path).map_err(|e| io_text(&e))?;
             Ok((snapshots, size))
@@ -741,54 +835,112 @@ impl MachineHistory {
         }
     }
 
-    fn write_temp(&self, tmp: &Path, mut src: Option<&mut File>) -> Result<(Vec<SnapshotRef>, u64), String> {
+    fn write_temp(&self, tmp: &Path, src: Option<File>) -> Result<(VecDeque<SnapshotRef>, u64), String> {
         let f = OpenOptions::new().create(true).write(true).truncate(true).open(tmp).map_err(|e| io_text(&e))?;
         let mut w = BufWriter::with_capacity(256 << 10, f);
         let mut off: u64 = 0;
-        fn put(w: &mut BufWriter<File>, off: &mut u64, b: &[u8]) -> Result<(), String> {
+        let mut line_buf = Vec::with_capacity(4096);
+        fn put_bytes(w: &mut BufWriter<File>, off: &mut u64, b: &[u8]) -> Result<(), String> {
             w.write_all(b).map_err(|e| io_text(&e))?;
             w.write_all(b"\n").map_err(|e| io_text(&e))?;
             *off += b.len() as u64 + 1;
             Ok(())
         }
+        fn put_record(
+            w: &mut BufWriter<File>,
+            off: &mut u64,
+            line_buf: &mut Vec<u8>,
+            r: &RecordRef<'_>,
+        ) -> Result<usize, String> {
+            line_buf.clear();
+            serde_json::to_writer(&mut *line_buf, r).map_err(|e| e.to_string())?;
+            let len = line_buf.len();
+            line_buf.push(b'\n');
+            w.write_all(line_buf).map_err(|e| io_text(&e))?;
+            *off += len as u64 + 1;
+            Ok(len)
+        }
         if !self.machine.is_empty() {
-            let r = Record { kind: "meta".into(), machine: Some(self.machine.clone()), ..Default::default() };
-            put(&mut w, &mut off, &serde_json::to_vec(&r).map_err(|e| e.to_string())?)?;
+            let r = RecordRef {
+                kind: "meta",
+                machine: Some(self.machine.as_str()),
+                point: None,
+                snapshot: None,
+                event: None,
+            };
+            put_record(&mut w, &mut off, &mut line_buf, &r)?;
         }
         for p in &self.points {
-            let r = Record { kind: "point".into(), point: Some(p.point()), ..Default::default() };
-            put(&mut w, &mut off, &serde_json::to_vec(&r).map_err(|e| e.to_string())?)?;
+            let pt = p.point();
+            let r = RecordRef {
+                kind: "point",
+                machine: None,
+                point: Some(&pt),
+                snapshot: None,
+                event: None,
+            };
+            put_record(&mut w, &mut off, &mut line_buf, &r)?;
         }
-        let mut snapshots = Vec::with_capacity(self.snapshots.len());
+        let mut src_reader = src.map(|f| (BufReader::with_capacity(256 << 10, f), 0u64));
+        let mut snapshots = VecDeque::with_capacity(self.snapshots.len());
         let mut buf = Vec::new();
         for s in &self.snapshots {
-            let line: &[u8] = match &s.loc {
+            match &s.loc {
                 SnapLoc::File { off: at, size } => {
-                    let Some(src) = src.as_deref_mut() else { continue };
+                    let Some((reader, cur_pos)) = src_reader.as_mut() else { continue };
+                    let seek_ok = if *cur_pos == *at {
+                        true
+                    } else if *cur_pos != u64::MAX && *at > *cur_pos && (*at - *cur_pos) <= i64::MAX as u64 {
+                        reader.seek_relative((*at - *cur_pos) as i64).is_ok()
+                    } else {
+                        reader.seek(SeekFrom::Start(*at)).is_ok()
+                    };
+                    if !seek_ok {
+                        *cur_pos = u64::MAX;
+                        continue;
+                    }
+                    *cur_pos = *at;
                     buf.resize(*size as usize, 0);
-                    let ok = src.seek(SeekFrom::Start(*at)).is_ok() && src.read_exact(&mut buf).is_ok();
-                    if !ok || buf.first() != Some(&b'{') {
+                    if reader.read_exact(&mut buf).is_err() {
+                        *cur_pos = u64::MAX;
+                        continue;
+                    }
+                    *cur_pos += *size as u64;
+                    if buf.first() != Some(&b'{') {
                         continue; // the line is gone or was changed outside the app
                     }
-                    &buf
+                    snapshots.push_back(SnapshotRef {
+                        time: s.time,
+                        loc: SnapLoc::File { off, size: buf.len() as u32 },
+                    });
+                    put_bytes(&mut w, &mut off, &buf)?;
                 }
                 SnapLoc::Memory(procs) => {
-                    let r = Record {
-                        kind: "snapshot".into(),
-                        snapshot: Some(Snapshot { time: s.time, processes: (**procs).clone() }),
-                        ..Default::default()
+                    let snap_off = off;
+                    let r = RecordRef {
+                        kind: "snapshot",
+                        machine: None,
+                        point: None,
+                        snapshot: Some(SnapshotRefSer { time: s.time, processes: procs.as_slice() }),
+                        event: None,
                     };
-                    buf = serde_json::to_vec(&r).map_err(|e| e.to_string())?;
-                    &buf
+                    let len = put_record(&mut w, &mut off, &mut line_buf, &r)?;
+                    snapshots.push_back(SnapshotRef {
+                        time: s.time,
+                        loc: SnapLoc::File { off: snap_off, size: len as u32 },
+                    });
                 }
-            };
-            snapshots.push(SnapshotRef { time: s.time, loc: SnapLoc::File { off, size: line.len() as u32 } });
-
-            put(&mut w, &mut off, line)?;
+            }
         }
         for e in &self.events {
-            let r = Record { kind: "event".into(), event: Some(e.clone()), ..Default::default() };
-            put(&mut w, &mut off, &serde_json::to_vec(&r).map_err(|e| e.to_string())?)?;
+            let r = RecordRef {
+                kind: "event",
+                machine: None,
+                point: None,
+                snapshot: None,
+                event: Some(e),
+            };
+            put_record(&mut w, &mut off, &mut line_buf, &r)?;
         }
         let f = w.into_inner().map_err(|e| io_text(e.error()))?;
         f.sync_all().map_err(|e| io_text(&e))?;
@@ -815,7 +967,7 @@ impl MachineHistory {
 
     /// Writes a record at the end of the file and returns where it starts and its length
     /// without the line break, or None when it was not written.
-    fn append(&mut self, r: &Record) -> Option<(u64, u32)> {
+    fn append_ref(&mut self, r: &RecordRef<'_>) -> Option<(u64, u32)> {
         let file = self.file.as_mut()?;
         let result = serde_json::to_vec(r).map_err(|e| e.to_string()).and_then(|mut b| {
             let n = b.len();
@@ -855,10 +1007,51 @@ impl MachineHistory {
         Ok(())
     }
 
+    /// Returns any newly started processes in `current` that will require running `self.identify`
+    /// so callers holding a lock (e.g. `HistoryStore`) can run signature checks outside the lock.
+    pub(crate) fn unseen_activity(&self, now: f64, current: &[HistProcess], complete: bool) -> Vec<HistProcess> {
+        if current.is_empty() || self.identify as *const () as usize == keep_identity as *const () as usize {
+            return Vec::new();
+        }
+        let Some(known) = &self.known else {
+            return Vec::new();
+        };
+        if self.last_activity == 0.0 || now - self.last_activity > 15.0 {
+            return Vec::new();
+        }
+        let last = self.last_activity;
+        let mut unseen = Vec::new();
+        let mut seen = HashSet::new();
+        for p in current {
+            let key = (p.pid, p.start);
+            if known.contains_key(&key) {
+                continue;
+            }
+            if !complete && !(p.start > 0 && p.start as f64 >= last - 2.0) {
+                continue;
+            }
+            if seen.insert(key) {
+                unseen.push(p.clone());
+            }
+        }
+        unseen
+    }
+
     /// Records one sample: its point, a process snapshot at most every ten seconds, process
     /// start/exit/first-run/unsigned events, and high-use alerts (Go: `record`).
     pub fn record(&mut self, s: &HistorySample) {
-        let now = s.point.time;
+        self.record_parts(&s.point, &s.processes, &s.activity, s.activity_complete, None);
+    }
+
+    pub(crate) fn record_parts(
+        &mut self,
+        p: &Point,
+        processes: &[HistProcess],
+        activity: &[HistProcess],
+        activity_complete: bool,
+        pre_identified: Option<&HashMap<(i64, i64), HistProcess>>,
+    ) {
+        let now = p.time;
         if now <= 0.0 || !now.is_finite() {
             return;
         }
@@ -870,27 +1063,52 @@ impl MachineHistory {
         {
             self.storage_warning = format!("History could not be compacted: {e}");
         }
-        let p = s.point.clone();
-        self.points.push(StoredPoint::from_point(&p));
-        self.append(&Record { kind: "point".into(), point: Some(p.clone()), ..Default::default() });
-        self.record_processes(now, &s.activity, s.activity_complete);
-        if !s.processes.is_empty() && now - self.last_snapshot >= SNAPSHOT_INTERVAL_SECS {
-            let mut processes = s.processes.clone();
-            processes.sort_by(|a, b| {
-                b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal).then(b.rss.cmp(&a.rss))
-            });
-            processes.truncate(SNAPSHOT_PROCESSES);
-            for p in &processes {
-                self.executables.insert(p.executable());
+        self.points.push_back(StoredPoint::from_point(p));
+        self.append_ref(&RecordRef {
+            kind: "point",
+            machine: None,
+            point: Some(p),
+            snapshot: None,
+            event: None,
+        });
+        self.record_processes_with(now, activity, activity_complete, pre_identified);
+        if !processes.is_empty() && now - self.last_snapshot >= SNAPSHOT_INTERVAL_SECS {
+            let mut order: Vec<usize> = (0..processes.len()).collect();
+            let cmp = |&a: &usize, &b: &usize| {
+                processes[b]
+                    .cpu
+                    .partial_cmp(&processes[a].cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(processes[b].rss.cmp(&processes[a].rss))
+            };
+            if order.len() > SNAPSHOT_PROCESSES {
+                order.select_nth_unstable_by(SNAPSHOT_PROCESSES, cmp);
+                order.truncate(SNAPSHOT_PROCESSES);
             }
-            let snap = Snapshot { time: now, processes };
+            order.sort_by(cmp);
+            let mut top = Vec::with_capacity(order.len());
+            let mut exe_scratch = String::with_capacity(256);
+            for idx in order {
+                let proc = &processes[idx];
+                executable_key_into(&proc.name, &proc.cmd, &mut exe_scratch);
+                if !self.executables.contains(exe_scratch.as_str()) {
+                    self.executables.insert(exe_scratch.clone());
+                }
+                top.push(proc.clone());
+            }
             if self.path.is_some() {
-                let r = Record { kind: "snapshot".into(), snapshot: Some(snap), ..Default::default() };
-                if let Some((off, size)) = self.append(&r) {
-                    self.snapshots.push(SnapshotRef { time: now, loc: SnapLoc::File { off, size } });
+                let r = RecordRef {
+                    kind: "snapshot",
+                    machine: None,
+                    point: None,
+                    snapshot: Some(SnapshotRefSer { time: now, processes: &top }),
+                    event: None,
+                };
+                if let Some((off, size)) = self.append_ref(&r) {
+                    self.snapshots.push_back(SnapshotRef { time: now, loc: SnapLoc::File { off, size } });
                 }
             } else {
-                self.snapshots.push(SnapshotRef { time: now, loc: SnapLoc::Memory(Box::new(snap.processes)) });
+                self.snapshots.push_back(SnapshotRef { time: now, loc: SnapLoc::Memory(Box::new(top)) });
             }
             self.last_snapshot = now;
         }
@@ -902,39 +1120,60 @@ impl MachineHistory {
     }
 
     pub(crate) fn record_processes(&mut self, now: f64, current: &[HistProcess], complete: bool) {
+        self.record_processes_with(now, current, complete, None);
+    }
+
+    fn record_processes_with(
+        &mut self,
+        now: f64,
+        current: &[HistProcess],
+        complete: bool,
+        pre_identified: Option<&HashMap<(i64, i64), HistProcess>>,
+    ) {
         if current.is_empty() {
             return;
         }
-        let mut next: HashMap<String, HistProcess> = HashMap::with_capacity(current.len());
-        for p in current {
-            next.insert(p.identity(), p.clone());
-        }
+        self.activity_gen = self.activity_gen.wrapping_add(1);
+        let cur_gen = self.activity_gen;
         let baseline = self.known.is_none() || self.last_activity == 0.0 || now - self.last_activity > 15.0;
+        let mut exe_scratch = String::new();
         if baseline {
+            let mut map = self.known.take().unwrap_or_else(|| HashMap::with_capacity(current.len()));
+            map.clear();
             for p in current {
-                self.executables.insert(p.executable());
+                executable_key_into(&p.name, &p.cmd, &mut exe_scratch);
+                if !self.executables.contains(exe_scratch.as_str()) {
+                    self.executables.insert(exe_scratch.clone());
+                }
+                map.insert((p.pid, p.start), (cur_gen, p.clone()));
             }
-            self.known = Some(next);
+            self.known = Some(map);
             self.last_activity = now;
             return;
         }
-        let known = self.known.take().unwrap_or_default();
+        let mut known = self.known.take().unwrap_or_default();
         let last = self.last_activity;
         let identify = self.identify;
-        let mut seen = HashSet::new();
         for p in current {
-            let id = p.identity();
-            if known.contains_key(&id) || !seen.insert(id.clone()) {
+            let key = (p.pid, p.start);
+            if let Some((entry_gen, _)) = known.get_mut(&key) {
+                *entry_gen = cur_gen;
                 continue;
             }
             // In a partial list, a process that was running before the last sample has only
             // become busy enough to be listed.
             if !complete && !(p.start > 0 && p.start as f64 >= last - 2.0) {
-                self.executables.insert(p.executable());
+                executable_key_into(&p.name, &p.cmd, &mut exe_scratch);
+                if !self.executables.contains(exe_scratch.as_str()) {
+                    self.executables.insert(exe_scratch.clone());
+                }
+                known.insert(key, (cur_gen, p.clone()));
                 continue;
             }
-            let p = identify(p.clone());
-            next.insert(id, p.clone());
+            let p = pre_identified
+                .and_then(|m| m.get(&key).cloned())
+                .unwrap_or_else(|| identify(p.clone()));
+            known.insert(key, (cur_gen, p.clone()));
             self.add_event(Event {
                 time: now,
                 kind: "process_start".into(),
@@ -944,8 +1183,8 @@ impl MachineHistory {
                 process: Some(p.clone()),
                 ..Default::default()
             });
-            let key = p.executable();
-            if !key.is_empty() && !self.executables.contains(&key) {
+            executable_key_into(&p.name, &p.cmd, &mut exe_scratch);
+            if !exe_scratch.is_empty() && !self.executables.contains(exe_scratch.as_str()) {
                 self.add_event(Event {
                     time: now,
                     kind: "process_new".into(),
@@ -962,30 +1201,42 @@ impl MachineHistory {
                     kind: "process_unsigned".into(),
                     severity: "warning".into(),
                     title: format!("Unverified executable: {}", p.name),
-                    message: format!("{} has no Authenticode signature that Windows can verify.", p.executable()),
-                    process: Some(p.clone()),
+                    message: format!("{} has no Authenticode signature that Windows can verify.", exe_scratch),
+                    process: Some(p),
                     ..Default::default()
                 });
             }
-            self.executables.insert(key);
-        }
-        let mut gone: Vec<&HistProcess> = known.iter().filter(|(id, _)| !next.contains_key(*id)).map(|(_, p)| p).collect();
-        gone.sort_by_key(|p| (p.pid, p.start));
-        for p in gone {
-            if !complete && (self.alive)(p) != Some(false) {
-                continue; // it left the list but may still run
+            if !self.executables.contains(exe_scratch.as_str()) {
+                self.executables.insert(exe_scratch.clone());
             }
-            self.add_event(Event {
-                time: now,
-                kind: "process_exit".into(),
-                severity: "info".into(),
-                title: format!("{} exited", p.name),
-                message: format!("{} (PID {}) exited.", p.name, p.pid),
-                process: Some(p.clone()),
-                ..Default::default()
-            });
         }
-        self.known = Some(next);
+        let mut gone: Vec<HistProcess> = Vec::new();
+        known.retain(|_, (entry_gen, proc)| {
+            if *entry_gen == cur_gen {
+                true
+            } else {
+                gone.push(std::mem::take(proc));
+                false
+            }
+        });
+        if !gone.is_empty() {
+            gone.sort_by_key(|p| (p.pid, p.start));
+            for p in gone {
+                if !complete && (self.alive)(&p) != Some(false) {
+                    continue; // it left the list but may still run
+                }
+                self.add_event(Event {
+                    time: now,
+                    kind: "process_exit".into(),
+                    severity: "info".into(),
+                    title: format!("{} exited", p.name),
+                    message: format!("{} (PID {}) exited.", p.name, p.pid),
+                    process: Some(p),
+                    ..Default::default()
+                });
+            }
+        }
+        self.known = Some(known);
         self.last_activity = now;
     }
 
@@ -1020,8 +1271,15 @@ impl MachineHistory {
     pub(crate) fn add_event(&mut self, mut e: Event) {
         self.next_event_id += 1;
         e.id = format!("{}-{}-{}", (e.time * 1000.0) as i64, e.kind, self.next_event_id);
-        self.append(&Record { kind: "event".into(), event: Some(e.clone()), ..Default::default() });
-        self.events.push(e);
+        self.append_ref(&RecordRef {
+            kind: "event",
+            machine: None,
+            point: None,
+            snapshot: None,
+            event: Some(&e),
+        });
+        self.events.push_back(e);
+        self.events_gen = self.events_gen.wrapping_add(1);
         self.trim_events(EVENT_SLACK);
     }
 
@@ -1049,25 +1307,26 @@ impl MachineHistory {
             storage_warning: self.storage_warning.clone(),
             ..Default::default()
         };
-        if let (Some(f), Some(l)) = (self.points.first(), self.points.last()) {
+        if let (Some(f), Some(l)) = (self.points.front(), self.points.back()) {
             out.oldest = f.time;
             out.newest = l.time;
         }
         let first = self.points.partition_point(|p| p.time < q.from);
         let last = self.points.partition_point(|p| p.time <= q.to).max(first);
-        out.points = downsample(&self.points[first..last], q.from, q.to, q.points);
-        let limit = if q.event_limit == 0 { 1000 } else { q.event_limit }.min(MAX_EVENTS);
-        for e in self.events.iter().rev() {
-            if out.events.len() >= limit {
-                break;
+        out.points = downsample(self.points.range(first..last), q.from, q.to, q.points);
+        if q.event_type != "none" {
+            let limit = if q.event_limit == 0 { 1000 } else { q.event_limit }.min(MAX_EVENTS);
+            let lo = self.events.partition_point(|e| e.time < q.from);
+            let hi = self.events.partition_point(|e| e.time <= q.to).max(lo);
+            for e in self.events.range(lo..hi).rev() {
+                if out.events.len() >= limit {
+                    break;
+                }
+                if !q.event_type.is_empty() && event_group(&e.kind) != q.event_type && e.kind != q.event_type {
+                    continue;
+                }
+                out.events.push(e.clone());
             }
-            if e.time < q.from
-                || e.time > q.to
-                || (!q.event_type.is_empty() && event_group(&e.kind) != q.event_type && e.kind != q.event_type)
-            {
-                continue;
-            }
-            out.events.push(e.clone());
         }
         if q.process_time > 0.0
             && let Some(snap) = self.snapshot_near(q.process_time)
@@ -1105,10 +1364,13 @@ impl MachineHistory {
     /// Deletes everything recorded and starts the file again (Go: `clear`).
     pub fn clear(&mut self) -> Result<(), String> {
         self.file = None;
-        self.points = Vec::new();
-        self.snapshots = Vec::new();
-        self.events = Vec::new();
+        self.points = VecDeque::new();
+        self.snapshots = VecDeque::new();
+        self.events = VecDeque::new();
+        self.events_gen = self.events_gen.wrapping_add(1);
+        self.clear_gen = self.clear_gen.wrapping_add(1);
         self.known = None;
+        self.activity_gen = 0;
         self.executables = HashSet::new();
         self.resources = HashMap::new();
         self.last_activity = 0.0;
@@ -1145,9 +1407,14 @@ pub fn event_group(kind: &str) -> &'static str {
 }
 
 /// Averages time-ordered points into at most `limit` equal slices of `from`–`to`.
-fn downsample(points: &[StoredPoint], from: f64, to: f64, limit: usize) -> Vec<Point> {
+fn downsample<'a>(
+    points: std::collections::vec_deque::Iter<'a, StoredPoint>,
+    from: f64,
+    to: f64,
+    limit: usize,
+) -> Vec<Point> {
     if points.len() <= limit || limit == 0 {
-        return points.iter().map(StoredPoint::point).collect();
+        return points.map(StoredPoint::point).collect();
     }
     let width = ((to - from) / limit as f64).max(0.001);
     let mut out = Vec::with_capacity(limit);
@@ -1214,8 +1481,8 @@ pub(crate) mod tests {
         }
     }
 
-    fn types(events: &[Event]) -> Vec<&str> {
-        events.iter().map(|e| e.kind.as_str()).collect()
+    fn types<'a, I: IntoIterator<Item = &'a Event>>(events: I) -> Vec<&'a str> {
+        events.into_iter().map(|e| e.kind.as_str()).collect()
     }
 
     fn proc(pid: i64, start: i64, name: &str, cmd: &str) -> HistProcess {

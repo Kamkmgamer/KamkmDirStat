@@ -21,10 +21,12 @@ pub use detect::{archive_stem, detect_by_extension, detect_format, is_archive_pa
 pub use paths::normalize_entry_path;
 pub use preview::{ArchivePreview, MAX_TEXT_BYTES};
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Default safety cap for total extracted bytes in a single extraction/test operation (128 GiB).
 pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 128 * 1024 * 1024 * 1024;
@@ -168,14 +170,12 @@ pub enum ExtractDestination {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveItem {
     pub path: String,
-    pub name: String,
-    pub parent: String,
     pub dir: bool,
     pub size: u64,
     pub packed_size: Option<u64>,
     pub modified: Option<i64>,
     pub encrypted: bool,
-    pub method: Option<String>,
+    pub method: Option<Cow<'static, str>>,
     pub crc32: Option<u32>,
 }
 
@@ -187,18 +187,12 @@ impl ArchiveItem {
         packed_size: Option<u64>,
         modified: Option<i64>,
         encrypted: bool,
-        method: Option<String>,
+        method: Option<Cow<'static, str>>,
         crc32: Option<u32>,
     ) -> Result<Self, ArchiveError> {
         let path = normalize_entry_path(raw_path)?;
-        let (parent, name) = match path.rsplit_once('/') {
-            Some((p, n)) => (p.to_owned(), n.to_owned()),
-            None => (String::new(), path.clone()),
-        };
         Ok(Self {
             path,
-            name,
-            parent,
             dir,
             size,
             packed_size,
@@ -207,6 +201,22 @@ impl ArchiveItem {
             method,
             crc32,
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn name(&self) -> &str {
+        match self.path.rsplit_once('/') {
+            Some((_, n)) => n,
+            None => self.path.as_str(),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn parent(&self) -> &str {
+        match self.path.rsplit_once('/') {
+            Some((p, _)) => p,
+            None => "",
+        }
     }
 
     /// Compression savings percentage (`0.0..=100.0`) when packed size is known.
@@ -228,13 +238,13 @@ impl ArchiveItem {
 #[derive(Debug, Clone)]
 pub struct ArchiveFolderEntry {
     pub name: Box<str>,
-    pub full_path: String,
+    pub full_path: Arc<str>,
     pub dir: bool,
     pub size: u64,
     pub packed_size: Option<u64>,
     pub modified: Option<i64>,
     pub encrypted: bool,
-    pub method: Option<String>,
+    pub method: Option<Cow<'static, str>>,
     pub child_files: usize,
 }
 
@@ -260,7 +270,7 @@ pub struct ArchiveInfo {
     pub files: usize,
     pub folders: usize,
     pub encrypted: bool,
-    pub items: Vec<ArchiveItem>,
+    folder_index: Arc<std::collections::HashMap<String, Arc<[ArchiveFolderEntry]>>>,
 }
 
 impl ArchiveInfo {
@@ -288,6 +298,7 @@ impl ArchiveInfo {
         if total_packed == 0 && files > 0 {
             total_packed = file_size;
         }
+        let folder_index = Arc::new(Self::build_folder_index(&items));
         Ok(Self {
             path: path.to_path_buf(),
             format,
@@ -297,149 +308,169 @@ impl ArchiveInfo {
             files,
             folders,
             encrypted,
-            items,
+            folder_index,
         })
     }
 
-    /// Build the direct children at virtual folder `dir_prefix` ("" for root, "a/b" for subfolder).
-    /// Synthesizes missing intermediate directories and rolls up descendant sizes for folders.
-    pub fn children_at(&self, dir_prefix: &str) -> Vec<ArchiveFolderEntry> {
-        let prefix = dir_prefix.trim_matches('/');
-        let mut folders: BTreeMap<String, ArchiveFolderEntry> = BTreeMap::new();
-        let mut files: Vec<ArchiveFolderEntry> = Vec::new();
+    /// Pre-indexes every virtual folder's direct children once during background inspection
+    /// so UI folder navigation (`children_at`) is O(1) via `Arc` cloning instead of deep-cloning.
+    fn build_folder_index(
+        items: &[ArchiveItem],
+    ) -> std::collections::HashMap<String, Arc<[ArchiveFolderEntry]>> {
+        use std::collections::HashMap;
 
-        for item in &self.items {
-            let rel = if prefix.is_empty() {
-                item.path.as_str()
-            } else if let Some(rest) = item.path.strip_prefix(prefix) {
-                let Some(rest) = rest.strip_prefix('/') else {
-                    continue;
-                };
-                rest
-            } else {
-                continue;
-            };
-            if rel.is_empty() {
+        struct Bucket {
+            folders: BTreeMap<String, ArchiveFolderEntry>,
+            files: Vec<ArchiveFolderEntry>,
+        }
+
+        let mut map: HashMap<String, Bucket> = HashMap::new();
+        map.insert(
+            String::new(),
+            Bucket {
+                folders: BTreeMap::new(),
+                files: Vec::new(),
+            },
+        );
+
+        for item in items {
+            if item.path.is_empty() {
                 continue;
             }
-            if let Some((head, _tail)) = rel.split_once('/') {
-                let full_path = if prefix.is_empty() {
-                    head.to_owned()
-                } else {
-                    format!("{prefix}/{head}")
+            let bytes = item.path.as_bytes();
+            let mut prefix_end = 0usize;
+            loop {
+                let prefix = &item.path[..prefix_end];
+                let rel_start = if prefix_end == 0 { 0 } else { prefix_end + 1 };
+                let rel = &item.path[rel_start..];
+                if rel.is_empty() {
+                    break;
+                }
+                let next_slash = bytes[rel_start..].iter().position(|&b| b == b'/');
+                let bucket = match map.get_mut(prefix) {
+                    Some(b) => b,
+                    None => map.entry(prefix.to_owned()).or_insert_with(|| Bucket {
+                        folders: BTreeMap::new(),
+                        files: Vec::new(),
+                    }),
                 };
-                let slot = folders.entry(head.to_owned()).or_insert_with(|| ArchiveFolderEntry {
-                    name: head.into(),
-                    full_path,
-                    dir: true,
-                    size: 0,
-                    packed_size: None,
-                    modified: item.modified,
-                    encrypted: false,
-                    method: None,
-                    child_files: 0,
-                });
-                if !item.dir {
-                    slot.size = slot.size.saturating_add(item.size);
-                    slot.child_files += 1;
-                    if let Some(p) = item.packed_size {
-                        slot.packed_size = Some(slot.packed_size.unwrap_or(0).saturating_add(p));
+                if let Some(off) = next_slash {
+                    let head_end = rel_start + off;
+                    let head = &item.path[rel_start..head_end];
+                    let slot = match bucket.folders.get_mut(head) {
+                        Some(s) => s,
+                        None => bucket.folders.entry(head.to_owned()).or_insert_with(|| {
+                            ArchiveFolderEntry {
+                                name: head.into(),
+                                full_path: Arc::from(&item.path[..head_end]),
+                                dir: true,
+                                size: 0,
+                                packed_size: None,
+                                modified: item.modified,
+                                encrypted: false,
+                                method: None,
+                                child_files: 0,
+                            }
+                        }),
+                    };
+                    if !item.dir {
+                        slot.size = slot.size.saturating_add(item.size);
+                        slot.child_files += 1;
+                        if let Some(p) = item.packed_size {
+                            slot.packed_size =
+                                Some(slot.packed_size.unwrap_or(0).saturating_add(p));
+                        }
+                        slot.encrypted |= item.encrypted;
                     }
-                    slot.encrypted |= item.encrypted;
+                    if let Some(m) = item.modified {
+                        slot.modified = Some(slot.modified.map_or(m, |cur| cur.max(m)));
+                    }
+                    prefix_end = head_end;
+                } else if item.dir {
+                    let slot = match bucket.folders.get_mut(rel) {
+                        Some(s) => s,
+                        None => bucket.folders.entry(rel.to_owned()).or_insert_with(|| {
+                            ArchiveFolderEntry {
+                                name: rel.into(),
+                                full_path: Arc::from(item.path.as_str()),
+                                dir: true,
+                                size: 0,
+                                packed_size: None,
+                                modified: item.modified,
+                                encrypted: item.encrypted,
+                                method: item.method.clone(),
+                                child_files: 0,
+                            }
+                        }),
+                    };
+                    if slot.modified.is_none() {
+                        slot.modified = item.modified;
+                    }
+                    break;
+                } else {
+                    bucket.files.push(ArchiveFolderEntry {
+                        name: rel.into(),
+                        full_path: Arc::from(item.path.as_str()),
+                        dir: false,
+                        size: item.size,
+                        packed_size: item.packed_size,
+                        modified: item.modified,
+                        encrypted: item.encrypted,
+                        method: item.method.clone(),
+                        child_files: 0,
+                    });
+                    break;
                 }
-                if let Some(m) = item.modified {
-                    slot.modified = Some(slot.modified.map_or(m, |cur| cur.max(m)));
-                }
-            } else if item.dir {
-                let full_path = item.path.clone();
-                let slot = folders.entry(rel.to_owned()).or_insert_with(|| ArchiveFolderEntry {
-                    name: rel.into(),
-                    full_path,
-                    dir: true,
-                    size: 0,
-                    packed_size: None,
-                    modified: item.modified,
-                    encrypted: item.encrypted,
-                    method: item.method.clone(),
-                    child_files: 0,
-                });
-                if slot.modified.is_none() {
-                    slot.modified = item.modified;
-                }
-            } else {
-                files.push(ArchiveFolderEntry {
-                    name: rel.into(),
-                    full_path: item.path.clone(),
-                    dir: false,
-                    size: item.size,
-                    packed_size: item.packed_size,
-                    modified: item.modified,
-                    encrypted: item.encrypted,
-                    method: item.method.clone(),
-                    child_files: 0,
-                });
             }
         }
 
-        let mut out: Vec<ArchiveFolderEntry> = folders.into_values().collect();
-        out.extend(files);
-        out
+        map.into_iter()
+            .map(|(prefix, bucket)| {
+                let mut out: Vec<ArchiveFolderEntry> =
+                    Vec::with_capacity(bucket.folders.len() + bucket.files.len());
+                out.extend(bucket.folders.into_values());
+                out.extend(bucket.files);
+                (prefix, Arc::from(out))
+            })
+            .collect()
+    }
+
+    /// Return the direct children at virtual folder `dir_prefix` ("" for root, "a/b" for subfolder)
+    /// as an O(1) shared slice without deep-cloning.
+    pub fn children_at(&self, dir_prefix: &str) -> Arc<[ArchiveFolderEntry]> {
+        let prefix = dir_prefix.trim_matches('/');
+        self.folder_index
+            .get(prefix)
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     /// Converts this archive's entry listing into a finalized [`crate::backend::tree::ScanTree`]
     /// so the user can inspect what consumes space inside the archive using the Storage treemap.
     pub fn to_scan_tree(&self) -> crate::backend::tree::ScanTree {
         use crate::backend::tree::ScanTree;
-        use std::collections::HashMap;
 
         let root_name = self
             .path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("Archive")
-            .to_owned();
-        let mut tree = ScanTree::new_root(root_name.clone(), root_name.clone(), false);
-        let mut dir_ids: HashMap<String, usize> = HashMap::new();
-        dir_ids.insert(String::new(), tree.root);
+            .unwrap_or("Archive");
+        let mut tree = ScanTree::new_root(root_name.to_owned(), root_name.to_owned(), false);
+        let approx_nodes = self.files.saturating_add(self.folders);
+        tree.reserve(approx_nodes, approx_nodes.saturating_mul(16));
 
-        let ensure_parent = |tree: &mut ScanTree,
-                             dir_ids: &mut HashMap<String, usize>,
-                             rel_dir: &str|
-         -> usize {
-            if let Some(&id) = dir_ids.get(rel_dir) {
-                return id;
-            }
-            let mut cur_path = String::new();
-            let mut parent_id = tree.root;
-            for seg in rel_dir.split('/').filter(|s| !s.is_empty()) {
-                if !cur_path.is_empty() {
-                    cur_path.push('/');
-                }
-                cur_path.push_str(seg);
-                if let Some(&existing) = dir_ids.get(&cur_path) {
-                    parent_id = existing;
+        let mut stack: Vec<(&str, usize)> = vec![("", tree.root)];
+        while let Some((prefix, parent_id)) = stack.pop() {
+            let Some(children) = self.folder_index.get(prefix) else {
+                continue;
+            };
+            for entry in children.iter() {
+                if entry.dir {
+                    let id = tree.add_node_str(parent_id, &entry.name, "", 0, true, false);
+                    stack.push((&entry.full_path, id));
                 } else {
-                    let id = tree.add_node(
-                        parent_id,
-                        seg.to_owned(),
-                        format!("{root_name}/{cur_path}"),
-                        0,
-                        true,
-                        false,
-                    );
-                    dir_ids.insert(cur_path.clone(), id);
-                    parent_id = id;
+                    tree.add_node_str(parent_id, &entry.name, "", entry.size, false, false);
                 }
-            }
-            parent_id
-        };
-
-        for item in &self.items {
-            if item.dir {
-                ensure_parent(&mut tree, &mut dir_ids, &item.path);
-            } else {
-                let parent_id = ensure_parent(&mut tree, &mut dir_ids, &item.parent);
-                tree.add_node(parent_id, item.name.clone(), String::new(), item.size, false, false);
             }
         }
 
@@ -788,6 +819,41 @@ pub(crate) fn build_result(
     }
 }
 
+/// Copies all bytes from `reader` into `writer` using a caller-owned scratch buffer,
+/// coalescing small reads into buffer-sized writes without per-file `BufWriter` allocations.
+pub(crate) fn copy_buffered<R: io::Read + ?Sized, W: io::Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    buf: &mut [u8],
+) -> io::Result<u64> {
+    debug_assert!(!buf.is_empty());
+    let mut total = 0u64;
+    let mut filled = 0usize;
+    loop {
+        let n = reader.read(&mut buf[filled..])?;
+        if n == 0 {
+            if filled > 0 {
+                writer.write_all(&buf[..filled])?;
+                total += filled as u64;
+            }
+            return Ok(total);
+        }
+        filled += n;
+        if filled == buf.len() {
+            writer.write_all(&buf[..filled])?;
+            total += filled as u64;
+            filled = 0;
+        }
+    }
+}
+
+/// Returns a per-file I/O buffer capacity clamped to `4096..=max_cap` based on `file_size`.
+pub(crate) fn clamped_buf_cap(file_size: u64, max_cap: usize) -> usize {
+    usize::try_from(file_size)
+        .unwrap_or(max_cap)
+        .clamp(4096, max_cap)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -834,8 +900,8 @@ mod tests {
             assert_eq!(info.encrypted, password.is_some());
             let scan_tree = info.to_scan_tree();
             assert!(!scan_tree.is_local);
-            assert_eq!(scan_tree.nodes[scan_tree.root].files, 2);
-            assert_eq!(scan_tree.nodes[scan_tree.root].size, info.total_size);
+            assert_eq!(scan_tree.files(scan_tree.root), 2);
+            assert_eq!(scan_tree.size(scan_tree.root), info.total_size);
             let root_entries = info.children_at("");
             assert_eq!(root_entries.len(), 1);
             assert_eq!(root_entries[0].name.as_ref(), "project");

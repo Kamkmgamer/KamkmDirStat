@@ -197,6 +197,8 @@ pub struct Explorer {
     descending: bool,
     entries: Arc<Vec<Entry>>,
     row_meta: RefCell<((u64, u64), HashMap<usize, RowMeta>)>,
+    tags_revision: u64,
+    folder_tags_cache: RefCell<Option<((u64, u64, usize), Arc<HashMap<String, &'static str>>)>>,
     order: Vec<usize>,
     selected: BTreeSet<usize>,
     cursor: Option<usize>,
@@ -210,7 +212,9 @@ pub struct Explorer {
     preview_details: Option<FileDetailsState>,
     preview_verify: TextEdit,
     preview_diff: Option<DiffPreviewState>,
+    diff_seq: u64,
     preview_seq: u64,
+    preview_rev: u64,
     cancel_size: Option<Arc<std::sync::atomic::AtomicBool>>,
     clipboard: Option<(Vec<PathBuf>, bool)>,
     prompt: Option<Prompt>,
@@ -315,6 +319,7 @@ impl Explorer {
         self.preview_diff = None;
         self.media.close();
         self.preview_seq += 1;
+        self.preview_rev = self.preview_rev.wrapping_add(1);
     }
 
     fn clear_selection(&mut self) {
@@ -602,7 +607,7 @@ fn reorder(state: &mut AppState) {
         (None, state.explorer.query.clone())
     };
     let tag_allowed: Option<std::collections::HashSet<usize>> = tag_filter.map(|want| {
-        let ftags = shelf::folder_tags(state, state.explorer.path());
+        let ftags = cached_folder_tags(state);
         let entries = &state.explorer.entries;
         (0..entries.len())
             .filter(|&i| match shelf::lookup_folder_tag(&ftags, entries[i].name.as_ref()) {
@@ -974,6 +979,7 @@ fn preview(state: &mut AppState) {
     let path = browser.full(index);
     if state.machine_tab == MachineTab::Remote {
         browser.preview = Some(path);
+        browser.preview_rev = browser.preview_rev.wrapping_add(1);
         return;
     }
     if media::supports(browser.entry(index)) {
@@ -983,6 +989,7 @@ fn preview(state: &mut AppState) {
     let seq = browser.preview_seq;
     if browser.entry(index).dir {
         browser.preview = Some(format!("Measuring {path}…"));
+        browser.preview_rev = browser.preview_rev.wrapping_add(1);
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         browser.cancel_size = Some(cancel.clone());
         return storage::bg(
@@ -997,6 +1004,7 @@ fn preview(state: &mut AppState) {
                         format_bytes(bytes),
                         format_count(files)
                     ));
+                    state.explorer.preview_rev = state.explorer.preview_rev.wrapping_add(1);
                 }
             },
         );
@@ -1004,6 +1012,7 @@ fn preview(state: &mut AppState) {
     let file_size = browser.entry(index).size;
     let file_path = PathBuf::from(&path);
     browser.preview = Some("Reading preview…".into());
+    browser.preview_rev = browser.preview_rev.wrapping_add(1);
     browser.preview_file = Some(file_path.clone());
     storage::bg(
         state,
@@ -1012,6 +1021,7 @@ fn preview(state: &mut AppState) {
         move |state, result| {
             if state.explorer.preview_seq == seq {
                 state.explorer.preview = Some(result.unwrap_or_else(|error| error.to_string()));
+                state.explorer.preview_rev = state.explorer.preview_rev.wrapping_add(1);
             }
         },
     );
@@ -1061,7 +1071,10 @@ fn start_diff_preview(state: &mut AppState, left: PathBuf, right: PathBuf) {
                 return;
             }
             state.explorer.preview_diff = Some(match result {
-                Ok(diff) => DiffPreviewState::Ready(diff),
+                Ok(diff) => {
+                    state.explorer.diff_seq = state.explorer.diff_seq.wrapping_add(1);
+                    DiffPreviewState::Ready(diff)
+                }
                 Err(err) => DiffPreviewState::Error(err),
             });
         },
@@ -2313,6 +2326,28 @@ pub(super) fn player_fullscreen(s: &AppState) -> bool {
     player_active(s) && s.explorer.media.immersive
 }
 
+fn cached_folder_tags(state: &AppState) -> Arc<HashMap<String, &'static str>> {
+    static EMPTY: std::sync::LazyLock<Arc<HashMap<String, &'static str>>> =
+        std::sync::LazyLock::new(Arc::default);
+    if state.machine_tab != MachineTab::Local || state.settings.file_tags.is_empty() {
+        return Arc::clone(&EMPTY);
+    }
+    let browser = &state.explorer;
+    let key = (
+        browser.generation,
+        browser.tags_revision,
+        state.settings.file_tags.len(),
+    );
+    if let Some((cached_key, cached_map)) = browser.folder_tags_cache.borrow().as_ref()
+        && *cached_key == key
+    {
+        return Arc::clone(cached_map);
+    }
+    let computed = Arc::new(shelf::folder_tags(state, browser.path()));
+    *browser.folder_tags_cache.borrow_mut() = Some((key, Arc::clone(&computed)));
+    computed
+}
+
 pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
     let browser = &state.explorer;
     let has_preview = browser.preview_showing();
@@ -2421,11 +2456,7 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
         let revision = browser.revision;
         let generation = browser.generation;
         let scroll = browser.scroll.clone();
-        let folder_tags = Arc::new(if state.machine_tab == MachineTab::Local {
-            shelf::folder_tags(state, browser.path())
-        } else {
-            HashMap::new()
-        });
+        let folder_tags = cached_folder_tags(state);
         table = table.child(
             col()
                 .key(format!("browse-scroll-{revision}"))
@@ -2515,9 +2546,20 @@ pub fn view(state: &AppState, palette: Palette, width: f32) -> El {
 fn preview_panel(state: &AppState, p: Palette, width: f32) -> El {
     let browser = &state.explorer;
     if let Some(diff_state) = &browser.preview_diff {
-        return diff_preview_panel(diff_state, p, width);
+        return diff_preview_panel(diff_state, browser.diff_seq, p, width);
     }
     let value = browser.preview.as_deref().unwrap_or("");
+    let preview_body = memo(
+        "browse-preview-body",
+        (browser.preview_seq, browser.preview_rev, p.cache_key()),
+        || {
+            text(value.to_owned())
+                .w_full()
+                .wrap_anywhere()
+                .font(fs(12.0))
+                .color(p.text)
+        },
+    );
     let mut panel = col()
         .key("browse-preview-panel")
         .w(width)
@@ -2534,13 +2576,12 @@ fn preview_panel(state: &AppState, p: Palette, width: f32) -> El {
                 .child(tool("Close preview", icons::close_x(14.0, p.text), p).on_press(preview)),
         )
         .child(
-            col().scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).w_full().child(
-                text(value.to_owned())
-                    .w_full()
-                    .wrap_anywhere()
-                    .font(fs(12.0))
-                    .color(p.text),
-            ),
+            col()
+                .scroll(ScrollSpec::default())
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(preview_body),
         );
 
     if let Some(file_path) = &browser.preview_file {
@@ -2697,7 +2738,7 @@ fn preview_panel(state: &AppState, p: Palette, width: f32) -> El {
     panel
 }
 
-fn diff_preview_panel(diff_state: &DiffPreviewState, p: Palette, width: f32) -> El {
+fn diff_preview_panel(diff_state: &DiffPreviewState, diff_seq: u64, p: Palette, width: f32) -> El {
     let mut panel = col()
         .key("browse-diff-panel")
         .w(width)
@@ -2819,41 +2860,51 @@ fn diff_preview_panel(diff_state: &DiffPreviewState, p: Palette, width: f32) -> 
                 }
                 panel = panel.child(hashes);
             } else if !diff.lines.is_empty() {
-                let mut lines_col = col().w_full().gap(1.0).scroll(ScrollSpec::default()).grow(1.0).min_h(0.0);
-                for dline in &diff.lines {
-                    use crate::backend::inspect::DiffKind;
-                    let (prefix, bg, fg) = match dline.kind {
-                        DiffKind::Added => ("+", add_bg, add_fg),
-                        DiffKind::Removed => ("-", rem_bg, rem_fg),
-                        DiffKind::Context => (" ", p.surface_raised, p.text_faint),
-                        DiffKind::Equal => (" ", p.canvas, p.text_muted),
-                    };
-                    let ln = match (dline.left_line, dline.right_line) {
-                        (Some(l), Some(r)) => format!("{l:>4} {r:>4}"),
-                        (Some(l), None) => format!("{l:>4}     "),
-                        (None, Some(r)) => format!("     {r:>4}"),
-                        (None, None) => "         ".to_owned(),
-                    };
-                    lines_col = lines_col.child(
-                        row()
-                            .w_full()
-                            .px(6.0)
-                            .py(2.0)
-                            .gap(6.0)
-                            .fill(bg)
-                            .child(text(ln).font(fs(10.5).mono()).color(p.text_faint))
-                            .child(text(prefix).font(fs(11.0).mono()).color(fg))
-                            .child(
-                                text(dline.text.clone())
-                                    .font(fs(11.0).mono())
-                                    .color(fg)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .wrap_anywhere(),
-                            ),
-                    );
-                }
-                panel = panel.child(lines_col);
+                let diff_lines = memo("explorer-diff-lines", (diff_seq, p.cache_key()), || {
+                    let mut lines_col = col().w_full().gap(1.0);
+                    for dline in &diff.lines {
+                        use crate::backend::inspect::DiffKind;
+                        let (prefix, bg, fg) = match dline.kind {
+                            DiffKind::Added => ("+", add_bg, add_fg),
+                            DiffKind::Removed => ("-", rem_bg, rem_fg),
+                            DiffKind::Context => (" ", p.surface_raised, p.text_faint),
+                            DiffKind::Equal => (" ", p.canvas, p.text_muted),
+                        };
+                        let ln = match (dline.left_line, dline.right_line) {
+                            (Some(l), Some(r)) => format!("{l:>4} {r:>4}"),
+                            (Some(l), None) => format!("{l:>4}     "),
+                            (None, Some(r)) => format!("     {r:>4}"),
+                            (None, None) => "         ".to_owned(),
+                        };
+                        lines_col = lines_col.child(
+                            row()
+                                .w_full()
+                                .px(6.0)
+                                .py(2.0)
+                                .gap(6.0)
+                                .fill(bg)
+                                .child(text(ln).font(fs(10.5).mono()).color(p.text_faint))
+                                .child(text(prefix).font(fs(11.0).mono()).color(fg))
+                                .child(
+                                    text(dline.text.clone())
+                                        .font(fs(11.0).mono())
+                                        .color(fg)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap_anywhere(),
+                                ),
+                        );
+                    }
+                    lines_col
+                });
+                panel = panel.child(
+                    col()
+                        .w_full()
+                        .scroll(ScrollSpec::default())
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(diff_lines),
+                );
             }
         }
     }
@@ -3379,6 +3430,7 @@ mod tests {
             s.explorer.preview_diff,
             Some(DiffPreviewState::Ready(ref d)) if !d.identical && d.added == 1 && d.removed == 1
         ));
+        assert!(s.explorer.diff_seq >= 1);
 
         // Tag alpha.txt red and filter with `tag:red`.
         shelf::set_tag(&mut s, &[a.to_string_lossy().into_owned()], Some("red"));

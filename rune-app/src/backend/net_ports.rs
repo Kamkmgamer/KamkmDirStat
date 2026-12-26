@@ -91,13 +91,86 @@ mod platform {
     }
 
     fn process_names() -> HashMap<u32, String> {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-        let mut map = HashMap::with_capacity(sys.processes().len() + 2);
+        use std::ffi::c_void;
+        use windows::Wdk::System::SystemInformation::{
+            NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS,
+        };
+
+        const SYSTEM_PROCESS_INFORMATION: i32 = 5;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            buffer: *const u16,
+        }
+
+        #[repr(C)]
+        struct SystemProcessInfo {
+            next_entry_offset: u32,
+            number_of_threads: u32,
+            working_set_private_size: i64,
+            hard_fault_count: u32,
+            number_of_threads_high_watermark: u32,
+            cycle_time: u64,
+            create_time: i64,
+            user_time: i64,
+            kernel_time: i64,
+            image_name: UnicodeString,
+            base_priority: i32,
+            unique_process_id: usize,
+            inherited_from_unique_process_id: usize,
+        }
+
+        let mut map = HashMap::with_capacity(256);
         map.insert(0, "System Idle".into());
         map.insert(4, "System".into());
-        for (pid, proc_info) in sys.processes() {
-            map.insert(pid.as_u32(), proc_info.name().to_string_lossy().into_owned());
+
+        // One kernel query returns all PIDs and image names without per-process OpenProcess calls.
+        let mut buf = vec![0u64; (512 << 10) / 8];
+        let mut queried = false;
+        loop {
+            let mut size = 0u32;
+            let bytes = (buf.len() * 8) as u32;
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SYSTEM_INFORMATION_CLASS(SYSTEM_PROCESS_INFORMATION),
+                    buf.as_mut_ptr() as *mut c_void,
+                    bytes,
+                    &mut size,
+                )
+                .0
+            };
+            if status == STATUS_INFO_LENGTH_MISMATCH && (bytes as usize) < (64 << 20) {
+                let want = (size as usize).max(bytes as usize) * 2;
+                buf.resize(want.div_ceil(8), 0);
+                continue;
+            }
+            if status >= 0 {
+                queried = true;
+            }
+            break;
+        }
+        if !queried {
+            return map;
+        }
+        let total = buf.len() * 8;
+        let base = buf.as_ptr() as *const u8;
+        let mut offset = 0usize;
+        while offset + std::mem::size_of::<SystemProcessInfo>() <= total {
+            let p = unsafe { &*(base.add(offset) as *const SystemProcessInfo) };
+            let pid = p.unique_process_id as u32;
+            if pid != 0 && !p.image_name.buffer.is_null() && p.image_name.length > 0 {
+                let chars = unsafe {
+                    std::slice::from_raw_parts(p.image_name.buffer, p.image_name.length as usize / 2)
+                };
+                map.insert(pid, String::from_utf16_lossy(chars));
+            }
+            if p.next_entry_offset == 0 {
+                break;
+            }
+            offset += p.next_entry_offset as usize;
         }
         map
     }
@@ -275,60 +348,103 @@ mod platform {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{PortEntry, parse_proc_net_table};
-    use std::collections::HashMap;
+    use rayon::prelude::*;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn socket_inode_owners() -> HashMap<u64, (u32, String)> {
-        let mut map = HashMap::new();
+    fn collect_socket_inodes(content: &str, out: &mut HashSet<u64>) {
+        for line in content.lines().skip(1) {
+            if let Some(inode) = line.split_whitespace().nth(9).and_then(|s| s.parse::<u64>().ok())
+                && inode != 0
+            {
+                out.insert(inode);
+            }
+        }
+    }
+
+    fn socket_inode_owners(needed: &HashSet<u64>) -> HashMap<u64, (u32, String)> {
+        if needed.is_empty() {
+            return HashMap::new();
+        }
         let Ok(proc_dir) = fs::read_dir("/proc") else {
-            return map;
+            return HashMap::new();
         };
-        for entry in proc_dir.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Ok(pid) = name.parse::<u32>() else {
-                continue;
-            };
-            let pdir = entry.path();
-            let Ok(fds) = fs::read_dir(pdir.join("fd")) else {
-                continue;
-            };
-            let mut comm: Option<String> = None;
-            for fd in fds.flatten() {
-                let Ok(link) = fs::read_link(fd.path()) else {
-                    continue;
-                };
-                let s = link.to_string_lossy();
-                if let Some(inode) = s
-                    .strip_prefix("socket:[")
-                    .and_then(|r| r.strip_suffix(']'))
-                    .and_then(|n| n.parse::<u64>().ok())
-                {
-                    let proc_name = comm.get_or_insert_with(|| {
-                        fs::read_to_string(pdir.join("comm"))
-                            .map(|c| c.trim().to_owned())
-                            .unwrap_or_else(|_| format!("PID {pid}"))
-                    });
-                    map.insert(inode, (pid, proc_name.clone()));
+        let pids: Vec<(u32, PathBuf)> = proc_dir
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let pid = name.parse::<u32>().ok()?;
+                Some((pid, entry.path()))
+            })
+            .collect();
+        let remaining = AtomicUsize::new(needed.len());
+        let matches: Vec<Vec<(u64, u32, String)>> = pids
+            .into_par_iter()
+            .filter_map(|(pid, pdir)| {
+                if remaining.load(Ordering::Relaxed) == 0 {
+                    return None;
                 }
+                let fds = fs::read_dir(pdir.join("fd")).ok()?;
+                let mut found: Vec<u64> = Vec::new();
+                for fd in fds.flatten() {
+                    let Ok(link) = fs::read_link(fd.path()) else {
+                        continue;
+                    };
+                    let s = link.to_string_lossy();
+                    if let Some(inode) = s
+                        .strip_prefix("socket:[")
+                        .and_then(|r| r.strip_suffix(']'))
+                        .and_then(|n| n.parse::<u64>().ok())
+                        && needed.contains(&inode)
+                    {
+                        found.push(inode);
+                    }
+                }
+                if found.is_empty() {
+                    return None;
+                }
+                let comm = fs::read_to_string(pdir.join("comm"))
+                    .map(|c| c.trim().to_owned())
+                    .unwrap_or_else(|_| format!("PID {pid}"));
+                let hits: Vec<(u64, u32, String)> =
+                    found.into_iter().map(|inode| (inode, pid, comm.clone())).collect();
+                let _ = remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+                    Some(r.saturating_sub(hits.len()))
+                });
+                Some(hits)
+            })
+            .collect();
+        let mut map = HashMap::with_capacity(needed.len());
+        for batch in matches {
+            for (inode, pid, comm) in batch {
+                map.entry(inode).or_insert((pid, comm));
             }
         }
         map
     }
 
     pub(super) fn list_connections() -> Result<Vec<PortEntry>, String> {
-        let owners = socket_inode_owners();
-        let mut out = Vec::new();
-        for (path, proto, ipv6, is_udp) in [
+        let tables: Vec<(&'static str, bool, bool, String)> = [
             ("/proc/net/tcp", "TCP", false, false),
             ("/proc/net/tcp6", "TCP6", true, false),
             ("/proc/net/udp", "UDP", false, true),
             ("/proc/net/udp6", "UDP6", true, true),
-        ] {
-            if let Ok(content) = fs::read_to_string(path) {
-                out.extend(parse_proc_net_table(&content, proto, ipv6, is_udp, &owners));
-            }
+        ]
+        .into_iter()
+        .filter_map(|(path, proto, ipv6, is_udp)| {
+            fs::read_to_string(path).ok().map(|content| (proto, ipv6, is_udp, content))
+        })
+        .collect();
+        let mut needed = HashSet::new();
+        for (_, _, _, content) in &tables {
+            collect_socket_inodes(content, &mut needed);
+        }
+        let owners = socket_inode_owners(&needed);
+        let mut out = Vec::new();
+        for (proto, ipv6, is_udp, content) in &tables {
+            out.extend(parse_proc_net_table(content, proto, *ipv6, *is_udp, &owners));
         }
         Ok(out)
     }

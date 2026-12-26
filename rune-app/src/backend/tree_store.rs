@@ -38,7 +38,6 @@ use crate::backend::tree_disk::{
 };
 use crate::backend::tree_edits::TreeEdits;
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
@@ -104,14 +103,26 @@ impl TreeStore {
 
     /// As [`TreeStore::from_tree`], with the cache files in `dir`.
     pub fn from_tree_in(tree: &ScanTree, dir: &Path) -> Result<TreeStore, String> {
-        if tree.nodes.is_empty() {
+        if tree.is_empty() {
             return Err(FOLDER_GONE.into());
         }
         crate::backend::tree_disk::make_private_dir(dir).map_err(|e| e.to_string())?;
         remove_stale_scan_files(dir);
         let ids = scan_folder_ids(tree);
-        let mut disk = DiskTree::write(tree, &ids, dir).map_err(|e| e.to_string())?;
-        let idx = build_index(tree, &ids);
+        let order = folders_in_order(&ids);
+        let (disk_res, idx) = if tree.len() >= 4096 {
+            std::thread::scope(|s| {
+                let idx_handle = s.spawn(|| build_index(tree, &ids, &order));
+                let disk_res = DiskTree::write_with_order(tree, &ids, &order, dir);
+                (disk_res, idx_handle.join().unwrap())
+            })
+        } else {
+            (
+                DiskTree::write_with_order(tree, &ids, &order, dir),
+                build_index(tree, &ids, &order),
+            )
+        };
+        let mut disk = disk_res.map_err(|e| e.to_string())?;
         // The search index goes to its own file, so it too can leave memory when unused.
         let index_file = match write_index_file(&idx, dir) {
             Ok(p) => p,
@@ -121,11 +132,11 @@ impl TreeStore {
             }
         };
         let store = TreeStore {
-            root_name: tree.nodes[tree.root].name.clone(),
+            root_name: tree.name(tree.root).to_string(),
             local: tree.is_local,
             dir: dir.to_path_buf(),
             disk: RwLock::new(Some(disk)),
-            edits: Mutex::new(TreeEdits::default()),
+            edits: Mutex::new(TreeEdits::new(tree.is_local)),
             index: Arc::new(IndexSlot {
                 state: Mutex::new(IndexState {
                     idx: Some(Arc::new(idx)),
@@ -215,7 +226,12 @@ impl TreeStore {
         }
         let disk = self.disk();
         let d = disk.as_ref().ok_or(ITEM_GONE)?;
-        let n = d.read(dir, !name.is_empty())?;
+        let n = d.read(dir, false)?;
+        let found = if name.is_empty() {
+            None
+        } else {
+            Some(d.find_child(dir, name)?.ok_or(ITEM_GONE)?)
+        };
         let trail = d.trail(dir, &n)?;
         drop(disk);
         let mut it = StoreItem {
@@ -226,12 +242,11 @@ impl TreeStore {
             files: 0,
             trail: trail.into_iter().map(|c| c.name).collect(),
         };
-        if !name.is_empty() {
-            let k = n.kids.iter().find(|e| e.name == name).ok_or(ITEM_GONE)?;
+        if let Some(k) = found {
             it.dir = k.directory;
             it.size = k.size;
             it.files = k.files.max(1);
-            it.trail.push(name.to_string());
+            it.trail.push(k.name);
         }
         it.name = it.trail.last().cloned().unwrap_or_default();
         it.path = self.join_path(&it.trail);
@@ -243,12 +258,7 @@ impl TreeStore {
         let idx = self.search_index()?;
         let mut res = idx.search(q, cancel, &|names| self.join_path(names))?;
         let local = self.local;
-        lock(&self.edits).filter_hits(
-            &mut res,
-            |dir, name| self.join_path(&[dir.to_string(), name.to_string()]),
-            |a, b| same_path(a, b, local),
-            |p, parent| is_inside(p, parent, local),
-        );
+        lock(&self.edits).filter_hits(&mut res, |dir, name| join_pair(dir, name, local));
         Ok(res)
     }
 
@@ -359,7 +369,7 @@ impl TreeStore {
                 return Ok(idx);
             }
             if let Some(file) = st.file.clone() {
-                if let Ok(idx) = File::open(&file).map_err(|e| e.to_string()).and_then(|f| read_index(BufReader::new(f))) {
+                if let Ok(idx) = File::open(&file).map_err(|e| e.to_string()).and_then(read_index) {
                     let idx = Arc::new(idx);
                     st.idx = Some(idx.clone());
                     touch(&self.index, &mut st);
@@ -442,16 +452,30 @@ fn idle_timer(weak: Weak<IndexSlot>) {
 }
 
 /// Indexes every entry of a scan, with the store's folder ids.
-fn build_index(tree: &ScanTree, ids: &[u32]) -> Index {
-    let folders = folders_in_order(ids);
-    let mut b = Builder::new(tree.nodes.len(), tree.nodes.len() * 16);
-    let root = &tree.nodes[tree.root];
-    b.add(&root.name, -1, clamp_size(root.size), true, 0);
+fn build_index(tree: &ScanTree, ids: &[u32], folders: &[usize]) -> Index {
+    let (entries, name_bytes) = if !tree.has_deleted() {
+        (tree.len(), tree.total_name_bytes())
+    } else {
+        let (mut e, mut nb) = (0usize, 0usize);
+        for i in 0..tree.len() {
+            if !tree.deleted(i) {
+                e += 1;
+                nb += tree.name(i).len();
+            }
+        }
+        (e, nb)
+    };
+    let mut b = Builder::new(entries, name_bytes);
+    b.reserve_folders(folders.len());
+    b.add(tree.name(tree.root), -1, clamp_size(tree.size(tree.root)), true, 0);
     for (fid, &node) in folders.iter().enumerate() {
-        for c in sorted_kids(tree, node) {
-            let n = &tree.nodes[c];
-            let id = if n.is_dir { ids[c] as usize } else { 0 };
-            b.add(&n.name, fid as i64, clamp_size(n.size), n.is_dir, id);
+        for c in tree.children(node) {
+            if tree.deleted(c) {
+                continue;
+            }
+            let is_dir = tree.is_dir(c);
+            let id = if is_dir { ids[c] as usize } else { 0 };
+            b.add(tree.name(c), fid as i64, clamp_size(tree.size(c)), is_dir, id);
         }
     }
     b.finish()
@@ -461,6 +485,7 @@ fn build_index(tree: &ScanTree, ids: &[u32]) -> Index {
 fn build_index_from_disk(d: &DiskTree) -> Result<Index, String> {
     let n = d.folders();
     let mut b = Builder::new(n * 8, n * 8 * 16);
+    b.reserve_folders(n);
     for id in 0..n {
         let dd = d.read(id, true)?;
         if id == 0 {
@@ -476,11 +501,7 @@ fn build_index_from_disk(d: &DiskTree) -> Result<Index, String> {
 fn write_index_file(idx: &Index, dir: &Path) -> std::io::Result<PathBuf> {
     let p = dir.join(new_cache_name("idx"));
     let f = create_private(&p, false)?;
-    let res = (|| {
-        let mut w = BufWriter::new(&f);
-        idx.save(&mut w)?;
-        w.flush()
-    })();
+    let res = idx.save(&f);
     drop(f);
     match res {
         Ok(()) => Ok(p),
@@ -526,6 +547,30 @@ fn posix_clean(p: &str) -> String {
         (false, true) => ".".into(),
         (false, false) => body,
     }
+}
+
+/// Joins two path segments directly without intermediate `Vec<String>` allocations.
+fn join_pair(dir: &str, name: &str, local: bool) -> String {
+    if !local {
+        if dir.is_empty() {
+            return if name.is_empty() { String::new() } else { posix_clean(name) };
+        }
+        if name.is_empty() {
+            return posix_clean(dir);
+        }
+        let mut joined = String::with_capacity(dir.len() + 1 + name.len());
+        joined.push_str(dir);
+        joined.push('/');
+        joined.push_str(name);
+        return posix_clean(&joined);
+    }
+    if !Path::new(dir).is_absolute() {
+        return PathBuf::from(name).to_string_lossy().into_owned();
+    }
+    let mut p = PathBuf::with_capacity(dir.len() + 1 + name.len());
+    p.push(dir);
+    p.push(name);
+    p.to_string_lossy().into_owned()
 }
 
 /// Turns a trail of names from the scan root into a path: with the host's rules for a
@@ -588,18 +633,60 @@ struct MemSource<'a> {
 impl dirview::Source for MemSource<'_> {
     type Node = usize;
     fn item<'a>(&'a self, &n: &'a usize) -> dirview::Item<'a> {
-        let node = &self.t.nodes[n];
+        let is_dir = self.t.is_dir(n);
         dirview::Item {
-            name: &node.name,
-            size: clamp_size(node.size),
-            files: node.files as u64,
-            directory: node.is_dir,
-            id: if node.is_dir { self.ids[n] as usize } else { 0 },
-            incomplete: node.incomplete,
+            name: self.t.name(n),
+            size: clamp_size(self.t.size(n)),
+            files: self.t.files(n) as u64,
+            directory: is_dir,
+            id: if is_dir { self.ids[n] as usize } else { 0 },
+            incomplete: self.t.incomplete(n),
         }
     }
     fn children(&self, &n: &usize) -> Result<Vec<usize>, String> {
         Ok(sorted_kids(self.t, n))
+    }
+    fn map_children(
+        &self,
+        &n: &usize,
+        threshold: i64,
+        limit: usize,
+    ) -> Result<(Vec<usize>, i64), String> {
+        let mut kept: Vec<usize>;
+        if !self.t.has_deleted()
+            && let Some(slice) = self.t.children_slice(n)
+        {
+            kept = Vec::with_capacity(slice.len().min(limit));
+            for &c_u32 in slice {
+                let c = c_u32 as usize;
+                if clamp_size(self.t.size(c)) < threshold || kept.len() >= limit {
+                    break;
+                }
+                kept.push(c);
+            }
+        } else {
+            kept = self
+                .t
+                .children(n)
+                .filter(|&c| !self.t.deleted(c) && clamp_size(self.t.size(c)) >= threshold)
+                .collect();
+            let already_sorted = kept.windows(2).all(|w| {
+                let (sa, sb) = (self.t.size(w[0]), self.t.size(w[1]));
+                sa > sb || (sa == sb && self.t.name(w[0]) <= self.t.name(w[1]))
+            });
+            if !already_sorted {
+                kept.sort_unstable_by(|&a, &b| {
+                    self.t
+                        .size(b)
+                        .cmp(&self.t.size(a))
+                        .then_with(|| self.t.name(a).cmp(self.t.name(b)))
+                });
+            }
+            kept.truncate(limit);
+        }
+        let kept_sum: i64 = kept.iter().map(|&c| clamp_size(self.t.size(c))).sum();
+        let other = (clamp_size(self.t.size(n)) - kept_sum).max(0);
+        Ok((kept, other))
     }
 }
 
@@ -607,14 +694,14 @@ impl dirview::Source for MemSource<'_> {
 /// folder ids as [`TreeStore::view`]. `ids` comes from [`scan_folder_ids`] and `node` is
 /// the folder's [`ScanTree`] node id.
 pub fn scan_view(tree: &ScanTree, ids: &[u32], node: usize) -> Result<View, String> {
-    if node >= tree.nodes.len() || !tree.nodes[node].is_dir || ids.get(node).is_none_or(|&v| v == u32::MAX) {
+    if node >= tree.len() || !tree.is_dir(node) || ids.get(node).is_none_or(|&v| v == u32::MAX) {
         return Err(FOLDER_GONE.into());
     }
     let mut trail = Vec::new();
     let mut cur = Some(node);
     while let Some(i) = cur {
-        trail.push(Crumb { id: ids[i] as usize, name: tree.nodes[i].name.clone() });
-        cur = if i == tree.root { None } else { tree.nodes[i].parent };
+        trail.push(Crumb { id: ids[i] as usize, name: tree.name(i).to_string() });
+        cur = if i == tree.root { None } else { tree.parent(i) };
     }
     trail.reverse();
     dirview::build(&MemSource { t: tree, ids }, trail, &node, sorted_kids(tree, node))

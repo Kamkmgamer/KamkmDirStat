@@ -1431,7 +1431,7 @@ impl Default for SysinfoSampler {
 impl SysinfoSampler {
     pub fn new() -> Self {
         use sysinfo::System;
-        let mut sys = System::new_all();
+        let mut sys = System::new();
         sys.refresh_cpu_all();
         let host_name = System::host_name().unwrap_or_else(|| "This PC".into());
         let os_name = System::long_os_version().unwrap_or_else(|| host_name.clone());
@@ -1448,13 +1448,21 @@ impl SysinfoSampler {
     }
 
     pub fn sample(&mut self) -> MonitorSample {
-        use sysinfo::{ProcessesToUpdate, System};
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f64().max(0.1);
         self.last_tick = now;
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet),
+        );
         self.networks.refresh(true);
 
         let per_core: Vec<f32> = self.sys.cpus().iter().map(|c| c.cpu_usage()).collect();
