@@ -468,6 +468,9 @@ impl Workflow {
         if !self.running {
             return false;
         }
+        if sample.processes.is_empty() && !sample.processes_complete {
+            return false;
+        }
         let now = sample.timestamp_ms;
         let Some(start) = self.previous.replace(now) else {
             return false;

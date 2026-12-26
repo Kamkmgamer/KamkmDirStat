@@ -1071,6 +1071,12 @@ pub(crate) type ActionHandler = Box<dyn FnMut(&MonitorAction) -> Result<String, 
 pub(crate) trait NativeSampler {
     fn hello(&self) -> MonitorHello;
     fn sample(&mut self) -> MonitorSample;
+    /// Periodic sample called by `run_native`. Samplers may skip expensive sub-queries
+    /// (such as full process enumeration) between slower cadences when running at high
+    /// refresh rates.
+    fn sample_periodic(&mut self) -> MonitorSample {
+        self.sample()
+    }
     fn handler(&self) -> ActionHandler;
 }
 
@@ -1094,7 +1100,7 @@ pub(crate) fn run_native<S: NativeSampler>(ctx: &RunContext, mut sampler: S) -> 
         let mut handle = sampler.handler();
         std::thread::Builder::new().name("monitor-actions".into()).spawn(move || {
             while !ctx.cancel.is_cancelled() {
-                if let Some(a) = ctx.next_action(Duration::from_millis(100)) {
+                if let Some(a) = ctx.next_action(Duration::from_millis(500)) {
                     let id = a.id;
                     let outcome = handle(&a);
                     drop(a); // the password goes with it
@@ -1111,7 +1117,7 @@ pub(crate) fn run_native<S: NativeSampler>(ctx: &RunContext, mut sampler: S) -> 
         }
         let mut next = Instant::now();
         loop {
-            if !ctx.publish_sample(sampler.sample()) {
+            if !ctx.publish_sample(sampler.sample_periodic()) {
                 return Err(RunError::Canceled);
             }
             next += interval();

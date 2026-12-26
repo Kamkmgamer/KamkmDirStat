@@ -88,6 +88,7 @@ pub fn poll(s: &mut AppState, t: f64, tx: &mut rune::Tx) -> bool {
 struct WorkspaceLiveKey {
     workspace_poll_rev: u64,
     display_revision: u64,
+    process_display_revision: u64,
     monitor_last_seq: u64,
     monitor_running: bool,
     paused_graph_revision: u64,
@@ -114,6 +115,7 @@ fn workspace_live_key(s: &AppState) -> WorkspaceLiveKey {
     WorkspaceLiveKey {
         workspace_poll_rev: s.workspace_poll_rev,
         display_revision: ws.mon.display_revision,
+        process_display_revision: ws.mon.process_display_revision,
         monitor_last_seq: ws.mon.last_seq,
         monitor_running: ws.monitor_running,
         paused_graph_revision: s.act.paused_graph_revision,

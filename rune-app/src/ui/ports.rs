@@ -93,6 +93,13 @@ fn end_port_process(s: &mut AppState, pid: u32, name: String) {
         .monitor_sample
         .as_ref()
         .and_then(|sample| sample.processes.iter().find(|p| p.pid == pid))
+        .or_else(|| {
+            s.local
+                .mon
+                .process_sample
+                .as_ref()
+                .and_then(|sample| sample.processes.iter().find(|p| p.pid == pid))
+        })
         .cloned()
     {
         s.ask_end_process(&proc_sample, false);

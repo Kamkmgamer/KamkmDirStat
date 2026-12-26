@@ -45,6 +45,9 @@ impl Processes {
         if detail.machine != machine {
             return;
         }
+        if sample.processes.is_empty() && !sample.processes_complete {
+            return;
+        }
         let Some(process) = sample
             .processes
             .iter()
@@ -109,10 +112,22 @@ pub fn observe(s: &mut AppState, which: MachineTab, sample: &MonitorSample) {
 
 pub fn select(s: &mut AppState, pid: u32) {
     let machine = s.machine_tab;
-    let sample = match machine {
-        MachineTab::Local => s.local.monitor_sample.clone(),
-        MachineTab::Remote => s.remote.monitor_sample.clone(),
+    let ws = match machine {
+        MachineTab::Local => &s.local,
+        MachineTab::Remote => &s.remote,
     };
+    let sample = ws
+        .monitor_sample
+        .as_ref()
+        .filter(|m| m.processes.iter().any(|p| p.pid == pid))
+        .or_else(|| {
+            ws.mon
+                .process_sample
+                .as_ref()
+                .filter(|_| ws.monitor_sample.as_ref().is_none_or(|m| !m.processes_complete))
+        })
+        .or(ws.monitor_sample.as_ref())
+        .cloned();
     if let Some(sample) = sample {
         s.processes.choose(machine, &sample, pid);
     }
