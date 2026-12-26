@@ -453,3 +453,43 @@ pub fn port(size: f32, color: Color) -> El {
         color,
     )
 }
+
+pub fn terminal(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.5 3h11a1.25 1.25 0 0 1 1.25 1.25v7.5A1.25 1.25 0 0 1 13.5 13h-11a1.25 1.25 0 0 1-1.25-1.25v-7.5A1.25 1.25 0 0 1 2.5 3Z M4.5 6.25 7 8.25 4.5 10.25 M8.5 10.25h3",
+        size,
+        color,
+    )
+}
+
+pub fn chev_down(size: f32, color: Color) -> El {
+    svg_stroke("m4 6 4 4 4-4", size, color)
+}
+
+pub fn down(size: f32, color: Color) -> El {
+    svg_stroke("M8 3v9.5M3.75 8.5 8 12.75l4.25-4.25", size, color)
+}
+
+pub fn maximize(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3 6V3.5A.5.5 0 0 1 3.5 3H6 M10 3h2.5a.5.5 0 0 1 .5.5V6 M13 10v2.5a.5.5 0 0 1-.5.5H10 M6 13H3.5a.5.5 0 0 1-.5-.5V10",
+        size,
+        color,
+    )
+}
+
+pub fn float_panel(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.25 3.25h9.5a1.25 1.25 0 0 1 1.25 1.25v7a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 11.5v-7a1.25 1.25 0 0 1 1.25-1.25Z M2 6h12",
+        size,
+        color,
+    )
+}
+
+pub fn dock_bottom(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.25 2.5h9.5a1.25 1.25 0 0 1 1.25 1.25v8.5a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 12.25v-8.5A1.25 1.25 0 0 1 3.25 2.5Z M2 9.25h12",
+        size,
+        color,
+    )
+}

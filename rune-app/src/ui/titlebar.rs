@@ -70,7 +70,7 @@ fn nav_tab(label: &str, tab: ViewTab, active: bool, shortcut: &str, icon: El, p:
 
 pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_panel: bool) -> El {
     let available = width - insets.leading - insets.trailing - if compact_panel { 258.0 } else { 0.0 };
-    let compact = available < if s.workflow.running { 762.0 } else { 722.0 };
+    let compact = available < if s.workflow.running { 794.0 } else { 754.0 };
     let mut tabs = row().gap(2.0).center_y();
     for (tab, label) in TABS {
         let active = s.active_tab == tab;
@@ -168,6 +168,15 @@ pub fn view(s: &AppState, p: Palette, insets: ChromeInsets, width: f32, compact_
                 .child(super::tool("Find a command", icons::search(16.0, p.text_muted), p)
                     .key("commands-open").help(super::commands::hint(s, "palette"))
                     .on_press_tx(super::commands::open))
+                .child(super::tool(
+                    "Toggle terminal",
+                    icons::terminal(15.5, if s.terminal.open { p.accent_text } else { p.text_muted }),
+                    p,
+                )
+                    .key("btn-terminal")
+                    .fill(if s.terminal.open { p.accent_surface } else { Color::TRANSPARENT })
+                    .help(super::commands::hint(s, "terminal"))
+                    .on_press_tx(super::terminal::toggle))
                 .child(theme_btn)
                 .child(side_btn),
         );

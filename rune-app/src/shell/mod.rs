@@ -35,13 +35,22 @@ pub const APP_MUTEX: &str = r"Local\KamkmDirStat.App";
 pub const SHOW_WINDOW_MESSAGE: &str = "KamkmDirStat.ShowWindow";
 /// The names of the mutex and the show-window message this process uses. Debug builds append
 /// `KAMKM_INSTANCE_SUFFIX` to both, so a test copy can run beside the installed app (Go or
-/// Rust) without touching it; normal release builds use the fixed names the installer knows.
+/// Rust) without touching it; normal release builds named `KamkmDirStat` use the fixed names
+/// the installer knows, while a differently named copy (e.g. `KamkmDirStat-Terminal.exe`)
+/// automatically gets its own instance scope so both can run side-by-side.
 pub fn instance_names() -> (String, String) {
-    let suffix = if cfg!(any(debug_assertions, feature = "profile-instance")) {
+    let mut suffix = if cfg!(any(debug_assertions, feature = "profile-instance")) {
         std::env::var("KAMKM_INSTANCE_SUFFIX").unwrap_or_default()
     } else {
         String::new()
     };
+    if suffix.is_empty()
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(stem) = exe.file_stem().and_then(|s| s.to_str())
+        && !stem.eq_ignore_ascii_case("kamkmdirstat")
+    {
+        suffix = format!(".{stem}");
+    }
     (format!("{APP_MUTEX}{suffix}"), format!("{SHOW_WINDOW_MESSAGE}{suffix}"))
 }
 
@@ -183,6 +192,7 @@ pub fn exit(s: &mut AppState, tx: &mut rune::Tx) {
 pub fn shutdown(s: &mut AppState) {
     s.shell.exiting = true;
     crate::ui::reload::save_on_exit(s);
+    s.terminal.shutdown();
     s.explorer.shutdown();
     s.drive_watch = None;
     #[cfg(windows)]

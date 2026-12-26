@@ -74,6 +74,18 @@ pub(crate) fn dialog_open(state: &AppState) -> bool {
     archive::dialog_open(state) || state.explorer.tools.dialog_open()
 }
 
+pub(crate) fn current_local_dir(state: &AppState) -> Option<PathBuf> {
+    let tab = state.explorer.local.items.get(state.explorer.local.active)?;
+    let path = tab.path.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+pub(crate) fn current_remote_dir(state: &AppState) -> Option<String> {
+    let tab = state.explorer.remote.items.get(state.explorer.remote.active)?;
+    let path = tab.path.trim();
+    (!path.is_empty()).then(|| path.to_string())
+}
+
 pub(crate) fn dialog_view(state: &AppState, palette: Palette) -> Option<El> {
     archive::dialog_view(state, palette).or_else(|| tools::dialog_view(state, palette))
 }
@@ -234,6 +246,18 @@ pub struct Explorer {
 }
 
 impl Explorer {
+    pub(crate) fn live_key(&self) -> (u64, u64, u64, usize, bool, bool, bool) {
+        (
+            self.revision,
+            self.generation,
+            self.preview_rev,
+            self.entries.len(),
+            self.loading,
+            self.sorting,
+            self.busy,
+        )
+    }
+
     pub(super) fn saved_folders(&self) -> SavedFolders {
         SavedFolders {
             tabs: self.local.clone(),

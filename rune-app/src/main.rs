@@ -220,6 +220,11 @@ fn build_app() -> App<AppState> {
                 demo_scene(state, ViewTab::Explorer);
                 ui::explorer::demo(state);
             }),
+            ("terminal", |state| {
+                demo_scene(state, ViewTab::Explorer);
+                ui::explorer::demo(state);
+                ui::terminal::demo(state);
+            }),
             ("activity", |s| demo_scene(s, ViewTab::Activity)),
             ("activity-fast", demo_fast_activity),
             #[cfg(feature = "profile-instance")]
@@ -416,7 +421,9 @@ fn build_app() -> App<AppState> {
         .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req))
         // Windows: closing the window hides it in the notification area; Exit there quits.
         .on_close_request(shell::on_close_request)
+        .on_focus(|s, focused, _| ui::terminal::on_main_focus(s, focused))
         .on_quit(|s, _| shell::shutdown(s))
+        .on_ime(ui::terminal::on_ime)
         .on_key_capture(|s, ev, tx| {
             if let Some(used) = ui::commands::capture(s, ev, tx) {
                 return used;
