@@ -22,9 +22,115 @@ use crate::ui::state::{AppState, MachineTab, MachineWorkspace, ProcSortCol, View
 use rune::TextEdit;
 use std::cell::{Ref, RefCell};
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Minimum interval between updates of the Activity Processes section, so rows
+/// stay readable and clickable even when Activity refreshes at 0.1 s.
+pub(super) const PROCESS_MIN_REFRESH_MS: u64 = 2_000;
+
+/// Accumulates per-process CPU readings between slower Processes table updates
+/// so fast sampling rates (e.g. 0.1 s) report the window average instead of
+/// single-tick quantization spikes.
+#[derive(Default)]
+struct ProcessWindow {
+    last_timestamp_ms: Option<i64>,
+    samples: usize,
+    total_weight: f64,
+    timed: Option<bool>,
+    cpu_weighted: HashMap<(u32, u64), f64>,
+    latest: Option<Arc<MonitorSample>>,
+}
+
+impl ProcessWindow {
+    fn clear_all(&mut self) {
+        self.last_timestamp_ms = None;
+        self.clear_window();
+    }
+
+    fn clear_window(&mut self) {
+        self.samples = 0;
+        self.total_weight = 0.0;
+        self.timed = None;
+        self.cpu_weighted.clear();
+        self.latest = None;
+    }
+
+    fn has_pending(&self) -> bool {
+        self.samples > 0
+    }
+
+    fn note_timestamp(&mut self, timestamp_ms: i64) {
+        if timestamp_ms > 0 {
+            self.last_timestamp_ms = Some(timestamp_ms);
+        }
+    }
+
+    fn push(&mut self, sample: &Arc<MonitorSample>) {
+        let ts = sample.timestamp_ms;
+        let dt = self.last_timestamp_ms.and_then(|prev| {
+            (prev > 0 && ts > prev && ts - prev <= 15_000).then_some((ts - prev) as f64)
+        });
+        if let Some(prev) = self.last_timestamp_ms
+            && prev > 0
+            && ts > 0
+            && (ts <= prev || ts - prev > 15_000)
+        {
+            self.clear_window();
+        }
+        let weight = match (self.timed, dt) {
+            (Some(false), Some(dt)) if self.samples == 1 => {
+                self.total_weight *= dt;
+                for sum in self.cpu_weighted.values_mut() {
+                    *sum *= dt;
+                }
+                self.timed = Some(true);
+                dt
+            }
+            (Some(true), None) => {
+                self.clear_window();
+                self.timed = Some(false);
+                1.0
+            }
+            (_, Some(dt)) => {
+                self.timed = Some(true);
+                dt
+            }
+            (_, None) => {
+                self.timed = Some(false);
+                1.0
+            }
+        };
+        self.samples += 1;
+        self.total_weight += weight;
+        for p in &sample.processes {
+            let cpu = if p.cpu_pct.is_finite() { (p.cpu_pct as f64).max(0.0) } else { 0.0 };
+            *self.cpu_weighted.entry((p.pid, p.start_time)).or_insert(0.0) += cpu * weight;
+        }
+        self.note_timestamp(ts);
+        self.latest = Some(Arc::clone(sample));
+    }
+
+    fn take_averaged(&mut self) -> Option<Arc<MonitorSample>> {
+        let latest = self.latest.take()?;
+        let result = if self.samples <= 1 || self.total_weight <= 0.0 {
+            latest
+        } else {
+            let mut averaged = (*latest).clone();
+            let denom = self.total_weight;
+            for p in &mut averaged.processes {
+                let sum = self.cpu_weighted.get(&(p.pid, p.start_time)).copied().unwrap_or(0.0);
+                let avg = (sum / denom).max(0.0);
+                p.cpu_pct = ((avg * 100.0).round() / 100.0) as f32;
+            }
+            Arc::new(averaged)
+        };
+        self.clear_window();
+        Some(result)
+    }
+}
 
 /// What the notice bar under the Activity header says, and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +162,12 @@ pub struct MonitorView {
     /// Changes whenever a displayed sample or chart is replaced, including demo samples.
     pub(super) display_revision: u64,
     pending_ring: Option<(crate::backend::monitor::MonitorHistoryRing, Arc<MonitorSample>)>,
+    /// Sample shown by the Activity Processes section, updated on a slower cadence
+    /// than fast Activity chart refreshes so rows stay readable and clickable.
+    pub(super) process_sample: Option<Arc<MonitorSample>>,
+    last_process_display: Option<std::time::Instant>,
+    pub(super) process_display_revision: u64,
+    process_window: ProcessWindow,
     pub reconnecting: bool,
     /// Actions sent and not yet answered: (id, label).
     pub pending: Vec<(i64, String)>,
@@ -68,6 +180,11 @@ impl MonitorView {
     pub fn notice(&mut self, text: impl Into<String>, kind: NoticeKind) {
         let text = text.into();
         self.notice = if text.is_empty() { None } else { Some(Notice { text, kind }) };
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_process_timer_for_test(&mut self, ago: Duration) {
+        self.last_process_display = Some(std::time::Instant::now() - ago);
     }
 }
 
@@ -286,7 +403,13 @@ pub fn history_hook(store: &HistoryStore) -> SampleHook {
     Arc::new(move |machine: &str, sample: &MonitorSample| {
         let now = std::time::Instant::now();
         let mut next = due.lock().unwrap();
+        // Fast high-rate ticks may omit the full process list between 1-second scans; wait up to
+        // 500 ms past the 1 s mark for a sample that carries processes so history keeps full data.
+        let has_procs = sample.processes_complete || !sample.processes.is_empty();
         if next.is_some_and(|at| now + Duration::from_millis(35) < at) {
+            return;
+        }
+        if !has_procs && next.is_some_and(|at| now < at + Duration::from_millis(500)) {
             return;
         }
         let base = next
@@ -356,6 +479,10 @@ impl AppState {
             mon.last_display = None;
             mon.display_revision = mon.display_revision.wrapping_add(1);
             mon.pending_ring = None;
+            mon.process_sample = None;
+            mon.last_process_display = None;
+            mon.process_display_revision = mon.process_display_revision.wrapping_add(1);
+            mon.process_window.clear_all();
             mon.reconnecting = false;
             mon.pending.clear();
             mon.notice = None;
@@ -479,7 +606,15 @@ impl AppState {
         ws.monitor_ring = ring;
         ws.monitor_sample = Some(sample);
         ws.mon.display_revision = ws.mon.display_revision.wrapping_add(1);
-        ws.mon.last_display = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        ws.mon.last_display = Some(now);
+        if interval >= Duration::from_millis(PROCESS_MIN_REFRESH_MS)
+            && let Some(averaged) = ws.mon.process_window.take_averaged()
+        {
+            ws.mon.process_sample = Some(averaged);
+            ws.mon.process_display_revision = ws.mon.process_display_revision.wrapping_add(1);
+            ws.mon.last_process_display = Some(now);
+        }
         if interval > Duration::from_secs(1) {
             tx.wake_after(interval);
         }
@@ -489,13 +624,25 @@ impl AppState {
     fn poll_monitor_for_view(&mut self, which: MachineTab, token: u64) -> bool {
         let running = self.ws(which).monitor_running;
         let before = &self.ws(which).mon;
-        let previous = (before.last_display, before.pending.len(), before.reconnecting, before.hello.is_some());
+        let previous = (
+            before.display_revision,
+            before.process_display_revision,
+            before.pending.len(),
+            before.reconnecting,
+            before.hello.is_some(),
+        );
         let previous_machine = self.history_machine.clone();
         self.poll_monitor(which, token);
         let history_changed = self.history_sample(which);
         let after = &self.ws(which).mon;
         (!self.appearance_open && !self.shell.hidden && self.active_tab == ViewTab::Activity && self.machine_tab == which &&
-            previous != (after.last_display, after.pending.len(), after.reconnecting, after.hello.is_some()))
+            previous != (
+                after.display_revision,
+                after.process_display_revision,
+                after.pending.len(),
+                after.reconnecting,
+                after.hello.is_some(),
+            ))
             || running != self.ws(which).monitor_running
             || history_changed || previous_machine != self.history_machine
     }
@@ -545,13 +692,18 @@ impl AppState {
             if st.hello.is_some() && mon.hello.is_none() {
                 mon.hello = st.hello.clone();
             }
+            let mut action_ok = false;
             for r in &st.results {
                 let Some(id) = r.id else { continue };
                 if let Some(i) = mon.pending.iter().position(|(p, _)| *p == id) {
                     mon.pending.remove(i);
                     mon.notice(r.message.clone(), if r.ok { NoticeKind::Ok } else { NoticeKind::Error });
+                    action_ok |= r.ok;
                     completed_actions.push((r.ok, r.message.clone()));
                 }
+            }
+            if action_ok {
+                mon.last_process_display = None;
             }
             if st.reconnecting && !mon.reconnecting {
                 mon.reconnecting = true;
@@ -564,11 +716,12 @@ impl AppState {
                 && st.seq != mon.last_seq
             {
                 mon.last_seq = st.seq;
-                // Keep the process snapshot and the corresponding chart in sync.
-                if refresh <= 1000 || !st.running || mon.last_display.is_none_or(|last| {
+                let now = std::time::Instant::now();
+                let activity_due = refresh <= 1000 || !st.running || mon.last_display.is_none_or(|last| {
                     last.elapsed() >= Duration::from_millis(refresh.saturating_sub(40))
-                }) {
-                    mon.last_display = Some(std::time::Instant::now());
+                });
+                if activity_due {
+                    mon.last_display = Some(now);
                     if let Some((pending, _)) = mon.pending_ring.take() {
                         ws.monitor_ring = pending;
                     }
@@ -579,6 +732,43 @@ impl AppState {
                     let (pending, latest) = mon.pending_ring.get_or_insert_with(|| (ws.monitor_ring.clone(), sample.clone()));
                     *latest = sample.clone();
                     push_ring_with_smoothing(pending, sample, smoothing);
+                }
+
+                // Keep the Processes table updating slowly even at fast Activity rates so rows
+                // stay readable and clickable, averaging CPU use across the buffered samples.
+                // Fast local ticks may omit the process list between 1 s scans; skip them here.
+                let has_procs = sample.processes_complete || !sample.processes.is_empty();
+                let proc_due = !st.running
+                    || mon.process_sample.is_none()
+                    || mon.last_process_display.is_none()
+                    || if refresh >= PROCESS_MIN_REFRESH_MS {
+                        activity_due
+                    } else {
+                        mon.last_process_display.is_some_and(|last| {
+                            last.elapsed() >= Duration::from_millis(PROCESS_MIN_REFRESH_MS.saturating_sub(40))
+                        })
+                    };
+                if has_procs {
+                    if proc_due {
+                        let next = if mon.process_window.has_pending() {
+                            mon.process_window.push(sample);
+                            mon.process_window.take_averaged().unwrap_or_else(|| sample.clone())
+                        } else {
+                            mon.process_window.note_timestamp(sample.timestamp_ms);
+                            sample.clone()
+                        };
+                        mon.process_sample = Some(next);
+                        mon.last_process_display = Some(now);
+                        mon.process_display_revision = mon.process_display_revision.wrapping_add(1);
+                    } else {
+                        mon.process_window.push(sample);
+                    }
+                } else if proc_due && mon.process_window.has_pending() {
+                    if let Some(next) = mon.process_window.take_averaged() {
+                        mon.process_sample = Some(next);
+                        mon.last_process_display = Some(now);
+                        mon.process_display_revision = mon.process_display_revision.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -743,6 +933,10 @@ impl AppState {
         push_ring(&mut ws.monitor_ring, &sample);
         ws.monitor_sample = Some(Arc::new(sample));
         ws.mon.display_revision = ws.mon.display_revision.wrapping_add(1);
+        ws.mon.process_sample = None;
+        ws.mon.last_process_display = None;
+        ws.mon.process_display_revision = ws.mon.process_display_revision.wrapping_add(1);
+        ws.mon.process_window.clear_all();
         ws.monitor_running = true;
         ws.mon.hello = Some(hello);
         ws.mon.who = who.to_string();
@@ -1016,5 +1210,160 @@ mod tests {
             s.local.mon.notice.as_ref().unwrap().text,
             "Monitoring stopped before the server confirmed the last action."
         );
+    }
+
+    #[test]
+    fn fast_activity_refresh_throttles_processes_and_averages_cpu() {
+        let mut s = AppState::default();
+        s.active_tab = ViewTab::Activity;
+        s.local.monitor_running = true;
+        s.settings.activity_refresh_ms = 100;
+
+        let make = |t: i64, p1_cpu: f32, p2_cpu: f32, p2_mem: u64, include_p3: bool| {
+            let mut processes = vec![
+                proc(1, "spiky", "you", p1_cpu, 100),
+                proc(2, "steady", "you", p2_cpu, p2_mem),
+            ];
+            if include_p3 {
+                processes.push(proc(3, "exited", "you", 15.0, 50));
+            }
+            Arc::new(MonitorSample { timestamp_ms: t, cpu_pct: p1_cpu, processes, ..Default::default() })
+        };
+
+        // First sample shows immediately in both Activity and Processes.
+        s.apply_monitor_status(MachineTab::Local, MonitorStatus {
+            running: true, seq: 1, sample: Some(make(1_000, 10.0, 20.0, 200, true)), ..Default::default()
+        });
+        assert_eq!(s.local.mon.display_revision, 1);
+        assert_eq!(s.local.mon.process_display_revision, 1);
+        let initial_ptr = Arc::as_ptr(s.local.mon.process_sample.as_ref().unwrap());
+
+        // 19 rapid 0.1 s samples: Activity advances every tick, Processes stays steady.
+        for i in 1..20u64 {
+            let p1_cpu = if i == 5 { 100.0 } else { 0.0 };
+            s.apply_monitor_status(MachineTab::Local, MonitorStatus {
+                running: true,
+                seq: 1 + i,
+                sample: Some(make(1_000 + i as i64 * 100, p1_cpu, 20.0, 200 + i * 10, true)),
+                ..Default::default()
+            });
+            assert_eq!(s.local.mon.display_revision, 1 + i);
+            assert_eq!(s.local.mon.process_display_revision, 1);
+            assert_eq!(Arc::as_ptr(s.local.mon.process_sample.as_ref().unwrap()), initial_ptr);
+        }
+
+        // Once the minimum process interval elapses, the 20th tick publishes the
+        // 2-second averaged CPU and latest process list / memory.
+        s.local.mon.last_process_display =
+            Some(std::time::Instant::now() - Duration::from_millis(PROCESS_MIN_REFRESH_MS));
+        s.apply_monitor_status(MachineTab::Local, MonitorStatus {
+            running: true,
+            seq: 21,
+            sample: Some(make(3_000, 0.0, 20.0, 999, false)),
+            ..Default::default()
+        });
+        assert_eq!(s.local.mon.display_revision, 21);
+        assert_eq!(s.local.mon.process_display_revision, 2);
+        let shown = s.local.mon.process_sample.as_ref().unwrap();
+        assert_eq!(shown.processes.len(), 2, "exited process disappears from the refreshed list");
+        let spiky = shown.processes.iter().find(|p| p.pid == 1).unwrap();
+        let steady = shown.processes.iter().find(|p| p.pid == 2).unwrap();
+        assert!((spiky.cpu_pct - 5.0).abs() < 0.02, "100% for 1 of 20 ticks averages to 5%, got {}", spiky.cpu_pct);
+        assert!((steady.cpu_pct - 20.0).abs() < 0.02, "steady 20% stays 20%, got {}", steady.cpu_pct);
+        assert_eq!(steady.mem_bytes, 999, "memory uses the latest reading");
+    }
+
+    #[test]
+    fn slow_activity_refresh_keeps_processes_in_lockstep_including_poll_activity() {
+        let mut s = AppState::default();
+        s.active_tab = ViewTab::Activity;
+        s.local.monitor_running = true;
+        s.settings.activity_refresh_ms = 2_500;
+
+        let update = |seq: u64, cpu: f32| MonitorStatus {
+            running: true,
+            seq,
+            sample: Some(Arc::new(MonitorSample {
+                timestamp_ms: seq as i64 * 1_000,
+                processes: vec![proc(1, "worker", "you", cpu, 500)],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+
+        s.apply_monitor_status(MachineTab::Local, update(1, 5.0));
+        s.apply_monitor_status(MachineTab::Local, update(2, 10.0));
+        s.apply_monitor_status(MachineTab::Local, update(3, 30.0));
+        assert_eq!(s.local.mon.display_revision, 1);
+        assert_eq!(s.local.mon.process_display_revision, 1);
+
+        let mut tx = rune::Tx::default();
+        s.local.mon.last_display = Some(std::time::Instant::now() - Duration::from_millis(2_500));
+        assert!(s.poll_activity(&mut tx));
+        assert_eq!(s.local.mon.display_revision, 2);
+        assert_eq!(s.local.mon.process_display_revision, 2);
+        let worker = &s.local.mon.process_sample.as_ref().unwrap().processes[0];
+        assert!((worker.cpu_pct - 20.0).abs() < 0.02, "expected 20%, got {}", worker.cpu_pct);
+    }
+
+    #[test]
+    fn completed_action_refreshes_processes_on_next_sample() {
+        let mut s = AppState::default();
+        s.local.monitor_running = true;
+        s.settings.activity_refresh_ms = 100;
+        s.apply_monitor_status(MachineTab::Local, MonitorStatus {
+            running: true,
+            seq: 1,
+            sample: Some(Arc::new(sample())),
+            ..Default::default()
+        });
+        assert_eq!(s.local.mon.process_display_revision, 1);
+
+        s.local.mon.pending.push((7, "Ending beta…".into()));
+        s.apply_monitor_status(MachineTab::Local, MonitorStatus {
+            running: true,
+            seq: 1,
+            sample: Some(Arc::new(sample())),
+            results: vec![ActionResult { id: Some(7), ok: true, message: "Ended beta.".into() }],
+            ..Default::default()
+        });
+        s.apply_monitor_status(MachineTab::Local, MonitorStatus {
+            running: true,
+            seq: 2,
+            sample: Some(Arc::new(MonitorSample {
+                timestamp_ms: 1_100,
+                processes: vec![proc(2, "Alpha", "alice", 5.0, 300)],
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        assert_eq!(s.local.mon.process_display_revision, 2);
+        assert_eq!(s.local.mon.process_sample.as_ref().unwrap().processes.len(), 1);
+    }
+
+    #[test]
+    fn process_window_handles_untimed_and_gap_samples() {
+        let mut w = ProcessWindow::default();
+        let untimed = |cpu: f32| Arc::new(MonitorSample {
+            processes: vec![proc(1, "a", "u", cpu, 1)],
+            ..Default::default()
+        });
+        w.push(&untimed(10.0));
+        w.push(&untimed(30.0));
+        let avg = w.take_averaged().unwrap();
+        assert!((avg.processes[0].cpu_pct - 20.0).abs() < 0.02);
+
+        let timed = |t: i64, cpu: f32| Arc::new(MonitorSample {
+            timestamp_ms: t,
+            processes: vec![proc(1, "a", "u", cpu, 1)],
+            ..Default::default()
+        });
+        w.clear_all();
+        w.note_timestamp(1_000);
+        w.push(&timed(2_000, 100.0));
+        // A >15s gap discards stale earlier samples from before the gap.
+        w.push(&timed(30_000, 12.0));
+        let after_gap = w.take_averaged().unwrap();
+        assert!((after_gap.processes[0].cpu_pct - 12.0).abs() < 0.02);
     }
 }

@@ -11,6 +11,7 @@ use super::monitor::{
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
@@ -322,7 +323,7 @@ fn read_memory_lists() -> Option<MemoryLists> {
 
 /// Memory as Task Manager reports it: cached is the standby list, free is the free and
 /// zeroed lists, and dirty is the modified list waiting to be written.
-fn read_memory(s: &mut MonitorSample) {
+fn read_memory(s: &mut MonitorSample, elevated: bool) {
     use windows::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut status = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
@@ -346,7 +347,7 @@ fn read_memory(s: &mut MonitorSample) {
     s.swap_used = (status.ullTotalPageFile.saturating_sub(status.ullAvailPageFile))
         .saturating_sub(s.mem_used)
         .min(s.swap_total);
-    if let Some(lists) = read_memory_lists() {
+    if elevated && let Some(lists) = read_memory_lists() {
         let standby: usize = lists.by_priority.iter().sum();
         s.mem_cached = standby as u64 * page;
         s.mem_free = (lists.free + lists.zero) as u64 * page;
@@ -460,6 +461,15 @@ struct Owner {
 // ---- The sampler ----
 
 const NET_ADAPTER_REFRESH: Duration = Duration::from_secs(8);
+/// Minimum interval between full `NtQuerySystemInformation(SystemProcessInformation)` scans
+/// during high-rate periodic sampling (e.g. 0.1 s). History records at 1 s and the Processes
+/// UI refreshes at 2 s, so scanning 280+ processes 10x/s burns ~6 ms/tick for no benefit.
+const PROCESS_SAMPLE_INTERVAL: Duration = Duration::from_millis(950);
+/// Minimum interval between `GetIfEntry2Ex` network queries during high-rate periodic sampling.
+const NET_SAMPLE_INTERVAL: Duration = Duration::from_millis(240);
+/// Minimum interval between full scans of all GPU engine nodes (between full scans, only
+/// recently active nodes are queried).
+const GPU_FULL_NODE_SCAN_INTERVAL: Duration = Duration::from_millis(950);
 
 /// Samples this PC.
 pub struct WindowsSampler {
@@ -470,6 +480,12 @@ pub struct WindowsSampler {
     system: String,
     cpu_model: String,
     last: Option<Instant>,
+    periodic_samples: u64,
+    last_procs_at: Option<Instant>,
+    last_proc_count: usize,
+    force_procs: Arc<AtomicBool>,
+    last_net_at: Option<Instant>,
+    last_interfaces: Vec<NetIfaceSample>,
     cores: Vec<ProcessorTimes>,
     cores_buf: Vec<ProcessorTimes>,
     proc_times: HashMap<(u32, i64), i64>,
@@ -508,6 +524,12 @@ impl WindowsSampler {
             system: windows_version(),
             cpu_model: cpu_model(),
             last: None,
+            periodic_samples: 0,
+            last_procs_at: None,
+            last_proc_count: 0,
+            force_procs: Arc::new(AtomicBool::new(false)),
+            last_net_at: None,
+            last_interfaces: Vec::new(),
             cores: Vec::new(),
             cores_buf: Vec::new(),
             proc_times: HashMap::new(),
@@ -702,9 +724,19 @@ impl WindowsSampler {
     }
 
     pub fn sample(&mut self) -> MonitorSample {
+        self.sample_inner(true)
+    }
+
+    pub fn sample_periodic(&mut self) -> MonitorSample {
+        self.periodic_samples = self.periodic_samples.saturating_add(1);
+        // Always collect a full sample on the very first periodic tick so the UI has
+        // processes, GPU, and network populated immediately upon opening.
+        self.sample_inner(self.periodic_samples <= 1)
+    }
+
+    fn sample_inner(&mut self, full: bool) -> MonitorSample {
         let now = Instant::now();
         let first = self.last.is_none();
-        let elapsed = self.last.map(|l| now.duration_since(l).as_secs_f64()).unwrap_or(0.0);
         self.last = Some(now);
 
         // CPU. Kernel time includes idle time.
@@ -733,19 +765,43 @@ impl WindowsSampler {
             cpu_pct: if total == 0 { 0.0 } else { round1(100.0 - percent(d_idle, total)) as f32 },
             cpu_user_pct: round1(percent(d_user, total)) as f32,
             cpu_kernel_pct: round1(percent(d_kernel - d_idle, total)) as f32,
-            processes_complete: true,
+            processes_complete: false,
             ..Default::default()
         };
         let core_count = core_use.len().max(1);
         s.per_core = core_use;
-        read_memory(&mut s);
-        s.processes = self.processes(elapsed, core_count, s.mem_total);
-        s.total_process_count = s.processes.len();
+        read_memory(&mut s, self.elevated);
+
+        let proc_due = full
+            || self.force_procs.swap(false, Ordering::AcqRel)
+            || self.last_procs_at.is_none_or(|t| now.saturating_duration_since(t) >= PROCESS_SAMPLE_INTERVAL);
+        if proc_due {
+            let proc_elapsed = self.last_procs_at.map(|t| now.saturating_duration_since(t).as_secs_f64()).unwrap_or(0.0);
+            s.processes = self.processes(proc_elapsed, core_count, s.mem_total);
+            s.total_process_count = s.processes.len();
+            s.processes_complete = true;
+            self.last_proc_count = s.total_process_count;
+            self.last_procs_at = Some(now);
+        } else {
+            s.total_process_count = self.last_proc_count;
+        }
+
         s.uptime_secs = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 1000;
-        let (gpus, note) = self.gpu.sample();
+        let (gpus, note) = self.gpu.sample_inner(full);
         s.gpus = gpus;
         s.gpu_note = note;
-        s.interfaces = self.read_network(elapsed);
+
+        let net_due = full
+            || self.last_net_at.is_none_or(|t| now.saturating_duration_since(t) >= NET_SAMPLE_INTERVAL);
+        if net_due {
+            let net_elapsed = self.last_net_at.map(|t| now.saturating_duration_since(t).as_secs_f64()).unwrap_or(0.0);
+            let interfaces = self.read_network(net_elapsed);
+            self.last_interfaces = interfaces.clone();
+            self.last_net_at = Some(now);
+            s.interfaces = interfaces;
+        } else {
+            s.interfaces = self.last_interfaces.clone();
+        }
         sum_network(&mut s);
         s
     }
@@ -758,9 +814,19 @@ impl NativeSampler for WindowsSampler {
     fn sample(&mut self) -> MonitorSample {
         WindowsSampler::sample(self)
     }
+    fn sample_periodic(&mut self) -> MonitorSample {
+        WindowsSampler::sample_periodic(self)
+    }
     fn handler(&self) -> ActionHandler {
         let elevated = self.elevated;
-        Box::new(move |a: &MonitorAction| handle(a, elevated))
+        let force_procs = self.force_procs.clone();
+        Box::new(move |a: &MonitorAction| {
+            let res = handle(a, elevated);
+            if res.is_ok() {
+                force_procs.store(true, Ordering::Release);
+            }
+            res
+        })
     }
 }
 
@@ -953,6 +1019,9 @@ struct GpuSampler {
     stop: super::monitor::CancelToken,
     /// When the last sample was taken, and each adapter's engine running times then.
     last: Option<(Instant, Vec<Vec<i64>>)>,
+    /// Nodes that have shown activity since the last full scan, queried on fast ticks.
+    active_nodes: Vec<Vec<u32>>,
+    last_full_scan: Option<Instant>,
 }
 
 impl GpuSampler {
@@ -965,11 +1034,14 @@ impl GpuSampler {
                 (a.engines, a.segments) = (info.NodeCount, info.NbSegments);
             }
         }
+        let active_nodes = vec![Vec::new(); adapters.len()];
         let g = GpuSampler {
             adapters,
             state: Arc::new(Mutex::new(GpuState::default())),
             stop: super::monitor::CancelToken::new(),
             last: None,
+            active_nodes,
+            last_full_scan: None,
         };
         if g.adapters.iter().any(|a| a.vendor == "NVIDIA") {
             let (state, stop) = (g.state.clone(), g.stop.clone());
@@ -981,11 +1053,68 @@ impl GpuSampler {
     /// Each adapter's use, memory, temperature and power. Use needs two samples, so the first
     /// sample reports memory alone.
     fn sample(&mut self) -> (Vec<GpuSample>, String) {
+        self.sample_inner(true)
+    }
+
+    fn sample_inner(&mut self, full: bool) -> (Vec<GpuSample>, String) {
         if self.adapters.is_empty() {
             return (Vec::new(), "No GPU found.".into());
         }
         let now = Instant::now();
-        let times: Vec<Vec<i64>> = self.adapters.iter().map(engine_times).collect();
+        let full_scan = full
+            || self.last.is_none()
+            || self.last_full_scan.is_none_or(|t| now.saturating_duration_since(t) >= GPU_FULL_NODE_SCAN_INTERVAL);
+        let times: Vec<Vec<i64>> = self
+            .adapters
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                if full_scan {
+                    engine_times(a)
+                } else if let Some((_, prev_all)) = &self.last
+                    && let Some(prev) = prev_all.get(i)
+                    && prev.len() == a.engines as usize
+                {
+                    let mut next = prev.clone();
+                    let nodes = &self.active_nodes[i];
+                    if nodes.is_empty() {
+                        if a.engines > 0 {
+                            if let Some(t) = engine_node_time(a, 0) {
+                                next[0] = t;
+                            }
+                        }
+                    } else {
+                        for &id in nodes {
+                            if let Some(t) = engine_node_time(a, id) {
+                                next[id as usize] = t;
+                            }
+                        }
+                    }
+                    next
+                } else {
+                    engine_times(a)
+                }
+            })
+            .collect();
+        if full_scan {
+            if let Some((_, prev_all)) = &self.last {
+                for (i, (cur, prev)) in times.iter().zip(prev_all.iter()).enumerate() {
+                    if cur.len() == prev.len() {
+                        let active = &mut self.active_nodes[i];
+                        active.clear();
+                        for (id, (&c, &p)) in cur.iter().zip(prev.iter()).enumerate() {
+                            if c > p {
+                                active.push(id as u32);
+                            }
+                        }
+                        if active.is_empty() && !cur.is_empty() {
+                            active.push(0);
+                        }
+                    }
+                }
+            }
+            self.last_full_scan = Some(now);
+        }
         let mut gpus = Vec::with_capacity(self.adapters.len());
         for (i, a) in self.adapters.iter().enumerate() {
             let util = self
@@ -1053,17 +1182,22 @@ fn kernel_statistics(
     (unsafe { D3DKMTQueryStatistics(&q) }.0 >= 0).then_some(q.QueryResult)
 }
 
+fn engine_node_time(a: &GpuAdapter, id: u32) -> Option<i64> {
+    use windows::Wdk::Graphics::Direct3D::{D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_QUERY_NODE};
+    let pick = |q: &mut windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS| {
+        q.Anonymous.QueryNode = D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: id };
+    };
+    let r = kernel_statistics(a.luid, D3DKMT_QUERYSTATISTICS_NODE, pick)?;
+    Some(unsafe { r.NodeInformation.GlobalInformation.RunningTime })
+}
+
 /// How long each of the adapter's engines has run since the system started, in 100 ns units;
 /// empty when the kernel doesn't say.
 fn engine_times(a: &GpuAdapter) -> Vec<i64> {
-    use windows::Wdk::Graphics::Direct3D::{D3DKMT_QUERYSTATISTICS_NODE, D3DKMT_QUERYSTATISTICS_QUERY_NODE};
     let mut times = Vec::with_capacity(a.engines as usize);
     for id in 0..a.engines {
-        let pick = |q: &mut windows::Wdk::Graphics::Direct3D::D3DKMT_QUERYSTATISTICS| {
-            q.Anonymous.QueryNode = D3DKMT_QUERYSTATISTICS_QUERY_NODE { NodeId: id };
-        };
-        let Some(r) = kernel_statistics(a.luid, D3DKMT_QUERYSTATISTICS_NODE, pick) else { return Vec::new() };
-        times.push(unsafe { r.NodeInformation.GlobalInformation.RunningTime });
+        let Some(t) = engine_node_time(a, id) else { return Vec::new() };
+        times.push(t);
     }
     times
 }
@@ -1495,5 +1629,100 @@ mod tests {
         let sample = s.sample();
         assert!(sample.processes.iter().any(|p| p.own));
         assert!(sample.processes.iter().filter(|p| !p.user.is_empty()).all(|p| !p.user.starts_with("S-1-5-21")));
+    }
+
+    #[test]
+    #[ignore = "profiles local WindowsSampler sub-step costs"]
+    fn profile_windows_sampler_breakdown() {
+        let mut sampler = WindowsSampler::new();
+        // Warmup sample so owner cache, buffers, and GPU previous timestamps are populated.
+        let _ = sampler.sample();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = sampler.sample();
+
+        let iters = 30usize;
+        let (mut t_cpu, mut t_mem, mut t_nt_proc, mut t_proc_rest, mut t_gpu_node, mut t_gpu_mem, mut t_net) =
+            (0.0f64, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut proc_count = 0usize;
+        let mut proc_buf_bytes = 0usize;
+        let mut adapter_info = Vec::new();
+        for a in &sampler.gpu.adapters {
+            adapter_info.push((a.name.clone(), a.engines, a.segments));
+        }
+
+        for _ in 0..iters {
+            let t0 = Instant::now();
+            read_processor_times_into(&mut sampler.cores_buf);
+            t_cpu += t0.elapsed().as_secs_f64() * 1e6;
+
+            let mut s = MonitorSample::default();
+            let t1 = Instant::now();
+            read_memory(&mut s, sampler.elevated);
+            t_mem += t1.elapsed().as_secs_f64() * 1e6;
+
+            let t2 = Instant::now();
+            let mut size = 0u32;
+            if sampler.proc_buf.is_empty() {
+                sampler.proc_buf.resize((1 << 20) / 8, 0);
+            }
+            let bytes = (sampler.proc_buf.len() * 8) as u32;
+            let _ = nt_query(SYSTEM_PROCESS_INFORMATION, sampler.proc_buf.as_mut_ptr() as *mut c_void, bytes, &mut size);
+            proc_buf_bytes = size as usize;
+            t_nt_proc += t2.elapsed().as_secs_f64() * 1e6;
+
+            let t3 = Instant::now();
+            let procs = sampler.processes(0.1, sampler.cores_buf.len().max(1), s.mem_total);
+            proc_count = procs.len();
+            t_proc_rest += t3.elapsed().as_secs_f64() * 1e6;
+
+            let t4 = Instant::now();
+            let _times: Vec<Vec<i64>> = sampler.gpu.adapters.iter().map(engine_times).collect();
+            t_gpu_node += t4.elapsed().as_secs_f64() * 1e6;
+
+            let t5 = Instant::now();
+            for a in &sampler.gpu.adapters {
+                let _ = memory_use(a);
+            }
+            t_gpu_mem += t5.elapsed().as_secs_f64() * 1e6;
+
+            let t6 = Instant::now();
+            let _ = sampler.read_network(0.1);
+            t_net += t6.elapsed().as_secs_f64() * 1e6;
+        }
+        let n = iters as f64;
+        // Note: t_proc_rest includes its own NtQuerySystemInformation call inside processes().
+        let full_t0 = Instant::now();
+        for _ in 0..iters {
+            let _ = sampler.sample();
+        }
+        let full_us = full_t0.elapsed().as_secs_f64() * 1e6 / n;
+
+        // Also benchmark realistic 10 Hz periodic sampling over 20 ticks (2 seconds).
+        let mut periodic = WindowsSampler::new();
+        let _ = periodic.sample();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = periodic.sample_periodic();
+        let mut periodic_sum_us = 0.0f64;
+        let periodic_iters = 20usize;
+        for _ in 0..periodic_iters {
+            std::thread::sleep(Duration::from_millis(100));
+            let tp = Instant::now();
+            let _ = periodic.sample_periodic();
+            periodic_sum_us += tp.elapsed().as_secs_f64() * 1e6;
+        }
+        let periodic_us = periodic_sum_us / periodic_iters as f64;
+
+        eprintln!("=== WindowsSampler breakdown (avg over {iters} iters) ===");
+        eprintln!("adapters: {adapter_info:?}");
+        eprintln!("procs: {proc_count}, NtQuery proc buf bytes: {proc_buf_bytes}");
+        eprintln!("  cpu_times:      {:8.1} us", t_cpu / n);
+        eprintln!("  memory:         {:8.1} us", t_mem / n);
+        eprintln!("  nt_proc_only:   {:8.1} us", t_nt_proc / n);
+        eprintln!("  processes_full: {:8.1} us", t_proc_rest / n);
+        eprintln!("  gpu_nodes:      {:8.1} us", t_gpu_node / n);
+        eprintln!("  gpu_segments:   {:8.1} us", t_gpu_mem / n);
+        eprintln!("  network:        {:8.1} us", t_net / n);
+        eprintln!("  FULL sample():  {:8.1} us ({:.2} ms -> {:.3}% of 8 cores at 10 Hz)", full_us, full_us / 1000.0, (full_us / 1000.0) * 10.0 / 80.0);
+        eprintln!("  10Hz periodic:  {:8.1} us ({:.2} ms -> {:.3}% of 8 cores at 10 Hz)", periodic_us, periodic_us / 1000.0, (periodic_us / 1000.0) * 10.0 / 80.0);
     }
 }
