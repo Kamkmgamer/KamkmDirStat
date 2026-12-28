@@ -391,3 +391,29 @@ fn folder_ids_follow_node_order() {
     let ids = scan_folder_ids(&t);
     assert_eq!((ids[big], ids[photos]), (1, u32::MAX));
 }
+
+#[test]
+fn directory_own_size_is_not_counted_as_map_other() {
+    // On Unix filesystems, directories carry their own block size (e.g. 4096 bytes),
+    // so folder.size == own_size + sum(children). MapNode.o must only sum skipped children.
+    let cache = TempDir::new();
+    let mut t = ScanTree::new_root("/srv".into(), "/srv".into(), false);
+    let sub = add(&mut t, 0, "big", 4096, true);
+    let nested = add(&mut t, sub, "nested", 4096, true);
+    add(&mut t, nested, "more.bin", 73_728, false);
+    add(&mut t, sub, "large.bin", 503_808, false);
+    add(&mut t, 0, "small.txt", 4096, false);
+    t.finalize();
+
+    let mem_views = all_views(&t);
+    let store = TreeStore::from_tree_in(&t, &cache.0).unwrap();
+    for (id, mem) in mem_views.iter().enumerate() {
+        let disk = store.view(id).unwrap();
+        assert_eq!(&disk, mem, "disk view {id} differs from mem view");
+        let map = mem.map.as_ref().unwrap();
+        assert_eq!(map.o, 0, "view {id} root map.o should be 0 when all children fit");
+        for child in &map.c {
+            assert_eq!(child.o, 0, "view {id} child {} map.o should be 0", child.n);
+        }
+    }
+}

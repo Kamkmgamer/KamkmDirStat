@@ -735,23 +735,33 @@ impl dirview::Source for MemSource<'_> {
         limit: usize,
     ) -> Result<(Vec<usize>, i64), String> {
         let mut kept: Vec<usize>;
+        let mut other = 0i64;
         if !self.t.has_deleted()
             && let Some(slice) = self.t.children_slice(n)
         {
             kept = Vec::with_capacity(slice.len().min(limit));
             for &c_u32 in slice {
                 let c = c_u32 as usize;
-                if clamp_size(self.t.size(c)) < threshold || kept.len() >= limit {
-                    break;
+                let s = clamp_size(self.t.size(c));
+                if s < threshold || kept.len() >= limit {
+                    other += s;
+                } else {
+                    kept.push(c);
                 }
-                kept.push(c);
             }
         } else {
-            kept = self
-                .t
-                .children(n)
-                .filter(|&c| !self.t.deleted(c) && clamp_size(self.t.size(c)) >= threshold)
-                .collect();
+            kept = Vec::new();
+            for c in self.t.children(n) {
+                if self.t.deleted(c) {
+                    continue;
+                }
+                let s = clamp_size(self.t.size(c));
+                if s < threshold {
+                    other += s;
+                } else {
+                    kept.push(c);
+                }
+            }
             let already_sorted = kept.windows(2).all(|w| {
                 let (sa, sb) = (self.t.size(w[0]), self.t.size(w[1]));
                 sa > sb || (sa == sb && self.t.name(w[0]) <= self.t.name(w[1]))
@@ -764,10 +774,13 @@ impl dirview::Source for MemSource<'_> {
                         .then_with(|| self.t.name(a).cmp(self.t.name(b)))
                 });
             }
-            kept.truncate(limit);
+            if kept.len() > limit {
+                for &c in &kept[limit..] {
+                    other += clamp_size(self.t.size(c));
+                }
+                kept.truncate(limit);
+            }
         }
-        let kept_sum: i64 = kept.iter().map(|&c| clamp_size(self.t.size(c))).sum();
-        let other = (clamp_size(self.t.size(n)) - kept_sum).max(0);
         Ok((kept, other))
     }
 }

@@ -354,7 +354,12 @@ impl DiskTree {
                     }
                     &scratch_kids
                 };
+                let children_sum: i64 = kids_slice
+                    .iter()
+                    .map(|&c| clamp_size(tree.size(c as usize)))
+                    .sum();
                 put_uvarint(&mut buf, kids_slice.len() as u64);
+                put_varint(&mut buf, children_sum);
                 for &c_u32 in kids_slice {
                     let c = c_u32 as usize;
                     put_entry(
@@ -428,6 +433,7 @@ impl DiskTree {
         let mut dd = DiskDir { entry, parent, kids: Vec::new() };
         if with_kids {
             let count = r.uvarint()?;
+            let _children_sum = r.varint()?;
             if count > r.b.len() as u64 {
                 return Err(CACHE_DAMAGED.into());
             }
@@ -456,6 +462,7 @@ impl DiskTree {
         let _parent = r.uvarint()?;
         r.skip_entry()?;
         let count = r.uvarint()?;
+        let _children_sum = r.varint()?;
         if count > r.b.len() as u64 {
             return Err(CACHE_DAMAGED.into());
         }
@@ -551,12 +558,16 @@ impl DiskTree {
             Err(e) => return if complete { Err(e) } else { Ok(None) },
         };
         let _ = parent;
-        let folder = match r.entry() {
+        let _folder = match r.entry() {
             Ok(e) => e,
             Err(e) => return if complete { Err(e) } else { Ok(None) },
         };
         let count = match r.uvarint() {
             Ok(c) => c,
+            Err(e) => return if complete { Err(e) } else { Ok(None) },
+        };
+        let children_sum = match r.varint() {
+            Ok(s) => s,
             Err(e) => return if complete { Err(e) } else { Ok(None) },
         };
         if count > total_len as u64 {
@@ -577,7 +588,7 @@ impl DiskTree {
                 Err(e) => return if complete { Err(e) } else { Ok(None) },
             }
         }
-        let other = (folder.size - kept_sum).max(0);
+        let other = (children_sum - kept_sum).max(0);
         Ok(Some((kept, other)))
     }
 
@@ -645,6 +656,10 @@ impl DiskTree {
             Ok(c) => c,
             Err(e) => return if complete { Err(e) } else { Ok(None) },
         };
+        let children_sum = match r.varint() {
+            Ok(s) => s,
+            Err(e) => return if complete { Err(e) } else { Ok(None) },
+        };
         if count > total_len as u64 {
             return Err(CACHE_DAMAGED.into());
         }
@@ -677,7 +692,7 @@ impl DiskTree {
             }
         }
         let remaining_size = if kids.len() < total_items {
-            (entry.size - decoded_sum).max(0)
+            (children_sum - decoded_sum).max(0)
         } else {
             0
         };
