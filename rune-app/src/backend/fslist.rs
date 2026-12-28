@@ -217,12 +217,19 @@ mod win {
 
     const BUFFER_SIZE: usize = 64 << 10;
 
-    /// An 8-byte aligned buffer for [`read`], as Windows requires.
-    pub struct Buffer(Vec<u64>);
+    /// An 8-byte aligned buffer for [`read`], as Windows requires, plus a reusable UTF-16
+    /// scratch buffer for decoding entry names.
+    pub struct Buffer {
+        raw: Vec<u64>,
+        units: Vec<u16>,
+    }
 
     impl Buffer {
         pub fn new() -> Self {
-            Buffer(vec![0u64; BUFFER_SIZE / 8])
+            Buffer {
+                raw: vec![0u64; BUFFER_SIZE / 8],
+                units: Vec::with_capacity(256),
+            }
         }
     }
 
@@ -258,15 +265,36 @@ mod win {
     /// Opens the folder called `name` inside the open folder `root`, or the folder
     /// [`nt_root`] names when `root` is None.
     pub fn open_relative(root: Option<&Arc<DirHandle>>, name: &std::ffi::OsStr) -> io::Result<DirHandle> {
-        let mut units: Vec<u16> = name.encode_wide().collect();
-        let bytes = units.len() * 2;
+        let mut stack = [0u16; 260];
+        let mut heap: Vec<u16> = Vec::new();
+        let mut len = 0usize;
+        for u in name.encode_wide() {
+            if heap.is_empty() {
+                if len < stack.len() {
+                    stack[len] = u;
+                    len += 1;
+                } else {
+                    heap.reserve(stack.len() + 64);
+                    heap.extend_from_slice(&stack);
+                    heap.push(u);
+                }
+            } else {
+                heap.push(u);
+            }
+        }
+        let (ptr, units_len) = if heap.is_empty() {
+            (stack.as_mut_ptr(), len)
+        } else {
+            (heap.as_mut_ptr(), heap.len())
+        };
+        let bytes = units_len * 2;
         if bytes > u16::MAX as usize - 2 {
             return Err(io::Error::from_raw_os_error(206)); // ERROR_FILENAME_EXCED_RANGE
         }
         let us = UNICODE_STRING {
             Length: bytes as u16,
             MaximumLength: bytes as u16,
-            Buffer: windows::core::PWSTR(units.as_mut_ptr()),
+            Buffer: windows::core::PWSTR(ptr),
         };
         let oa = OBJECT_ATTRIBUTES {
             Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -309,7 +337,7 @@ mod win {
                 GetFileInformationByHandleEx(
                     h.0,
                     FileFullDirectoryInfo,
-                    buf.0.as_mut_ptr() as *mut _,
+                    buf.raw.as_mut_ptr() as *mut _,
                     BUFFER_SIZE as u32,
                 )
             };
@@ -319,18 +347,48 @@ mod win {
                 }
                 return (entries, Some(win_error(e)));
             }
-            // SAFETY: the buffer is BUFFER_SIZE bytes of initialised u64s.
-            let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.0.as_ptr() as *const u8, BUFFER_SIZE) };
-            parse_full_dir_info(b, &mut entries);
+            // SAFETY: `buf.raw` is BUFFER_SIZE bytes of initialised u64s and disjoint from `buf.units`.
+            let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.raw.as_ptr() as *const u8, BUFFER_SIZE) };
+            parse_full_dir_info_with(b, &mut entries, &mut buf.units);
         }
     }
 
-    /// Parses FILE_FULL_DIR_INFO records: next offset, then size at 40, attributes at 56,
-    /// name length at 60, the reparse tag (in the EA size field) at 64 and the name at 68.
-    pub(crate) fn parse_full_dir_info(b: &[u8], entries: &mut Vec<Entry>) {
+    /// Reads an open folder's entries in batches, summing regular file sizes inline without
+    /// allocating names for files and returning only subfolder names.
+    pub fn read_summary(h: &DirHandle, buf: &mut Buffer) -> (u64, usize, Vec<OsString>, Option<io::Error>) {
+        let mut bytes = 0u64;
+        let mut files = 0usize;
+        let mut subdirs = Vec::new();
+        loop {
+            let res = unsafe {
+                GetFileInformationByHandleEx(
+                    h.0,
+                    FileFullDirectoryInfo,
+                    buf.raw.as_mut_ptr() as *mut _,
+                    BUFFER_SIZE as u32,
+                )
+            };
+            if let Err(e) = res {
+                if e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                    return (bytes, files, subdirs, None);
+                }
+                return (bytes, files, subdirs, Some(win_error(e)));
+            }
+            // SAFETY: `buf.raw` is BUFFER_SIZE bytes of initialised u64s and disjoint from `buf.units`.
+            let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.raw.as_ptr() as *const u8, BUFFER_SIZE) };
+            parse_full_dir_summary(b, &mut bytes, &mut files, &mut subdirs, &mut buf.units);
+        }
+    }
+
+    fn parse_full_dir_summary(
+        b: &[u8],
+        bytes: &mut u64,
+        files: &mut usize,
+        subdirs: &mut Vec<OsString>,
+        units: &mut Vec<u16>,
+    ) {
         let u32_at = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
         let mut offset = 0usize;
-        let mut units = Vec::new();
         while offset + 68 <= b.len() {
             let e = &b[offset..];
             let next = u32_at(e, 0) as usize;
@@ -339,16 +397,67 @@ mod win {
             if 68 + 2 * name_len > e.len() {
                 break;
             }
-            units.clear();
-            units.extend(e[68..68 + 2 * name_len].chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])));
             let tag = u32_at(e, 64);
-            if !is_dot(&units) && !is_link(attrs, tag) {
-                let name = OsString::from_wide(&units);
-                if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
-                    entries.push(Entry { name, kind: Kind::Dir, size: 0 });
-                } else {
-                    let size = u64::from_le_bytes(e[40..48].try_into().unwrap());
-                    entries.push(Entry { name, kind: Kind::File, size });
+            if !is_link(attrs, tag) {
+                let raw_name = &e[68..68 + 2 * name_len];
+                let dot = (name_len == 1 && raw_name == [b'.', 0])
+                    || (name_len == 2 && raw_name == [b'.', 0, b'.', 0]);
+                if !dot {
+                    if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                        units.clear();
+                        units.extend(raw_name.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])));
+                        subdirs.push(OsString::from_wide(units));
+                    } else {
+                        let size = u64::from_le_bytes(e[40..48].try_into().unwrap());
+                        *bytes = bytes.saturating_add(size);
+                        *files += 1;
+                    }
+                }
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
+
+    /// Parses FILE_FULL_DIR_INFO records: next offset, then size at 40, attributes at 56,
+    /// name length at 60, the reparse tag (in the EA size field) at 64 and the name at 68.
+    pub(crate) fn parse_full_dir_info(b: &[u8], entries: &mut Vec<Entry>) {
+        let mut units = Vec::new();
+        parse_full_dir_info_with(b, entries, &mut units);
+    }
+
+    fn parse_full_dir_info_with(b: &[u8], entries: &mut Vec<Entry>, units: &mut Vec<u16>) {
+        let u32_at = |e: &[u8], i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+        let mut offset = 0usize;
+        while offset + 68 <= b.len() {
+            let e = &b[offset..];
+            let next = u32_at(e, 0) as usize;
+            let attrs = u32_at(e, 56);
+            let name_len = u32_at(e, 60) as usize / 2;
+            if 68 + 2 * name_len > e.len() {
+                break;
+            }
+            let tag = u32_at(e, 64);
+            if !is_link(attrs, tag) {
+                let raw_name = &e[68..68 + 2 * name_len];
+                let dot = (name_len == 1 && raw_name == [b'.', 0])
+                    || (name_len == 2 && raw_name == [b'.', 0, b'.', 0]);
+                if !dot {
+                    units.clear();
+                    units.extend(
+                        raw_name
+                            .chunks_exact(2)
+                            .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+                    );
+                    let name = OsString::from_wide(units);
+                    if attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+                        entries.push(Entry { name, kind: Kind::Dir, size: 0 });
+                    } else {
+                        let size = u64::from_le_bytes(e[40..48].try_into().unwrap());
+                        entries.push(Entry { name, kind: Kind::File, size });
+                    }
                 }
             }
             if next == 0 {

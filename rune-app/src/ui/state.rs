@@ -37,6 +37,8 @@ pub enum ProcSortCol {
     #[default]
     Cpu,
     Memory,
+    Io,
+    Tree,
     Name,
     Pid,
     User,
@@ -49,6 +51,7 @@ pub enum HistoryMetric {
     Memory,
     Gpu,
     Network,
+    Disk,
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +160,8 @@ pub struct AppState {
     pub appearance_open: bool,
     pub preferences: super::preferences::Preferences,
     pub commands: super::commands::Commands,
+    pub ports: super::ports::PortsDialog,
+    pub terminal: super::terminal::TerminalState,
     pub processes: super::processes::Processes,
     pub fps: super::fps::Fps,
     pub theme_pane: crate::ui::theme_edit::ThemePane,
@@ -167,6 +172,7 @@ pub struct AppState {
     pub notice: Option<String>,
     /// The Storage view's confirmation dialog and toast (see `storage_state`).
     pub storage_ui: StorageUi,
+    pub tools: super::storage::tools::State,
     /// The SSH server tab: the rest of the connection form, the server and its host key
     /// question (see `server_state`).
     pub server: crate::ui::server_state::ServerUi,
@@ -174,6 +180,9 @@ pub struct AppState {
     pub drives_ui: crate::ui::drives_state::DrivesUi,
     /// Background mode: the window hidden in the notification area (see `crate::shell`).
     pub shell: crate::shell::ShellState,
+    /// Bumped whenever any non-terminal `ui::poll` hook reports a change, so memoized workspace
+    /// frames during terminal resize drags always refresh live when underlying app data changes.
+    pub(super) workspace_poll_rev: u64,
 }
 
 impl Default for AppState {
@@ -210,6 +219,8 @@ impl AppState {
         let mut ssh_path_edit = TextEdit::default();
         ssh_path_edit.text = "/".to_string();
 
+        let history = HistoryStore::for_app();
+        history.set_limits(settings.storage_tools.limits);
         let act = crate::ui::activity_state::ActivityUi::new(&settings.activity_layout);
         let machine_tab = if settings.last_target == "remote" { MachineTab::Remote } else { MachineTab::Local };
         let history_metric = crate::ui::history_state::metric_from_key(&settings.history_metric);
@@ -244,7 +255,8 @@ impl AppState {
             proc_filter_edit: TextEdit::default(),
             proc_sort: ProcSortCol::Cpu,
             proc_sort_desc: true,
-            history: HistoryStore::for_app(),
+            tools: Default::default(),
+            history,
             workflow: Default::default(),
             history_metric,
             history_range_secs: 3600,
@@ -252,6 +264,8 @@ impl AppState {
             appearance_open: false,
             preferences: Default::default(),
             commands: Default::default(),
+            ports: Default::default(),
+            terminal: Default::default(),
             processes: Default::default(),
             fps: Default::default(),
             theme_pane: Default::default(),
@@ -264,6 +278,7 @@ impl AppState {
             server: Default::default(),
             drives_ui: Default::default(),
             shell: Default::default(),
+            workspace_poll_rev: 0,
         }
     }
 
@@ -343,6 +358,7 @@ impl AppState {
         }
         let removed: Vec<_> = removed.into_keys().map(std::path::PathBuf::from).collect();
         self.drives = drives;
+        super::storage::tools::drives_changed(self);
         if !removed.is_empty() {
             super::explorer::drives_removed(self, &removed);
         }
@@ -373,12 +389,21 @@ impl AppState {
             ConfirmAction::EndProcess { pid, name, force } => {
                 match monitor::end_local_process(pid, force) {
                     Ok(()) => {
-                        self.notice = Some(format!(
+                        let msg = format!(
                             "{} process {name} (PID {pid}).",
                             if force { "Force ended" } else { "Ended" }
-                        ));
+                        );
+                        self.notice = Some(msg.clone());
+                        storage_state::toast(self, msg);
+                        if self.ports.open {
+                            super::ports::refresh(self);
+                        }
+                        super::explorer::refresh_file_locks(self);
                     }
-                    Err(e) => self.notice = Some(e),
+                    Err(e) => {
+                        self.notice = Some(e.clone());
+                        storage_state::toast_error(self, e);
+                    }
                 }
             }
             ConfirmAction::ClearHistory { machine, label } => {

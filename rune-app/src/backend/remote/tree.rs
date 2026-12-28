@@ -7,7 +7,7 @@ use crate::backend::dirview::{Crumb, View};
 use crate::backend::open::{ConfirmKind, FileKind, OpenAction, OpenStatus, file_kind};
 use crate::backend::search::{Query, QueryResult, TypeStat};
 use crate::backend::tree::ScanTree;
-use crate::backend::tree_disk::{FOLDER_GONE, ITEM_GONE, sorted_kids};
+use crate::backend::tree_disk::{FOLDER_GONE, ITEM_GONE};
 use crate::backend::tree_store::{NO_LONGER_AVAILABLE, StoreItem, TreeStore, posix_join, scan_view};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,48 +36,107 @@ impl Live {
     /// Adds an entry under `parent` (a node index) and returns its node index. Files count
     /// towards every folder above them at once.
     pub(crate) fn add_child(&mut self, parent: usize, name: String, dir: bool, size: u64) -> usize {
-        let n = self.tree.add_node(parent, name, String::new(), if dir { 0 } else { size }, dir, false);
-        if dir {
-            self.ids.push(self.folders.len() as u32);
-            self.folders.push(n);
-            return n;
-        }
-        self.ids.push(u32::MAX);
-        let mut p = Some(parent);
-        while let Some(i) = p {
-            let node = &mut self.tree.nodes[i];
-            node.size = node.size.saturating_add(size);
-            node.files += 1;
-            p = node.parent;
+        let n = self.add_child_deferred(parent, name, dir, size);
+        if !dir {
+            self.propagate_delta(parent, size, 1);
         }
         n
     }
 
+    /// Adds an entry under `parent` without propagating `size`/`files` to ancestors yet.
+    /// Call [`Live::propagate_delta`] after batching children of the same parent.
+    pub(crate) fn add_child_deferred(&mut self, parent: usize, name: String, dir: bool, size: u64) -> usize {
+        let n = self.tree.add_node(parent, name, String::new(), if dir { 0 } else { size }, dir, false);
+        if dir {
+            self.ids.push(self.folders.len() as u32);
+            self.folders.push(n);
+        } else {
+            self.ids.push(u32::MAX);
+        }
+        n
+    }
+
+    /// Adds a directory's own inode blocks to `dir` without propagating to ancestors yet.
+    pub(crate) fn add_own_size_deferred(&mut self, dir: usize, size: u64) {
+        self.tree.add_size(dir, size);
+    }
+
+    /// Propagates accumulated `size` and `files` deltas from `start` up through all ancestors.
+    pub(crate) fn propagate_delta(&mut self, start: usize, size_delta: u64, files_delta: usize) {
+        if size_delta == 0 && files_delta == 0 {
+            return;
+        }
+        let mut p = Some(start);
+        while let Some(i) = p {
+            self.tree.add_size_files(i, size_delta, files_delta);
+            p = self.tree.parent(i);
+        }
+    }
+
     /// Counts the space a folder entry itself occupies, as du does.
     pub(crate) fn add_own_size(&mut self, dir: usize, size: u64) {
-        let mut p = Some(dir);
-        while let Some(i) = p {
-            let node = &mut self.tree.nodes[i];
-            node.size = node.size.saturating_add(size);
-            p = node.parent;
+        self.propagate_delta(dir, size, 0);
+    }
+
+    /// Builds the full remote path of node `node` by walking its ancestors.
+    pub(crate) fn node_path(&self, node: usize) -> String {
+        let mut cur = Some(node);
+        let mut parts: Vec<&str> = Vec::new();
+        while let Some(i) = cur {
+            if i >= self.tree.len() {
+                break;
+            }
+            parts.push(self.tree.name(i));
+            cur = self.tree.parent(i);
         }
+        parts.reverse();
+        let mut out = String::new();
+        for (idx, part) in parts.iter().enumerate() {
+            if idx == 0 {
+                out.push_str(part);
+            } else {
+                if !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(part);
+            }
+        }
+        out
+    }
+
+    /// Resolves a relative path from root by walking existing directory children,
+    /// returning the deepest scanned folder at or above `rel`.
+    pub(crate) fn nearest(&self, rel: &str) -> usize {
+        if rel.is_empty() {
+            return 0;
+        }
+        let mut cur = 0usize;
+        for part in rel.split('/') {
+            if part.is_empty() {
+                continue;
+            }
+            let found = self
+                .tree
+                .children(cur)
+                .find(|&c| self.tree.is_dir(c) && self.tree.name(c) == part);
+            match found {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+        cur
     }
 
     /// Marks a folder and those above it incomplete.
     pub(crate) fn mark_incomplete(&mut self, node: usize) {
         let mut p = Some(node);
         while let Some(i) = p {
-            let n = &mut self.tree.nodes[i];
-            if n.incomplete {
+            if self.tree.incomplete(i) {
                 break;
             }
-            n.incomplete = true;
-            p = n.parent;
+            self.tree.set_incomplete(i, true);
+            p = self.tree.parent(i);
         }
-    }
-
-    pub(crate) fn root(&self) -> &crate::backend::tree::Node {
-        &self.tree.nodes[0]
     }
 
     fn node_of(&self, id: usize) -> Result<usize, String> {
@@ -88,8 +147,8 @@ impl Live {
         let mut cur = Some(self.node_of(id)?);
         let mut trail = Vec::new();
         while let Some(i) = cur {
-            trail.push(Crumb { id: self.ids[i] as usize, name: self.tree.nodes[i].name.clone() });
-            cur = self.tree.nodes[i].parent;
+            trail.push(Crumb { id: self.ids[i] as usize, name: self.tree.name(i).to_string() });
+            cur = self.tree.parent(i);
         }
         trail.reverse();
         Ok(trail)
@@ -97,20 +156,23 @@ impl Live {
 
     fn item(&self, id: usize, name: &str) -> Result<StoreItem, String> {
         let node = self.folders.get(id).copied().ok_or(ITEM_GONE)?;
-        let n = &self.tree.nodes[node];
         let mut it = StoreItem {
             name: String::new(),
             path: String::new(),
             dir: true,
-            size: n.size.min(i64::MAX as u64) as i64,
+            size: self.tree.size(node).min(i64::MAX as u64) as i64,
             files: 0,
             trail: self.trail(id)?.into_iter().map(|c| c.name).collect(),
         };
         if !name.is_empty() {
-            let k = n.children.iter().map(|&c| &self.tree.nodes[c]).find(|c| c.name == name).ok_or(ITEM_GONE)?;
-            it.dir = k.is_dir;
-            it.size = k.size.min(i64::MAX as u64) as i64;
-            it.files = (k.files as u64).max(1);
+            let k = self
+                .tree
+                .children(node)
+                .find(|&c| self.tree.name(c) == name)
+                .ok_or(ITEM_GONE)?;
+            it.dir = self.tree.is_dir(k);
+            it.size = self.tree.size(k).min(i64::MAX as u64) as i64;
+            it.files = (self.tree.files(k) as u64).max(1);
             it.trail.push(name.to_string());
         }
         it.name = it.trail.last().cloned().unwrap_or_default();
@@ -118,28 +180,13 @@ impl Live {
         Ok(it)
     }
 
-    /// The tree with children sorted largest first and full paths filled in, for the older
-    /// UI that reads a [`ScanTree`] directly. Sizes are kept as counted (du semantics);
-    /// `ScanTree::finalize` would drop the folders' own sizes.
+    /// The tree with children sorted largest first and full paths available via `path_of`,
+    /// for the older UI that reads a [`ScanTree`] directly. Sizes are kept as counted (du
+    /// semantics); `ScanTree::finalize` would drop the folders' own sizes.
     pub(crate) fn into_sorted_tree(mut self) -> ScanTree {
-        let t = &mut self.tree;
-        for i in 0..t.nodes.len() {
-            if t.nodes[i].is_dir {
-                let kids = sorted_kids(t, i);
-                t.nodes[i].children = kids;
-            }
-        }
-        t.nodes[0].full_path = t.nodes[0].name.clone();
-        // Only folders keep their path (see `ScanTree::path_of`).
-        for i in 1..t.nodes.len() {
-            if !t.nodes[i].is_dir {
-                continue;
-            }
-            let parent = t.nodes[i].parent.unwrap_or(0);
-            let base = &t.nodes[parent].full_path;
-            let full = if base.ends_with('/') { format!("{base}{}", t.nodes[i].name) } else { format!("{base}/{}", t.nodes[i].name) };
-            t.nodes[i].full_path = full;
-        }
+        let root_path = self.tree.name(0).to_string();
+        self.tree.set_custom_path(0, root_path);
+        self.tree.sort_children();
         self.tree
     }
 }
@@ -377,7 +424,7 @@ impl RemoteTree {
     /// The size and file count of the whole scan.
     pub fn totals(&self) -> (i64, u64) {
         match &*self.read() {
-            State::Live(l) => (l.root().size.min(i64::MAX as u64) as i64, l.root().files as u64),
+            State::Live(l) => (l.tree.size(0).min(i64::MAX as u64) as i64, l.tree.files(0) as u64),
             State::Store(s) => s.totals(),
             State::Report { size, files, .. } => (*size, *files),
             State::Closed => (0, 0),
@@ -387,7 +434,7 @@ impl RemoteTree {
     /// Whether the scan missed something (unreadable folders, or it stopped early).
     pub fn incomplete(&self) -> bool {
         let report = match &*self.read() {
-            State::Live(l) => return l.root().incomplete,
+            State::Live(l) => return l.tree.incomplete(0),
             State::Report { incomplete, .. } => return *incomplete,
             State::Store(s) => s.clone(),
             State::Closed => return false,

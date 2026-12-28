@@ -131,17 +131,20 @@ pub fn copy_path_text(tree: &ScanTree, id: usize) -> Result<String, String> {
 }
 
 fn item(tree: &ScanTree, id: usize) -> Result<OpenStatus, String> {
-    let path = if id < tree.nodes.len() { tree.path_of(id) } else { String::new() };
-    match tree.nodes.get(id) {
-        Some(n) if !n.deleted && !path.is_empty() => Ok(OpenStatus {
-            name: n.name.clone(),
-            path: if tree.is_local { crate::backend::cleanup::clean_path(&path) } else { path.clone() },
-            size: n.size,
-            is_dir: n.is_dir,
-            ..Default::default()
-        }),
-        _ => Err("That item is not in the scan results.".into()),
+    if id >= tree.len() || tree.deleted(id) {
+        return Err("That item is not in the scan results.".into());
     }
+    let path = tree.path_of(id);
+    if path.is_empty() {
+        return Err("That item is not in the scan results.".into());
+    }
+    Ok(OpenStatus {
+        name: tree.name(id).to_string(),
+        path: if tree.is_local { crate::backend::cleanup::clean_path(&path) } else { path },
+        size: tree.size(id),
+        is_dir: tree.is_dir(id),
+        ..Default::default()
+    })
 }
 
 /// Opens, reveals, opens with or finds the path of a node of a scan.
@@ -269,18 +272,34 @@ pub enum FileKind {
 /// The broad type of a file name. (.ts is left out of videos: on most computers it is
 /// TypeScript.)
 pub fn file_kind(name: &str) -> FileKind {
-    const KINDS: &[(FileKind, &str)] = &[
-        (FileKind::Image, "jpg jpeg jpe jfif png gif bmp webp tif tiff heic heif avif svg ico psd jxl raw cr2 cr3 nef arw dng orf rw2 raf"),
-        (FileKind::Video, "mp4 m4v mkv mov avi wmv flv webm mpg mpeg m2ts mts 3gp vob ogv divx"),
-        (FileKind::Audio, "mp3 wav flac aac m4a ogg oga opus wma aif aiff alac mid midi ape"),
-        (FileKind::Document, "pdf doc docx docm odt rtf txt md xls xlsx xlsm ods csv ppt pptx odp epub mobi azw3 pages numbers key tex"),
-        (FileKind::Archive, "zip rar 7z tar gz tgz bz2 xz zst lz4 lzma iso dmg cab"),
-    ];
-    let e = file_ext(name);
-    if e.is_empty() {
+    let raw = ext_raw(name).as_bytes();
+    if raw.is_empty() || raw.len() > 11 {
         return FileKind::Other;
     }
-    KINDS.iter().find(|(_, list)| list.split(' ').any(|x| x == e)).map(|(k, _)| *k).unwrap_or(FileKind::Other)
+    let mut lower = [0u8; 11];
+    for (dst, &b) in lower.iter_mut().zip(raw) {
+        *dst = b.to_ascii_lowercase();
+    }
+    match &lower[..raw.len()] {
+        b"jpg" | b"jpeg" | b"jpe" | b"jfif" | b"png" | b"gif" | b"bmp" | b"webp" | b"tif"
+        | b"tiff" | b"heic" | b"heif" | b"avif" | b"svg" | b"ico" | b"psd" | b"jxl" | b"raw"
+        | b"cr2" | b"cr3" | b"nef" | b"arw" | b"dng" | b"orf" | b"rw2" | b"raf" => FileKind::Image,
+
+        b"mp4" | b"m4v" | b"mkv" | b"mov" | b"avi" | b"wmv" | b"flv" | b"webm" | b"mpg"
+        | b"mpeg" | b"m2ts" | b"mts" | b"3gp" | b"vob" | b"ogv" | b"divx" => FileKind::Video,
+
+        b"mp3" | b"wav" | b"flac" | b"aac" | b"m4a" | b"ogg" | b"oga" | b"opus" | b"wma"
+        | b"aif" | b"aiff" | b"alac" | b"mid" | b"midi" | b"ape" => FileKind::Audio,
+
+        b"pdf" | b"doc" | b"docx" | b"docm" | b"odt" | b"rtf" | b"txt" | b"md" | b"xls"
+        | b"xlsx" | b"xlsm" | b"ods" | b"csv" | b"ppt" | b"pptx" | b"odp" | b"epub" | b"mobi"
+        | b"azw3" | b"pages" | b"numbers" | b"key" | b"tex" => FileKind::Document,
+
+        b"zip" | b"rar" | b"7z" | b"tar" | b"gz" | b"tgz" | b"bz2" | b"xz" | b"zst" | b"lz4"
+        | b"lzma" | b"iso" | b"dmg" | b"cab" => FileKind::Archive,
+
+        _ => FileKind::Other,
+    }
 }
 
 /// Whether opening the file or folder at `path` runs it (a program, a script, a shortcut, an
@@ -395,8 +414,13 @@ mod tests {
     #[test]
     fn kinds_and_extensions() {
         assert_eq!(file_kind("a.JPG"), FileKind::Image);
+        assert_eq!(file_kind("clip.WebM"), FileKind::Video);
+        assert_eq!(file_kind("track.FLAC"), FileKind::Audio);
+        assert_eq!(file_kind("slides.PPTX"), FileKind::Document);
+        assert_eq!(file_kind("bundle.7Z"), FileKind::Archive);
         assert_eq!(file_kind("movie.ts"), FileKind::Other);
         assert_eq!(file_kind(".bashrc"), FileKind::Other);
+        assert_eq!(file_kind("noext"), FileKind::Other);
         assert_eq!(file_ext("x.verylongextension"), "");
         assert_eq!(file_ext("Setup.EXE"), "exe");
     }

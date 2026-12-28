@@ -254,7 +254,7 @@ pub fn transfers(s: &AppState, p: Palette) -> Option<El> {
             .color(p.text),
     );
     section = section
-        .child(label("Remote file path", None, p))
+        .child(label("Remote file or folder path", None, p))
         .child(field_box(
             None,
             plain_input(
@@ -281,6 +281,20 @@ pub fn transfers(s: &AppState, p: Palette) -> Option<El> {
         download = download.layer_opacity(0.6);
     }
     section = section.child(row().w_full().gap(6.0).child(upload).child(download));
+    if ready && !transfers.active() {
+        section=section.child(row().gap(5.).flex_wrap()
+            .child(button("ssh-put-dir","Upload folder",None,0,p).on_press_tx(|s:&mut AppState,tx|sv::transfers::pick_item(s,tx,true,true)))
+            .child(button("ssh-get-dir","Download folder",None,0,p).on_press_tx(|s:&mut AppState,tx|sv::transfers::pick_item(s,tx,false,true)))
+            .child(button("ssh-mkdir","Create remote folder",None,0,p).on_press(sv::transfers::mkdir)))
+            .child(text("Folder transfers merge contents. Run again to resume. Identical files are skipped, conflicts stop the transfer.").font(fs(11.5)).color(p.text_muted).wrap())
+            .child(el().w_full().padding(9.).border(1.,p.border).radius(6.)
+                .child(text("Drop a file or folder here to upload into the entered remote folder").font(fs(12.)).color(p.accent_text).wrap())
+                .key("ssh-drop-upload")
+                .on_drop_files(|s:&mut AppState,files,_|sv::transfers::dropped(s,files)))
+            .child(el().key("ssh-drop-download").w_full().padding(9.).border(1.,p.border).radius(6.)
+                .child(text("Drop a local folder here to download the remote item into it").font(fs(12.)).color(p.accent_text).wrap())
+                .on_drop_files(|s:&mut AppState,files,_|sv::transfers::drop_destination(s,files)));
+    }
     if !ready && !transfers.active() {
         section = section.child(
             text("Reconnect to transfer files.")

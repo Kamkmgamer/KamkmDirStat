@@ -17,6 +17,18 @@ pub fn resolve(c: &Connection) -> Result<Connection, String> {
 
 /// [`resolve`] reading `config_file` (`ssh -F`) instead of the user's own config.
 pub fn resolve_with_config(c: &Connection, config_file: Option<&Path>) -> Result<Connection, String> {
+    let mut target = resolve_single(c, config_file)?;
+    if let Some(jump) = target.jump.take() {
+        let hop = resolve_single(&jump, config_file)?;
+        if hop.jump.is_some() {
+            return Err("Only one SSH jump host is supported.".into());
+        }
+        target.jump = Some(Box::new(hop));
+    }
+    Ok(target)
+}
+
+fn resolve_single(c: &Connection, config_file: Option<&Path>) -> Result<Connection, String> {
     let host = c.host.trim();
     if host.is_empty()
         || host.starts_with('-')
@@ -119,7 +131,23 @@ pub(crate) fn apply_ssh_config(c: &Connection, text: &str) -> Result<Connection,
     let first = |key: &str| -> String {
         values.get(key).and_then(|v| v.first()).cloned().unwrap_or_default()
     };
-    for key in ["proxyjump", "proxycommand"] {
+    let jump=first("proxyjump");
+    if !jump.is_empty() && !jump.eq_ignore_ascii_case("none") {
+        let (user, host) = jump.split_once('@').unwrap_or(("", &jump));
+        let (host, port) = if host.ends_with(']') { (host, "") } else { host.rsplit_once(':').unwrap_or((host, "")) };
+        let host = host.trim_matches(['[', ']']);
+        if host.is_empty()
+            || host.starts_with('-')
+            || !host.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-:".contains(&c))
+            || !user.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err("Use one SSH jump host in [user@]host[:port] form.".into());
+        }
+        let hop = Connection { host: host.into(), port: port.into(), user: user.into(), ..Default::default() };
+        endpoint(&hop)?;
+        c.jump = Some(Box::new(hop));
+    }
+    for key in ["proxycommand"] {
         let v = first(key);
         if !v.is_empty() && !v.eq_ignore_ascii_case("none") {
             return Err(format!("SSH config uses {key}, which this version does not support."));
@@ -255,7 +283,17 @@ mod tests {
         assert!(c.identities_only);
         assert_eq!(c.identity_files.len(), 1);
         assert!(!c.identity_files[0].starts_with('~'));
-        for s in ["proxyjump jump.example", "proxycommand ssh other"] {
+        let target = apply_ssh_config(
+            &Connection { password: "destination".into(), ..Default::default() },
+            "hostname internal\nuser abc\nproxyjump ops@jump.example:2222\n",
+        )
+        .unwrap();
+        let hop = target.jump.unwrap();
+        assert_eq!(hop.host, "jump.example");
+        assert_eq!(hop.port, "2222");
+        assert_eq!(hop.user, "ops");
+        assert!(hop.password.is_empty());
+        for s in ["proxycommand ssh other"] {
             let text = format!("hostname actual.example\nuser remote\nport 22\n{s}\n");
             let err = apply_ssh_config(&Connection { host: "alias".into(), ..Default::default() }, &text)
                 .unwrap_err();

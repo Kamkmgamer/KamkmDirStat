@@ -102,6 +102,30 @@ fn name_attr(parent: u64, namespace: u8, name: &str) -> Vec<u8> {
 }
 
 #[test]
+fn entry_is_packed_24_bytes() {
+    assert_eq!(std::mem::size_of::<Entry>(), 24);
+}
+
+#[test]
+fn decode_utf16_le_into_arena_handles_ascii_unicode_and_unpaired_surrogates() {
+    let mut arena = Vec::new();
+    let encode = |units: &[u16]| -> Vec<u8> {
+        units.iter().flat_map(|u| u.to_le_bytes()).collect()
+    };
+    let a_raw = encode(&"hello.txt".encode_utf16().collect::<Vec<_>>());
+    let u_raw = encode(&"日本語_🚀.mp4".encode_utf16().collect::<Vec<_>>());
+    let bad_raw = encode(&[0x03bb, 0xd800, b'!' as u16]);
+
+    let (o1, l1) = decode_utf16_le_into(&a_raw, &mut arena);
+    let (o2, l2) = decode_utf16_le_into(&u_raw, &mut arena);
+    let (o3, l3) = decode_utf16_le_into(&bad_raw, &mut arena);
+
+    assert_eq!(std::str::from_utf8(&arena[o1 as usize..o1 as usize + l1 as usize]).unwrap(), "hello.txt");
+    assert_eq!(std::str::from_utf8(&arena[o2 as usize..o2 as usize + l2 as usize]).unwrap(), "日本語_🚀.mp4");
+    assert_eq!(std::str::from_utf8(&arena[o3 as usize..o3 as usize + l3 as usize]).unwrap(), "\u{3bb}\u{fffd}!");
+}
+
+#[test]
 fn parse_record_cases() {
     // A file with a short name, a long name and a second hard link elsewhere.
     let mut r = test_record(
@@ -114,17 +138,19 @@ fn parse_record_cases() {
             resident_attr(ATTR_DATA, b"hello, world"),
         ],
     );
-    let mut e = Entry::default();
-    assert_eq!(parse_record(&mut r, &mut e).1, RecordKind::File);
+    let mut idx = Index { entries: vec![Entry::default(); 2], names: Vec::new(), damaged: 0 };
+    assert_eq!(parse_record(&mut r, &mut idx.entries[0], &mut idx.names).1, RecordKind::File);
+    let e = idx.entries[0];
     assert!(
-        e.name == "Report for March.txt"
+        idx.name(0) == "Report for March.txt"
             && e.parent == 40
             && e.parent_seq == 3
             && e.size == 12
             && e.seq == 7
             && e.flags & LINK == 0
             && e.links == 1,
-        "entry {e:?}"
+        "entry {e:?} name={:?}",
+        idx.name(0)
     );
 
     // A symbolic link is marked so it is not listed.
@@ -133,41 +159,43 @@ fn parse_record_cases() {
         0,
         &[resident_attr(ATTR_FILE_NAME, &file_name_value(5, 5, 1, "link", TAG_SYMLINK))],
     );
-    let kind = parse_record(&mut r, &mut e).1;
+    let mut e = Entry::default();
+    let mut names = Vec::new();
+    let kind = parse_record(&mut r, &mut e, &mut names).1;
     assert!(kind == RecordKind::Directory && e.flags & LINK != 0, "symbolic link: {kind:?} {e:?}");
 
     // An extension record's data belongs to its base record.
     let mut r = test_record(RECORD_IN_USE, 77 | (2u64 << 48), &[resident_attr(ATTR_DATA, &[0u8; 99])]);
-    let (x, kind) = parse_record(&mut r, &mut e);
+    let (x, kind) = parse_record(&mut r, &mut e, &mut names);
     assert!(kind == RecordKind::Extension && x.base == 77 && x.has_data && x.size == 99, "extension: {kind:?} {x:?}");
 
     // A folder whose long name sits in an extension record, with only its 8.3 name in the
     // base record, must be shown by its long name.
-    let mut idx = Index { entries: vec![Entry::default(); 100], damaged: 0 };
+    let mut idx = Index { entries: vec![Entry::default(); 100], names: Vec::new(), damaged: 0 };
     let mut base = test_record(
         RECORD_IN_USE | RECORD_DIRECTORY,
         0,
         &[resident_attr(ATTR_FILE_NAME, &file_name_value(5, 5, NAMESPACE_DOS, "PACKAG~1", 0))],
     );
-    let kind = parse_record(&mut base, &mut idx.entries[60]).1;
+    let kind = parse_record(&mut base, &mut idx.entries[60], &mut idx.names).1;
     assert!(kind == RecordKind::Directory && idx.entries[60].flags & SHORT_NAME != 0);
     let mut ext = test_record(
         RECORD_IN_USE,
         60 | (7u64 << 48),
         &[resident_attr(ATTR_FILE_NAME, &file_name_value(5, 5, 1, "Package_for_RollupFix", 0))],
     );
-    let (x, kind) = parse_record(&mut ext, &mut idx.entries[61]);
+    let (x, kind) = parse_record(&mut ext, &mut idx.entries[61], &mut idx.names);
     assert!(kind == RecordKind::Extension && !x.short && x.name == "Package_for_RollupFix", "{kind:?} {x:?}");
     idx.apply_extras(vec![x]);
     let e60 = &idx.entries[60];
-    assert!(e60.name == "Package_for_RollupFix" && e60.flags & SHORT_NAME == 0, "{e60:?}");
+    assert!(idx.name(60) == "Package_for_RollupFix" && e60.flags & SHORT_NAME == 0, "{e60:?}");
 
     // A torn write leaves a sector that does not end with the check value.
     let mut r = test_record(RECORD_IN_USE, 0, &[resident_attr(ATTR_DATA, &[])]);
     r[1022] ^= 0xFF;
-    assert_eq!(parse_record(&mut r, &mut e).1, RecordKind::Damaged);
+    assert_eq!(parse_record(&mut r, &mut e, &mut names).1, RecordKind::Damaged);
     // Unused records are skipped.
-    assert_eq!(parse_record(&mut test_record(0, 0, &[]), &mut e).1, RecordKind::Unused);
+    assert_eq!(parse_record(&mut test_record(0, 0, &[]), &mut e, &mut names).1, RecordKind::Unused);
 }
 
 const CLUSTER: usize = 4096;
@@ -279,14 +307,13 @@ fn collect(t: &ScanTree) -> (HashMap<String, u64>, Vec<String>) {
     let (mut files, mut dirs) = (HashMap::new(), Vec::new());
     let mut stack = vec![(t.root, String::new())];
     while let Some((id, prefix)) = stack.pop() {
-        for &c in &t.nodes[id].children {
-            let n = &t.nodes[c];
-            let p = format!("{prefix}{}", n.name);
-            if n.is_dir {
+        for c in t.children(id) {
+            let p = format!("{prefix}{}", t.name(c));
+            if t.is_dir(c) {
                 dirs.push(p.clone());
                 stack.push((c, format!("{p}/")));
             } else {
-                files.insert(p, n.size);
+                files.insert(p, t.size(c));
             }
         }
     }
@@ -328,9 +355,9 @@ fn whole_volume_in_memory() {
     assert_eq!(files, want_files);
     assert_eq!(added, want_files.len());
     assert_eq!(dirs, ["Package_for_RollupFix", "docs", "docs/outer", "docs/outer/inner"]);
-    assert_eq!(t.nodes[t.root].size, want_files.values().sum::<u64>());
+    assert_eq!(t.size(t.root), want_files.values().sum::<u64>());
     // Full paths are built under the drive root.
-    let deep = t.nodes.iter().position(|n| n.name == "deep.txt").unwrap();
+    let deep = (0..t.len()).find(|&i| t.name(i) == "deep.txt").unwrap();
     assert_eq!(t.path_of(deep), r"D:\docs\outer\inner\deep.txt");
 }
 
@@ -395,7 +422,7 @@ fn ntfs_image() {
     }
     assert_eq!(got_files.len(), by_inode.len());
     assert_eq!(added, by_inode.len());
-    assert_eq!(t.nodes[t.root].size, want_size);
+    assert_eq!(t.size(t.root), want_size);
     let mut want_dirs = read_lines("dirs.txt");
     want_dirs.sort();
     assert_eq!(got_dirs, want_dirs);

@@ -10,12 +10,15 @@ use super::tree::{Live, RemoteTree};
 use super::util::{Header, Hook, read_header_default, shell_quote};
 use super::{CancelToken, MAX_REPORTED_ERRORS, ProgressFn, RemoteProgress, SCAN_CANCELLED, ScanOptions, ScanResult};
 use crate::backend::sshc::Session;
-use std::collections::{HashMap, HashSet};
+#[cfg(test)]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const SCAN_HEADER_PREFIX: &str = "SSE1 ";
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 
 /// The script sent on stdin to `sh -s`, so the user's login shell only has to parse
 /// "sh -s". The first output line is `SSE1 <format> [entries]`, where entries is the file
@@ -40,8 +43,8 @@ pub fn find_script(root: &str, one_file_system: bool) -> String {
          if ! find \"$p\" -maxdepth 0 -printf '' >/dev/null 2>&1; then echo '{h}nofind'; exit 0; fi\n\
          n=\n{estimate}\
          scan() {{ find -H \"$p\"{xdev} \\( -type f -links +1 -printf 'h %D:%i %b %d %f\\0' \\) -o -printf '%y %b %d %f\\0'; }}\n\
-         if command -v zstd >/dev/null 2>&1; then echo \"{h}zstd $n\"; scan | zstd -9 -q -c\n\
-         elif command -v gzip >/dev/null 2>&1; then echo \"{h}gzip $n\"; scan | gzip -6\n\
+         if command -v zstd >/dev/null 2>&1; then echo \"{h}zstd $n\"; scan | zstd -3 -q -c\n\
+         elif command -v gzip >/dev/null 2>&1; then echo \"{h}gzip $n\"; scan | gzip -3\n\
          else echo \"{h}plain $n\"; scan; fi\n",
         root = shell_quote(root),
     )
@@ -53,7 +56,7 @@ pub(crate) struct FindRecord {
     pub kind: u8,
     pub blocks: i64,
     pub depth: usize,
-    pub inode: Vec<u8>,
+    pub inode: (u64, u64),
     pub name: String,
 }
 
@@ -63,6 +66,25 @@ fn cut_field(b: &[u8]) -> Option<(&[u8], &[u8])> {
         return None;
     }
     Some((&b[..i], &b[i + 1..]))
+}
+
+fn parse_u64(b: &[u8]) -> Option<u64> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    Some(v)
+}
+
+fn parse_dev_ino(b: &[u8]) -> Option<(u64, u64)> {
+    let i = b.iter().position(|&c| c == b':')?;
+    Some((parse_u64(&b[..i])?, parse_u64(&b[i + 1..])?))
 }
 
 fn parse_int(b: &[u8]) -> Option<i64> {
@@ -76,10 +98,10 @@ pub(crate) fn parse_find_record(b: &[u8]) -> Option<FindRecord> {
     }
     let kind = b[0];
     let mut rest = &b[2..];
-    let mut inode = Vec::new();
+    let mut inode = (0u64, 0u64);
     if kind == b'h' {
         let (field, r) = cut_field(rest)?;
-        inode = field.to_vec();
+        inode = parse_dev_ino(field)?;
         rest = r;
     }
     let (field, r) = cut_field(rest)?;
@@ -125,80 +147,129 @@ pub(crate) fn relative_to<'a>(root: &str, p: &'a str) -> Option<&'a str> {
 /// depth d belongs to the most recent folder at depth d-1.
 pub(crate) struct FindBuilder {
     stack: Vec<usize>,
-    rels: Vec<String>,
-    dirs: HashMap<String, usize>,
-    seen: HashSet<Vec<u8>>,
+    seen: HashSet<(u64, u64)>,
     pub progress: RemoteProgress,
-    last_dir: String,
-    last_name: String,
+    last_node: usize,
     pub bad: usize,
+    #[cfg(test)]
+    test_rels: Vec<String>,
+    #[cfg(test)]
+    test_dirs: HashMap<String, usize>,
 }
 
 impl FindBuilder {
     pub(crate) fn new() -> FindBuilder {
-        let mut dirs = HashMap::new();
-        dirs.insert(String::new(), 0);
+        #[cfg(test)]
+        let mut test_dirs = HashMap::new();
+        #[cfg(test)]
+        test_dirs.insert(String::new(), 0);
         FindBuilder {
             stack: vec![0],
-            rels: vec![String::new()],
-            dirs,
             seen: HashSet::new(),
             progress: RemoteProgress { mode: "shell".into(), ..Default::default() },
-            last_dir: String::new(),
-            last_name: String::new(),
+            last_node: 0,
             bad: 0,
+            #[cfg(test)]
+            test_rels: vec![String::new()],
+            #[cfg(test)]
+            test_dirs,
+        }
+    }
+
+    /// Applies one batch of records, deferring and coalescing ancestor size/file propagation
+    /// across consecutive entries that share the same parent.
+    pub(crate) fn apply_batch(&mut self, t: &mut Live, batch: &mut Vec<FindRecord>) {
+        let mut pending_parent: Option<usize> = None;
+        let mut pending_size: u64 = 0;
+        let mut pending_files: usize = 0;
+        for r in batch.drain(..) {
+            self.progress.entries += 1;
+            let bytes = r.blocks.saturating_mul(512);
+            if r.depth == 0 {
+                if r.kind == b'd' {
+                    t.add_own_size(0, bytes as u64);
+                    self.progress.bytes += bytes;
+                }
+                continue;
+            }
+            if r.depth > self.stack.len() || r.name.contains('/') {
+                self.bad += 1;
+                continue;
+            }
+            let parent = self.stack[r.depth - 1];
+            self.stack.truncate(r.depth);
+            #[cfg(test)]
+            let parent_rel = {
+                let pr = self.test_rels[r.depth - 1].clone();
+                self.test_rels.truncate(r.depth);
+                pr
+            };
+            match r.kind {
+                b'd' => {
+                    #[cfg(test)]
+                    let rel = join_rel(&parent_rel, &r.name);
+                    let n = t.add_child_deferred(parent, r.name, true, 0);
+                    t.add_own_size_deferred(n, bytes as u64);
+                    if pending_parent == Some(parent) {
+                        pending_size = pending_size.saturating_add(bytes as u64);
+                    } else {
+                        if let Some(p) = pending_parent {
+                            t.propagate_delta(p, pending_size, pending_files);
+                        }
+                        pending_parent = Some(parent);
+                        pending_size = bytes as u64;
+                        pending_files = 0;
+                    }
+                    self.stack.push(n);
+                    #[cfg(test)]
+                    {
+                        self.test_rels.push(rel.clone());
+                        self.test_dirs.insert(rel, n);
+                    }
+                    self.progress.directories += 1;
+                    self.progress.bytes += bytes;
+                    self.last_node = n;
+                }
+                b'l' => continue, // symlinks are not followed or counted
+                _ => {
+                    let mut size = bytes;
+                    if r.kind == b'h' && !self.seen.insert(r.inode) {
+                        size = 0;
+                    }
+                    let n = t.add_child_deferred(parent, r.name, false, size as u64);
+                    if pending_parent == Some(parent) {
+                        pending_size = pending_size.saturating_add(size as u64);
+                        pending_files += 1;
+                    } else {
+                        if let Some(p) = pending_parent {
+                            t.propagate_delta(p, pending_size, pending_files);
+                        }
+                        pending_parent = Some(parent);
+                        pending_size = size as u64;
+                        pending_files = 1;
+                    }
+                    self.progress.files += 1;
+                    self.progress.bytes += size;
+                    self.last_node = n;
+                }
+            }
+        }
+        if let Some(p) = pending_parent {
+            t.propagate_delta(p, pending_size, pending_files);
         }
     }
 
     pub(crate) fn apply(&mut self, t: &mut Live, r: FindRecord) {
-        self.progress.entries += 1;
-        let bytes = r.blocks.saturating_mul(512);
-        if r.depth == 0 {
-            if r.kind == b'd' {
-                t.add_own_size(0, bytes as u64);
-                self.progress.bytes += bytes;
-            }
-            return;
-        }
-        if r.depth > self.stack.len() || r.name.contains('/') {
-            self.bad += 1;
-            return;
-        }
-        let parent = self.stack[r.depth - 1];
-        let parent_rel = self.rels[r.depth - 1].clone();
-        self.stack.truncate(r.depth);
-        self.rels.truncate(r.depth);
-        match r.kind {
-            b'd' => {
-                let rel = join_rel(&parent_rel, &r.name);
-                let n = t.add_child(parent, r.name.clone(), true, 0);
-                t.add_own_size(n, bytes as u64);
-                self.stack.push(n);
-                self.rels.push(rel.clone());
-                self.dirs.insert(rel, n);
-                self.progress.directories += 1;
-                self.progress.bytes += bytes;
-            }
-            b'l' => return, // symlinks are not followed or counted
-            _ => {
-                let mut size = bytes;
-                if r.kind == b'h' && !self.seen.insert(r.inode.clone()) {
-                    size = 0;
-                }
-                t.add_child(parent, r.name.clone(), false, size as u64);
-                self.progress.files += 1;
-                self.progress.bytes += size;
-            }
-        }
-        self.last_dir = parent_rel;
-        self.last_name = r.name;
+        let mut one = vec![r];
+        self.apply_batch(t, &mut one);
     }
 
-    /// The deepest scanned folder at or above `rel`.
+    /// The deepest scanned folder at or above `rel` (test helper).
+    #[cfg(test)]
     pub(crate) fn nearest(&self, rel: &str) -> usize {
         let mut rel = rel;
         loop {
-            if let Some(&n) = self.dirs.get(rel) {
+            if let Some(&n) = self.test_dirs.get(rel) {
                 return n;
             }
             if rel.is_empty() {
@@ -206,10 +277,6 @@ impl FindBuilder {
             }
             rel = split_rel(rel).0;
         }
-    }
-
-    fn current_path(&self, root: &str) -> String {
-        join_remote(root, &join_rel(&self.last_dir, &self.last_name))
     }
 }
 
@@ -225,24 +292,36 @@ pub(crate) fn consume_find_stream<R: Read>(
     let mut r = BufReader::with_capacity(256 << 10, src);
     let mut batch: Vec<FindRecord> = Vec::with_capacity(4096);
     let mut line = Vec::with_capacity(256);
-    let root = tree.root_path().to_string();
-    let flush = |batch: &mut Vec<FindRecord>, b: &mut FindBuilder| -> bool {
-        if batch.is_empty() {
+    let mut last_report: Option<Instant> = None;
+    let mut reported_entries: u64 = 0;
+    let mut flush = |batch: &mut Vec<FindRecord>, b: &mut FindBuilder, force_report: bool| -> bool {
+        let has_records = !batch.is_empty();
+        let should_report = report.is_some()
+            && ((force_report && (has_records || b.progress.entries != reported_entries || last_report.is_none()))
+                || (has_records && last_report.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)));
+        if !has_records && !should_report {
             return true;
         }
-        let live = tree.with_live(|t| {
-            for rec in batch.drain(..) {
-                b.apply(t, rec);
+        let current_path = tree.with_live(|t| {
+            if has_records {
+                b.apply_batch(t, batch);
+            }
+            if should_report {
+                Some(t.node_path(b.last_node))
+            } else {
+                None
             }
         });
         batch.clear();
-        if live.is_none() {
+        let Some(current_path) = current_path else {
             return false; // the results were closed
-        }
-        if let Some(report) = report {
+        };
+        if let (Some(report), Some(cur)) = (report, current_path) {
             let mut p = b.progress.clone();
-            p.current_path = b.current_path(&root);
+            p.current_path = cur;
             report(&p);
+            last_report = Some(Instant::now());
+            reported_entries = b.progress.entries;
         }
         true
     };
@@ -263,7 +342,7 @@ pub(crate) fn consume_find_stream<R: Read>(
             }
         }
         if batch.len() >= 4096 || r.buffer().is_empty() || eof {
-            if !flush(&mut batch, b) || cancel.is_cancelled() {
+            if !flush(&mut batch, b, eof) || cancel.is_cancelled() {
                 return Err(SCAN_CANCELLED.into());
             }
         }
@@ -312,45 +391,22 @@ pub(crate) fn collect_find_errors(stderr: &str) -> FindErrors {
     e
 }
 
-/// Decodes a stream of zstd frames (pure Rust).
+/// Decodes a stream of zstd frames using native libzstd.
 pub(crate) struct ZstdStream<R: BufRead> {
-    src: R,
-    dec: Option<ruzstd::decoding::FrameDecoder>,
+    dec: io::Result<zstd::stream::read::Decoder<'static, R>>,
 }
 
 impl<R: BufRead> ZstdStream<R> {
     pub(crate) fn new(src: R) -> Self {
-        ZstdStream { src, dec: None }
+        ZstdStream { dec: zstd::stream::read::Decoder::with_buffer(src) }
     }
 }
 
 impl<R: BufRead> Read for ZstdStream<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let ZstdStream { src, dec } = self;
-            if dec.is_none() {
-                if src.fill_buf()?.is_empty() {
-                    return Ok(0);
-                }
-                let mut d = FrameDecoder::new();
-                d.init(&mut *src).map_err(io::Error::other)?;
-                *dec = Some(d);
-            }
-            let d = dec.as_mut().expect("decoder");
-            while d.can_collect() < buf.len() && !d.is_finished() {
-                let want = buf.len() - d.can_collect();
-                d.decode_blocks(&mut *src, BlockDecodingStrategy::UptoBytes(want)).map_err(io::Error::other)?;
-            }
-            let n = d.read(buf)?;
-            if n == 0 && d.is_finished() {
-                *dec = None;
-                continue;
-            }
-            return Ok(n);
+        match &mut self.dec {
+            Ok(d) => d.read(buf),
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
         }
     }
 }
@@ -437,13 +493,16 @@ pub(crate) fn shell_scan(
         result.error_count += 1;
         result.errors.push(format!("{} unreadable entries in the server's listing", b.bad));
     }
-    let root = tree.root_path().to_string();
-    tree.with_live(|t| {
-        for p in &problems.paths {
-            if let Some(rel) = relative_to(&root, p) {
-                t.mark_incomplete(b.nearest(rel));
+    if !problems.paths.is_empty() {
+        let root = tree.root_path().to_string();
+        tree.with_live(|t| {
+            for p in &problems.paths {
+                if let Some(rel) = relative_to(&root, p) {
+                    let node = t.nearest(rel);
+                    t.mark_incomplete(node);
+                }
             }
-        }
-    });
+        });
+    }
     (true, Ok(()))
 }

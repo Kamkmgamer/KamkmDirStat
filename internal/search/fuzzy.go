@@ -1,6 +1,8 @@
 package search
 
 import (
+	"cmp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -22,6 +24,12 @@ func parseTokens(text string) []token {
 			}
 		}
 		toks = append(toks, t)
+	}
+	// Longest (most selective) tokens first so non-matches reject early.
+	if len(toks) > 1 {
+		slices.SortStableFunc(toks, func(a, b token) int {
+			return cmp.Compare(len(b.b), len(a.b))
+		})
 	}
 	return toks
 }
@@ -52,6 +60,37 @@ func matchAll(name, s []byte, toks []token, pos *[]int) (int, bool) {
 		total += score
 	}
 	return total, true
+}
+
+// subseqAll reports whether every token's bytes appear in order in s, skipping backward
+// window tightening and scoring (used when sorting by size).
+func subseqAll(s []byte, toks []token) bool {
+	for _, t := range toks {
+		if !subseqToken(s, t.b) {
+			return false
+		}
+	}
+	return true
+}
+
+func subseqToken(s, tok []byte) bool {
+	n, m := len(s), len(tok)
+	if m == 0 {
+		return true
+	}
+	if m > n {
+		return false
+	}
+	pi := 0
+	for i := 0; i < n; i++ {
+		if lowerASCII(s[i]) == tok[pi] {
+			pi++
+			if pi == m {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func lowerASCII(c byte) byte {

@@ -690,7 +690,7 @@ fn general(s: &AppState, p: Palette, body: El, width: f32) -> El {
                 ], p, |s, mode| s.settings.chart_smoothing = mode),
                 p,
             )))
-        .child(text("Drag a slider or use the arrow keys to adjust by 0.1 seconds. Activity always shows the last minute.")
+        .child(text("Drag a slider or use the arrow keys to adjust by 0.1 seconds. Activity always shows the last minute, and Processes updates at most every 2 seconds to stay readable.")
             .font(fs(12.5)).color(p.text_muted).w_full().wrap())
         .child(behavior)
 }

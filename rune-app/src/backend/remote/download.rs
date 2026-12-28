@@ -70,7 +70,7 @@ pub fn download_remote(session: &Session, remote_path: &str, cancel: &AtomicBool
         let base = opened_dir()?;
         let dir = new_copy_dir(&base)?;
         let local = dir.join(local_file_name(base_name(remote_path)));
-        let copied = sftp.download(remote_path, &local, &mut |d, _| done.store(d, Ordering::Relaxed), cancel);
+        let copied = sftp.download_with_stat(remote_path, &local, &info, &mut |d, _| done.store(d, Ordering::Relaxed), cancel);
         match copied {
             Ok(_) if cancel.load(Ordering::Relaxed) => {
                 let _ = std::fs::remove_dir_all(&dir);

@@ -60,6 +60,7 @@ fn icon(key: &'static str, label: &str, glyph: El, selected: bool) -> El {
         })
         .child(glyph)
 }
+
 fn chip(key: impl Into<String>, label: &str, active: bool) -> El {
     row()
         .key(key.into())
@@ -86,6 +87,7 @@ fn chip(key: impl Into<String>, label: &str, active: bool) -> El {
                 .truncate(),
         )
 }
+
 fn change(f: impl Fn(&mut Deck) + 'static) -> impl Fn(&mut AppState) {
     move |s| {
         if let Some(d) = s.explorer.media.deck_mut() {
@@ -94,6 +96,7 @@ fn change(f: impl Fn(&mut Deck) + 'static) -> impl Fn(&mut AppState) {
         }
     }
 }
+
 fn label(value: impl Into<String>) -> El {
     text(value.into())
         .font(fs_medium(12.))
@@ -101,28 +104,30 @@ fn label(value: impl Into<String>) -> El {
         .min_w(0.)
         .truncate()
 }
+
 fn section(value: &str) -> El {
     text(value.to_owned()).font(fs_bold(13.)).color(INK).pt(8.)
 }
+
 fn glyph(d: &'static str) -> El {
     icons::svg_stroke(d, 17., INK)
 }
 
 fn slider(d: &Deck, width: f32, volume: bool) -> El {
-    let p = &d.player;
+    let p = d.player.as_ref();
     let (key, title, v, max) = if volume {
         (
             "media-volume",
             "Volume",
-            if p.muted() { 0. } else { p.volume() as f64 },
+            p.map_or(1., |p| if p.muted() { 0. } else { p.volume() as f64 }),
             1.,
         )
     } else {
         (
             "media-seek",
             "Playback position",
-            p.time(),
-            p.duration().unwrap_or(0.),
+            p.map_or(0., Player::time),
+            p.and_then(Player::duration).unwrap_or(0.),
         )
     };
     let max = max.max(0.001);
@@ -167,7 +172,7 @@ fn slider(d: &Deck, width: f32, volume: bool) -> El {
                         fraction
                     },
                 );
-            } else if let Some(total) = p.duration() {
+            } else if let Some(total) = p.duration().filter(|t| *t > 0.) {
                 let at = total * f64::from(fraction);
                 match drag.phase {
                     Phase::Down => {
@@ -203,8 +208,60 @@ fn slider(d: &Deck, width: f32, volume: bool) -> El {
     )
 }
 
-fn header(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
-    let e = s.explorer.entry(index);
+fn open_external(s: &mut AppState, source: ViewerSource) {
+    match source {
+        ViewerSource::Local(index) => {
+            if index < s.explorer.order.len() {
+                let path = s.explorer.full(index);
+                s.explorer.media.close();
+                shell_open(s, path, OpenAction::Open);
+            }
+        }
+        ViewerSource::LocalExternal => {
+            if let Some(path) = s
+                .explorer
+                .media
+                .deck()
+                .and_then(|d| d.source.local_path())
+                .map(|p| p.to_string_lossy().into_owned())
+            {
+                s.explorer.media.close();
+                shell_open(s, path, OpenAction::Open);
+            }
+        }
+        ViewerSource::Url(_) => {
+            if let Some(target_url) = s
+                .explorer
+                .media
+                .deck()
+                .and_then(|d| d.source.url())
+                .map(str::to_owned)
+                .filter(|u| url::is_http_url(u))
+            {
+                if let Err(err) = open::that_detached(&target_url) {
+                    crate::ui::storage_state::toast_error(
+                        s,
+                        format!("Could not open URL in browser: {err}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn header(s: &AppState, d: &Deck, source: ViewerSource, width: f32) -> El {
+    let is_url = matches!(source, ViewerSource::Url(_));
+    let title = match source {
+        ViewerSource::Local(index) if index < s.explorer.order.len() => {
+            s.explorer.entry(index).name.to_string()
+        }
+        _ => d.source.title(),
+    };
+    let back_label = if is_url {
+        "Close player (Esc)"
+    } else {
+        "Back to folder (Esc)"
+    };
     let mut head = row()
         .w_full()
         .h(54.)
@@ -213,16 +270,11 @@ fn header(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
         .gap(7.)
         .fill(BAR)
         .child(
-            icon(
-                "media-close",
-                "Back to folder (Esc)",
-                icons::back(17., INK),
-                false,
-            )
-            .on_press(|s: &mut AppState| s.explorer.media.close()),
+            icon("media-close", back_label, icons::back(17., INK), false)
+                .on_press(|s: &mut AppState| s.explorer.media.close()),
         )
         .child(
-            text(e.name.to_string())
+            text(title)
                 .font(fs_medium(14.))
                 .color(INK)
                 .grow(1.)
@@ -230,29 +282,91 @@ fn header(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
                 .truncate(),
         );
     if width > 670. {
-        if let Some((w, h)) = d.player.natural_size() {
+        if let Some((w, h)) = d.player.as_ref().and_then(Player::natural_size) {
             head = head.child(label(format!("{w} × {h}")));
         }
-        head = head.child(label(crate::format::format_bytes(e.size)).pr(8.));
+        match source {
+            ViewerSource::Local(index) if index < s.explorer.order.len() => {
+                head = head.child(
+                    label(crate::format::format_bytes(s.explorer.entry(index).size)).pr(8.),
+                );
+            }
+            ViewerSource::Url(_) => {
+                if let Some(raw_url) = d.source.url() {
+                    let host = url::url_host(raw_url);
+                    if !host.is_empty() {
+                        head = head.child(
+                            row()
+                                .px(8.)
+                                .h(24.)
+                                .center_y()
+                                .radius(6.)
+                                .fill(LIFT)
+                                .child(label(host)),
+                        );
+                    }
+                }
+            }
+            ViewerSource::LocalExternal | ViewerSource::Local(_) => {}
+        }
+    }
+    head = head.child(
+        icon(
+            "media-open-url",
+            if cfg!(target_os = "macos") {
+                "Open media URL (⌘N)"
+            } else {
+                "Open media URL (Ctrl+N)"
+            },
+            glyph("M6.5 9.5 9.5 6.5M5 7.5 3.5 9a2.8 2.8 0 0 0 4 4L9 11.5M11 8.5 12.5 7a2.8 2.8 0 0 0-4-4L7 4.5"),
+            s.explorer.media.url_dialog.is_some(),
+        )
+        .on_press_tx(open_url_dialog),
+    );
+    if is_url {
+        head = head.child(
+            icon(
+                "media-copy-url",
+                "Copy URL",
+                glyph("M5.5 5.5h8v8h-8ZM3 10.5H2.5v-8h8V3"),
+                false,
+            )
+            .on_press_tx(|s: &mut AppState, tx| {
+                if let Some(u) = s
+                    .explorer
+                    .media
+                    .deck()
+                    .and_then(|d| d.source.url())
+                    .map(str::to_owned)
+                {
+                    tx.copy(u);
+                    crate::ui::storage_state::toast(s, "Copied media URL to clipboard.");
+                }
+            }),
+        );
     }
     let queue = d.panel == Some(Panel::Queue);
     head.child(
         icon(
             "media-external",
-            "Open externally",
+            if is_url {
+                "Open in browser"
+            } else {
+                "Open externally"
+            },
             glyph("M9 2h5v5M14 2 7 9M6 3H2v11h11v-4"),
             false,
         )
-        .on_press(move |s: &mut AppState| {
-            let path = s.explorer.full(index);
-            s.explorer.media.close();
-            shell_open(s, path, OpenAction::Open);
-        }),
+        .on_press(move |s: &mut AppState| open_external(s, source)),
     )
     .child(
         icon(
             "media-queue",
-            "Folder queue (Q)",
+            if is_url {
+                "URL playlist (Q)"
+            } else {
+                "Folder queue (Q)"
+            },
             icons::list(18., if queue { ACCENT } else { INK }),
             queue,
         )
@@ -274,9 +388,11 @@ fn header(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
 }
 
 fn transport(d: &Deck, width: f32) -> El {
-    let p = &d.player;
-    let playing = p.is_playing();
-    let muted = p.muted() || p.volume() == 0.;
+    let p = d.player.as_ref();
+    let playing = p.is_some_and(Player::is_playing);
+    let muted = p.is_some_and(|p| p.muted() || p.volume() == 0.);
+    let vol_pct = p.map_or(100., |p| if muted { 0. } else { p.volume() * 100. });
+    let rate = p.map_or(1., Player::rate);
     let mut audio = row().center_y().gap(6.).grow(1.).min_w(0.).child(
         icon(
             "media-mute",
@@ -289,7 +405,7 @@ fn transport(d: &Deck, width: f32) -> El {
             false,
         )
         .on_press(change(|d| {
-            let p = &d.player;
+            let Some(p) = &d.player else { return };
             if p.volume() == 0. {
                 player::volume(p, 0.5)
             } else {
@@ -301,13 +417,7 @@ fn transport(d: &Deck, width: f32) -> El {
         audio = audio.child(slider(d, if width > 720. { 94. } else { 62. }, true));
     }
     if width > 720. {
-        audio = audio.child(
-            label(format!(
-                "{:.0}%",
-                if muted { 0. } else { p.volume() * 100. }
-            ))
-            .pl(5.),
-        );
+        audio = audio.child(label(format!("{vol_pct:.0}%")).pl(5.));
     }
     let mut center = row().center_y().gap(if width > 650. { 12. } else { 5. });
     let jump = |forward| {
@@ -341,7 +451,9 @@ fn transport(d: &Deck, width: f32) -> El {
             false,
         )
         .on_press(change(move |d| {
-            skip(&d.player, if forward { 10. } else { -10. })
+            if let Some(p) = &d.player {
+                skip(p, if forward { 10. } else { -10. });
+            }
         }))
     };
     center = center.child(jump(false));
@@ -373,7 +485,11 @@ fn transport(d: &Deck, width: f32) -> El {
         .radius(23.)
         .fill(ACCENT)
         .hover(INK)
-        .on_press(change(|d| toggle(&d.player))),
+        .on_press(change(|d| {
+            if let Some(p) = &d.player {
+                toggle(p);
+            }
+        })),
     );
     if width > 480. {
         center = center.child(skip_btn(true));
@@ -382,7 +498,7 @@ fn transport(d: &Deck, width: f32) -> El {
     let mut tools = row().grow(1.).min_w(0.).justify_end().center_y().gap(4.);
     if width > 600. {
         tools = tools.child(
-            chip("media-speed", &format!("{}×", p.rate()), p.rate() != 1.)
+            chip("media-speed", &format!("{rate}×"), rate != 1.)
                 .help("Playback speed ([ and ])")
                 .on_press(|s: &mut AppState| player::panel(s, Panel::Playback)),
         );
@@ -406,13 +522,25 @@ fn transport(d: &Deck, width: f32) -> El {
             )
             .on_press(|s: &mut AppState| player::panel(s, Panel::Playback)),
         );
+    let end_label = match p {
+        Some(p) => match p.duration() {
+            Some(dur) if dur > 0. => time_label(dur),
+            _ if matches!(p.state(), PlayerState::Playing | PlayerState::Ready)
+                && !d.source.is_local() =>
+            {
+                "Live".into()
+            }
+            _ => "—".into(),
+        },
+        None => "—".into(),
+    };
     let times = row()
         .w_full()
         .gap(14.)
         .center_y()
-        .child(label(time_label(p.time())).w(56.))
+        .child(label(time_label(p.map_or(0., Player::time))).w(56.))
         .child(slider(d, width - 180., false))
-        .child(label(p.duration().map_or_else(|| "—".into(), time_label)).w(56.));
+        .child(label(end_label).w(56.));
     col()
         .w_full()
         .fill(BAR)
@@ -432,16 +560,18 @@ fn transport(d: &Deck, width: f32) -> El {
 }
 
 fn playback(d: &Deck) -> El {
-    let p = &d.player;
+    let p = d.player.as_ref();
+    let rate_now = p.map_or(1., Player::rate);
     let mut rates = row().w_full().gap(5.).flex_wrap();
     for rate in [0.5, 0.75, 1., 1.25, 1.5, 2.] {
         rates = rates.child(
-            chip(
-                format!("rate-{rate}"),
-                &format!("{rate}×"),
-                p.rate() == rate,
-            )
-            .on_press(change(move |d| d.player.set_rate(rate))),
+            chip(format!("rate-{rate}"), &format!("{rate}×"), rate_now == rate).on_press(change(
+                move |d| {
+                    if let Some(p) = &d.player {
+                        p.set_rate(rate);
+                    }
+                },
+            )),
         );
     }
     let mut body = col()
@@ -458,7 +588,7 @@ fn playback(d: &Deck) -> El {
                         .help("Slow down ([)")
                         .on_press(change(|d| d.speed(-0.25))),
                 )
-                .child(label(format!("{}×", p.rate())))
+                .child(label(format!("{rate_now}×")))
                 .child(
                     chip("rate-more", "+", false)
                         .help("Speed up (])")
@@ -472,7 +602,7 @@ fn playback(d: &Deck) -> El {
                 "media-repeat",
                 match d.repeat {
                     Repeat::Off => "Stop after queue",
-                    Repeat::One => "Repeat current file",
+                    Repeat::One => "Repeat current item",
                     Repeat::All => "Repeat queue",
                 },
                 d.repeat != Repeat::Off,
@@ -508,7 +638,7 @@ fn playback(d: &Deck) -> El {
             );
         }
     }
-    if !p.is_audio() {
+    if p.is_some_and(|p| !p.is_audio()) {
         body = body
             .child(section("Picture"))
             .child(
@@ -529,23 +659,42 @@ fn playback(d: &Deck) -> El {
                     .child(
                         chip("media-step-back", "−1 frame", false)
                             .help("Previous frame (,)")
-                            .on_press(change(|d| d.player.step(-1))),
+                            .on_press(change(|d| {
+                                if let Some(p) = &d.player {
+                                    p.step(-1);
+                                }
+                            })),
                     )
                     .child(
                         chip("media-step", "Next frame", false)
                             .help("Next frame (.)")
-                            .on_press(change(|d| d.player.step(1))),
+                            .on_press(change(|d| {
+                                if let Some(p) = &d.player {
+                                    p.step(1);
+                                }
+                            })),
                     ),
             );
-        if let Some(frame) = p.frame_duration().filter(|t| *t > 0.) {
+        if let Some(frame) = p.and_then(Player::frame_duration).filter(|t| *t > 0.) {
             body = body.child(label(format!("{:.2} fps", 1. / frame)));
         }
     }
-    body.child(section("Keyboard")).child(text("Space   Play or pause\n←  →     Seek five seconds\n↑  ↓       Adjust volume\n0 – 9    Jump by percentage\nF          Fullscreen").font(fs(12.)).color(DIM))
+    let url_hint = if cfg!(target_os = "macos") {
+        "⌘V        Paste URL to play\n⌘N        Open media URL"
+    } else {
+        "Ctrl+V   Paste URL to play\nCtrl+N   Open media URL"
+    };
+    body.child(section("Keyboard")).child(
+        text(format!(
+            "Space   Play or pause\n←  →     Seek five seconds\n↑  ↓       Adjust volume\n0 – 9    Jump by percentage\nF          Fullscreen\n{url_hint}"
+        ))
+        .font(fs(12.))
+        .color(DIM),
+    )
 }
 
 fn tracks_panel(d: &Deck) -> El {
-    let session = d.path.clone();
+    let session = d.source.identity();
     let mut body = col().w_full().gap(8.).child(section("Subtitles"));
     if let Some(status) = d.pending {
         return body
@@ -562,7 +711,12 @@ fn tracks_panel(d: &Deck) -> El {
                 }
                 .filter("Subtitles", &["srt", "vtt"]);
                 tx.open_file(options, move |s: &mut AppState, result, _| {
-                    if let Some(deck) = s.explorer.media.deck_mut().filter(|d| d.path == source) {
+                    if let Some(deck) = s
+                        .explorer
+                        .media
+                        .deck_mut()
+                        .filter(|d| d.source.identity() == source)
+                    {
                         match result {
                             Ok(Some(path)) => deck.load(path),
                             Ok(None) => {}
@@ -598,6 +752,14 @@ fn tracks_panel(d: &Deck) -> El {
                             .on_press(change(|d| d.delay_ms += 100)),
                     ),
             );
+    }
+    if !d.source.is_local() {
+        return body.child(
+            text("Drop an .srt or .vtt file onto the player to load subtitles for this stream.")
+                .font(fs(12.))
+                .color(DIM)
+                .wrap(),
+        );
     }
     let Some(t) = &d.tracks else { return body };
     for (idx, name) in &t.subtitles {
@@ -643,7 +805,8 @@ fn tracks_panel(d: &Deck) -> El {
     }
     if !t.chapters.is_empty() {
         body = body.child(section("Chapters"));
-        let current = t.chapters.partition_point(|(at, _)| *at <= d.player.time());
+        let now = d.player.as_ref().map_or(0., Player::time);
+        let current = t.chapters.partition_point(|(at, _)| *at <= now);
         for (n, (at, name)) in t.chapters.iter().enumerate().take(256) {
             let at = *at;
             body = body.child(
@@ -652,7 +815,11 @@ fn tracks_panel(d: &Deck) -> El {
                     &format!("{}   {name}", time_label(at)),
                     n + 1 == current,
                 )
-                .on_press(change(move |d| d.player.seek(at))),
+                .on_press(change(move |d| {
+                    if let Some(p) = &d.player {
+                        p.seek(at);
+                    }
+                })),
             );
         }
     }
@@ -667,9 +834,13 @@ fn tracks_panel(d: &Deck) -> El {
     body
 }
 
-fn drawer(s: &AppState, d: &Deck, index: usize, kind: Panel) -> El {
+fn drawer(s: &AppState, d: &Deck, source: ViewerSource, kind: Panel) -> El {
     let title = match kind {
-        Panel::Queue => format!("Queue  ·  {}", d.queue(s).len()),
+        Panel::Queue => match source {
+            ViewerSource::Local(_) => format!("Queue  ·  {}", d.queue(s).len()),
+            ViewerSource::Url(_) => format!("Playlist  ·  {}", s.explorer.media.url_queue.len()),
+            ViewerSource::LocalExternal => "Queue  ·  1".into(),
+        },
         Panel::Playback => "Playback".into(),
         Panel::Tracks => "Tracks & chapters".into(),
     };
@@ -704,34 +875,89 @@ fn drawer(s: &AppState, d: &Deck, index: usize, kind: Panel) -> El {
         pane = pane.child(text(e.clone()).font(fs(12.)).color(ACCENT).wrap());
     }
     let list = match kind {
-        Panel::Queue => {
-            let count = d.queue(s).len();
-            col()
-                .w_full()
-                .growth(rune::GrowthSpec::default())
-                .virtual_rows_version((index, s.explorer.generation, s.explorer.revision))
-                .virtual_rows(
-                    count,
-                    38.,
-                    |_: &AppState, n| format!("media-item-{n}").into(),
-                    move |s: &AppState, n| {
-                        let Some(&i) = s.explorer.media.deck().and_then(|d| d.queue(s).get(n))
-                        else {
-                            return el();
-                        };
-                        let title = s.explorer.entry(i).name.to_string();
+        Panel::Queue => match source {
+            ViewerSource::Local(index) => {
+                let count = d.queue(s).len();
+                col()
+                    .w_full()
+                    .growth(rune::GrowthSpec::default())
+                    .virtual_rows_version((index, s.explorer.generation, s.explorer.revision))
+                    .virtual_rows(
+                        count,
+                        38.,
+                        |_: &AppState, n| format!("media-item-{n}").into(),
+                        move |s: &AppState, n| {
+                            let Some(&i) =
+                                s.explorer.media.deck().and_then(|d| d.queue(s).get(n))
+                            else {
+                                return el();
+                            };
+                            let title = s.explorer.entry(i).name.to_string();
+                            row()
+                                .w_full()
+                                .h(38.)
+                                .px(9.)
+                                .radius(7.)
+                                .center_y()
+                                .gap(9.)
+                                .role("button")
+                                .focusable(true)
+                                .label(&title)
+                                .help(&title)
+                                .fill(if i == index {
+                                    with_alpha(ACCENT, 0.12)
+                                } else {
+                                    BAR
+                                })
+                                .hover(LIFT)
+                                .child(label((n + 1).to_string()))
+                                .child(
+                                    text(title)
+                                        .font(fs_medium(12.))
+                                        .color(if i == index { ACCENT } else { INK })
+                                        .min_w(0.)
+                                        .grow(1.)
+                                        .truncate(),
+                                )
+                                .on_press(move |s: &mut AppState| {
+                                    if i != index {
+                                        open(s, i);
+                                    }
+                                })
+                        },
+                    )
+            }
+            ViewerSource::Url(current_idx) => {
+                let mut actions = row().w_full().gap(6.).pb(4.).child(
+                    chip("media-queue-add", "+ Open URL…", false)
+                        .grow(1.)
+                        .on_press_tx(open_url_dialog),
+                );
+                if s.explorer.media.url_queue.len() > 1 {
+                    actions = actions.child(chip("media-queue-clear", "Clear", false).on_press(
+                        |s: &mut AppState| {
+                            clear_url_queue_except_current(s);
+                        },
+                    ));
+                }
+                let mut items = col().w_full().gap(3.).child(actions);
+                for (n, entry) in s.explorer.media.url_queue.iter().enumerate() {
+                    let active = n == current_idx;
+                    let host = url::url_host(&entry.url);
+                    items = items.child(
                         row()
+                            .key(format!("media-url-item-{n}"))
                             .w_full()
-                            .h(38.)
+                            .h(46.)
                             .px(9.)
                             .radius(7.)
                             .center_y()
                             .gap(9.)
                             .role("button")
                             .focusable(true)
-                            .label(&title)
-                            .help(&title)
-                            .fill(if i == index {
+                            .label(&entry.title)
+                            .help(&entry.url)
+                            .fill(if active {
                                 with_alpha(ACCENT, 0.12)
                             } else {
                                 BAR
@@ -739,21 +965,54 @@ fn drawer(s: &AppState, d: &Deck, index: usize, kind: Panel) -> El {
                             .hover(LIFT)
                             .child(label((n + 1).to_string()))
                             .child(
-                                text(title)
-                                    .font(fs_medium(12.))
-                                    .color(if i == index { ACCENT } else { INK })
+                                col()
                                     .min_w(0.)
                                     .grow(1.)
-                                    .truncate(),
+                                    .gap(2.)
+                                    .child(
+                                        text(entry.title.clone())
+                                            .font(fs_medium(12.))
+                                            .color(if active { ACCENT } else { INK })
+                                            .min_w(0.)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        text(host)
+                                            .font(fs(11.))
+                                            .color(DIM)
+                                            .min_w(0.)
+                                            .truncate(),
+                                    ),
                             )
                             .on_press(move |s: &mut AppState| {
-                                if i != index {
-                                    open(s, i);
+                                if !active {
+                                    open_url_at(s, n);
                                 }
-                            })
-                    },
-                )
-        }
+                            }),
+                    );
+                }
+                items
+            }
+            ViewerSource::LocalExternal => col().w_full().gap(6.).child(
+                row()
+                    .w_full()
+                    .h(38.)
+                    .px(9.)
+                    .radius(7.)
+                    .center_y()
+                    .gap(9.)
+                    .fill(with_alpha(ACCENT, 0.12))
+                    .child(label("1"))
+                    .child(
+                        text(d.source.title())
+                            .font(fs_medium(12.))
+                            .color(ACCENT)
+                            .min_w(0.)
+                            .grow(1.)
+                            .truncate(),
+                    ),
+            ),
+        },
         Panel::Playback => playback(d),
         Panel::Tracks => tracks_panel(d),
     };
@@ -768,8 +1027,8 @@ fn drawer(s: &AppState, d: &Deck, index: usize, kind: Panel) -> El {
     )
 }
 
-fn stage(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
-    let p = &d.player;
+fn stage(s: &AppState, d: &Deck, source: ViewerSource, width: f32) -> El {
+    let is_url = matches!(source, ViewerSource::Url(_));
     let mut stage = col()
         .key("media-stage")
         .w_full()
@@ -779,40 +1038,86 @@ fn stage(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
         .center()
         .fill(Color::BLACK)
         .clip_rounded(0.)
-        .on_press(change(|d| toggle(&d.player)))
+        .on_press(change(|d| {
+            if let Some(p) = &d.player {
+                toggle(p);
+            }
+        }))
         .on_double_press_tx(player::fullscreen);
     if s.explorer.media.immersive {
         stage = stage.on_pointer_move(change_motion);
     }
-    if let PlayerState::Failed(reason) = p.state() {
-        return stage
+    if let Some(status) = d.resolving {
+        let mut loading = stage
+            .gap(10.)
             .child(
-                text("Unable to play this file")
-                    .font(fs_bold(17.))
-                    .color(INK),
+                el().size(76., 76.)
+                    .radius(38.)
+                    .fill(with_alpha(ACCENT, 0.12))
+                    .center()
+                    .child(icons::preview(32., ACCENT)),
             )
-            .child(
-                text(reason)
-                    .max_w((width - 40.).clamp(100., 440.))
-                    .font(fs(13.))
+            .child(text(status).font(fs_bold(16.)).color(INK));
+        if let Some(raw_url) = d.source.url() {
+            loading = loading.child(
+                text(raw_url.to_owned())
+                    .max_w((width - 48.).clamp(120., 520.))
+                    .font(fs(12.))
                     .color(DIM)
-                    .wrap()
-                    .py(10.),
-            )
-            .child(chip("media-fallback", "Open externally", false).on_press(
-                move |s: &mut AppState| {
-                    let path = s.explorer.full(index);
-                    s.explorer.media.close();
-                    shell_open(s, path, OpenAction::Open);
-                },
-            ));
+                    .truncate(),
+            );
+        }
+        return loading.child(
+            chip("media-resolve-cancel", "Cancel", false).on_press(change(Deck::cancel)),
+        );
+    }
+    if let Some(reason) = &d.resolve_error {
+        return error_stage(stage, source, is_url, reason, width);
+    }
+    let Some(p) = &d.player else {
+        return stage;
+    };
+    if let PlayerState::Failed(reason) = p.state() {
+        return error_stage(stage, source, is_url, &reason, width);
     }
     if p.is_audio() {
-        stage=stage.fill(Color{r:0.003,g:0.004,b:0.008,a:1.}).gap(14.)
-            .child(el().size(104.,104.).radius(52.).fill(with_alpha(ACCENT,0.1)).center()
-                .child(icons::svg_stroke("M6 11.5V4l7-2v8M6 6.5l7-2M6 11.5a2 2 0 1 1-4 0 2 2 0 1 1 4 0M13 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0",42.,ACCENT)))
-            .child(text(d.path.file_stem().unwrap_or_default().to_string_lossy().into_owned()).max_w((width-40.).max(70.)).font(fs_bold(19.)).color(INK).truncate())
-            .child(label(s.explorer.entry(index).extension().to_uppercase()));
+        let badge = match source {
+            ViewerSource::Local(index) if index < s.explorer.order.len() => {
+                s.explorer.entry(index).extension().to_uppercase()
+            }
+            _ => d.source.audio_badge(),
+        };
+        let mut audio_stage = stage
+            .fill(Color {
+                r: 0.003,
+                g: 0.004,
+                b: 0.008,
+                a: 1.,
+            })
+            .gap(14.)
+            .child(
+                el().size(104., 104.)
+                    .radius(52.)
+                    .fill(with_alpha(ACCENT, 0.1))
+                    .center()
+                    .child(icons::svg_stroke(
+                        "M6 11.5V4l7-2v8M6 6.5l7-2M6 11.5a2 2 0 1 1-4 0 2 2 0 1 1 4 0M13 10a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+                        42.,
+                        ACCENT,
+                    )),
+            )
+            .child(
+                text(d.source.audio_stem())
+                    .max_w((width - 40.).max(70.))
+                    .font(fs_bold(19.))
+                    .color(INK)
+                    .truncate(),
+            )
+            .child(label(badge));
+        if p.state() == PlayerState::Loading && is_url {
+            audio_stage = audio_stage.child(label("Buffering stream…"));
+        }
+        stage = audio_stage;
     } else {
         stage = stage.video(
             p,
@@ -822,6 +1127,20 @@ fn stage(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
                 SurfaceFit::Fit
             },
         );
+        if p.state() == PlayerState::Loading && p.natural_size().is_none() && is_url {
+            stage = stage.child(
+                row()
+                    .px(14.)
+                    .py(8.)
+                    .radius(8.)
+                    .fill(with_alpha(BAR, 0.85))
+                    .child(
+                        text("Loading stream…")
+                            .font(fs_medium(13.))
+                            .color(INK),
+                    ),
+            );
+        }
     }
     if let Some(cue) = d.captions.at(p.time() - f64::from(d.delay_ms) / 1000.) {
         stage = stage.justify_end().pb(20.).child(
@@ -841,13 +1160,59 @@ fn stage(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
     }
     stage
 }
+
+fn error_stage(stage: El, source: ViewerSource, is_url: bool, reason: &str, width: f32) -> El {
+    let mut actions = row().gap(8.).center_y();
+    if is_url {
+        actions = actions.child(
+            chip("media-retry", "Retry", true).on_press(change(Deck::retry)),
+        );
+    }
+    actions = actions.child(
+        chip(
+            "media-fallback",
+            if is_url {
+                "Open in browser"
+            } else {
+                "Open externally"
+            },
+            false,
+        )
+        .on_press(move |s: &mut AppState| open_external(s, source)),
+    );
+    if is_url {
+        actions = actions.child(
+            chip("media-try-other-url", "Open another URL", false).on_press_tx(open_url_dialog),
+        );
+    }
+    stage
+        .child(
+            text(if is_url {
+                "Unable to play this URL"
+            } else {
+                "Unable to play this file"
+            })
+            .font(fs_bold(17.))
+            .color(INK),
+        )
+        .child(
+            text(reason.to_owned())
+                .max_w((width - 40.).clamp(100., 480.))
+                .font(fs(13.))
+                .color(DIM)
+                .wrap()
+                .py(10.),
+        )
+        .child(actions)
+}
+
 fn change_motion(s: &mut AppState, _: rune::PointerPress) {
     if let Some(d) = s.explorer.media.deck_mut() {
         d.motion();
     }
 }
 
-pub(super) fn view(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
+pub(super) fn view(s: &AppState, d: &Deck, source: ViewerSource, width: f32) -> El {
     let mut root = col()
         .key("media-viewer")
         .w_full()
@@ -855,7 +1220,7 @@ pub(super) fn view(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
         .min_h(0.)
         .fill(BAR);
     if d.hidden && s.explorer.media.immersive {
-        return root.child(stage(s, d, index, width));
+        return root.child(stage(s, d, source, width));
     }
     let mut middle = row().w_full().grow(1.).min_h(0.);
     let remaining = width - if d.panel.is_some() { 266. } else { 0. };
@@ -865,12 +1230,12 @@ pub(super) fn view(s: &AppState, d: &Deck, index: usize, width: f32) -> El {
                 .grow(1.)
                 .min_w(0.)
                 .h_full()
-                .child(stage(s, d, index, remaining)),
+                .child(stage(s, d, source, remaining)),
         );
     }
     if let Some(panel) = d.panel {
-        middle = middle.child(drawer(s, d, index, panel));
+        middle = middle.child(drawer(s, d, source, panel));
     }
-    root = root.child(header(s, d, index, width)).child(middle);
+    root = root.child(header(s, d, source, width)).child(middle);
     root.child(transport(d, width))
 }

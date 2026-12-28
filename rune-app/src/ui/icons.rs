@@ -397,3 +397,99 @@ pub fn eye_off(size: f32, color: Color) -> El {
         color,
     )
 }
+
+pub fn archive(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.25 3.25h11.5a1 1 0 0 1 1 1v2a.75.75 0 0 1-.75.75H2a.75.75 0 0 1-.75-.75v-2a1 1 0 0 1 1-1ZM3 7v5.5a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 12.5V7 M6.5 9.75h3",
+        size,
+        color,
+    )
+}
+
+pub fn tag(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.5 8.5V3.5a1 1 0 0 1 1-1h5l5.25 5.25a1 1 0 0 1 0 1.41l-4.59 4.59a1 1 0 0 1-1.41 0ZM5.5 5.5h.01",
+        size,
+        color,
+    )
+}
+
+pub fn tray(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.25 9.25h3.25l1 1.75h3l1-1.75h3.25 M2.25 9.25V12.25a1.5 1.5 0 0 0 1.5 1.5h8.5a1.5 1.5 0 0 0 1.5-1.5V9.25L12.25 3.5a1.25 1.25 0 0 0-1.2-.9H4.95a1.25 1.25 0 0 0-1.2.9Z",
+        size,
+        color,
+    )
+}
+
+pub fn diff(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M5.5 2.5v5 M3 5h5 M10.5 2.5v11 M3 11h5 M10.5 8h3",
+        size,
+        color,
+    )
+}
+
+pub fn swap(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3 5.5h10M10.5 3 13 5.5 10.5 8 M13 10.5H3M5.5 8 3 10.5 5.5 13",
+        size,
+        color,
+    )
+}
+
+pub fn bookmark(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M4 2.25h8a1 1 0 0 1 1 1V13.75L8 10.5 3 13.75V3.25a1 1 0 0 1 1-1Z",
+        size,
+        color,
+    )
+}
+
+pub fn port(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M8 2.25a5.75 5.75 0 1 0 0 11.5a5.75 5.75 0 1 0 0-11.5ZM8 5.25a2.75 2.75 0 1 0 0 5.5a2.75 2.75 0 1 0 0-5.5ZM2.5 8h2.75M10.75 8h2.75",
+        size,
+        color,
+    )
+}
+
+pub fn terminal(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M2.5 3h11a1.25 1.25 0 0 1 1.25 1.25v7.5A1.25 1.25 0 0 1 13.5 13h-11a1.25 1.25 0 0 1-1.25-1.25v-7.5A1.25 1.25 0 0 1 2.5 3Z M4.5 6.25 7 8.25 4.5 10.25 M8.5 10.25h3",
+        size,
+        color,
+    )
+}
+
+pub fn chev_down(size: f32, color: Color) -> El {
+    svg_stroke("m4 6 4 4 4-4", size, color)
+}
+
+pub fn down(size: f32, color: Color) -> El {
+    svg_stroke("M8 3v9.5M3.75 8.5 8 12.75l4.25-4.25", size, color)
+}
+
+pub fn maximize(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3 6V3.5A.5.5 0 0 1 3.5 3H6 M10 3h2.5a.5.5 0 0 1 .5.5V6 M13 10v2.5a.5.5 0 0 1-.5.5H10 M6 13H3.5a.5.5 0 0 1-.5-.5V10",
+        size,
+        color,
+    )
+}
+
+pub fn float_panel(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.25 3.25h9.5a1.25 1.25 0 0 1 1.25 1.25v7a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 11.5v-7a1.25 1.25 0 0 1 1.25-1.25Z M2 6h12",
+        size,
+        color,
+    )
+}
+
+pub fn dock_bottom(size: f32, color: Color) -> El {
+    svg_stroke(
+        "M3.25 2.5h9.5a1.25 1.25 0 0 1 1.25 1.25v8.5a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 12.25v-8.5A1.25 1.25 0 0 1 3.25 2.5Z M2 9.25h12",
+        size,
+        color,
+    )
+}

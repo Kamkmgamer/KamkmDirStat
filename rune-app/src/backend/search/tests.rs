@@ -412,3 +412,257 @@ fn legacy_search_tree_uses_go_rules() {
     let r = search_tree(&t, "", SearchKind::All, "mp4, ts", SearchSort::BestMatch, 0);
     assert_eq!(r.total_matched, 2);
 }
+
+#[test]
+fn bit_index_and_incremental_types_stay_consistent_across_updates() {
+    // Build a live index large enough to exercise BitIndex (>= 1024 entries), trigger
+    // BitIndex construction + incremental types tracking, then apply updates/deletions.
+    let x = Index::new_live();
+    x.update(|u| {
+        u.set(5, "C:\\", -1, 0, true);
+        for i in 0..1200i64 {
+            let slot = 100 + i;
+            let (name, size) = match i % 5 {
+                0 => (format!("holiday_{i}.mp4"), 1000 + i),
+                1 => (format!("photo_{i}.jpg"), 500 + i),
+                2 => (format!("report_{i}.pdf"), 250 + i),
+                3 => (format!("café_{i}.txt"), 100 + i),
+                _ => (format!("dir_{i}"), 0),
+            };
+            u.set(slot, &name, 5, size, i % 5 == 4);
+        }
+    });
+    // Force initial BitIndex build and types cache population.
+    assert_eq!(live_run(&x, Query { text: "holiday".into(), ..Default::default() }).total, 240);
+    assert_eq!(live_run(&x, Query { text: "café".into(), ..Default::default() }).total, 240);
+    assert_eq!(live_run(&x, Query { kind: "folders".into(), ..Default::default() }).total, 240);
+    let types_before = x.types(0);
+    assert_eq!(types_before[0].ext, "mp4");
+    assert_eq!(types_before[0].files, 240);
+
+    // Apply live mutations (rename across extension, size update, delete, new entry).
+    x.update(|u| {
+        u.set(100, "renamed_clip.mkv", 5, 50_000, false);
+        u.set_size(101, 9_999);
+        u.remove(102);
+        u.set(1400, "Ärger_unique_zz.mp4", 5, 77_777, false);
+    });
+    assert_eq!(live_run(&x, Query { text: "renamed".into(), kind: "videos".into(), ..Default::default() }).total, 1);
+    assert_eq!(live_run(&x, Query { text: "ärger".into(), exts: vec!["mp4".into()], ..Default::default() }).total, 1);
+    assert!(
+        live_run(&x, Query { text: "report_2.pdf".into(), ..Default::default() })
+            .hits
+            .iter()
+            .all(|h| h.name != "report_2.pdf")
+    );
+    let top = live_run(&x, Query { limit: 2, ..Default::default() });
+    assert_eq!(top.hits[0].name, "Ärger_unique_zz.mp4");
+    assert_eq!(top.hits[1].name, "renamed_clip.mkv");
+
+    // Incremental types() must match a freshly built non-live Index's types().
+    let types_after = x.types(0);
+    assert_eq!(types_after.iter().find(|t| t.ext == "mkv").map(|t| (t.files, t.size)), Some((1, 50_000)));
+    assert_eq!(types_after.iter().find(|t| t.ext == "pdf").map(|t| t.files), Some(239));
+    assert_eq!(types_after.iter().find(|t| t.ext == "mp4").map(|t| t.files), Some(240));
+}
+
+#[test]
+fn bit_index_bypass_and_read_side_build_parity() {
+    use std::sync::Arc;
+
+    let x = Arc::new(big(3000));
+    assert!(x.data.read().unwrap().bits.is_none());
+
+    // Pure size / all / files / folders queries must bypass BitIndex completely.
+    for query in [
+        Query::default(),
+        Query { kind: "all".into(), ..Default::default() },
+        Query { kind: "files".into(), ..Default::default() },
+        Query { kind: "folders".into(), ..Default::default() },
+    ] {
+        let got = run(&x, query.clone());
+        assert!(x.data.read().unwrap().bits.is_none(), "BitIndex unexpectedly built for {query:?}");
+        // Verify exact totals against a direct linear check over IndexData.
+        let xd = x.data.read().unwrap();
+        let f = Filter::new(&query, false);
+        let (mut want_total, mut want_size) = (0usize, 0i64);
+        for i in 0..xd.info.len() {
+            if xd.parent[i] >= 0 && xd.info[i] & INFO_GONE == 0 && f.accept(xd.info[i], xd.name(i)) {
+                want_total += 1;
+                want_size += xd.size[i];
+            }
+        }
+        assert_eq!((got.total, got.total_size), (want_total, want_size), "{query:?}");
+        assert!(got.hits.windows(2).all(|w| w[0].size >= w[1].size), "{query:?}");
+    }
+
+    // Concurrent text/ext/kind queries trigger read-side BitIndex build and agree with each other.
+    let queries = [
+        q("holiday"),
+        Query { kind: "videos".into(), ..Default::default() },
+        Query { exts: vec!["mp4".into(), "png".into()], ..Default::default() },
+        Query { text: "photo 9".into(), kind: "images".into(), ..Default::default() },
+    ];
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let x = Arc::clone(&x);
+            let qs = queries.clone();
+            std::thread::spawn(move || qs.into_iter().map(|q| run(&x, q)).collect::<Vec<_>>())
+        })
+        .collect();
+    let results: Vec<Vec<QueryResult>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(x.data.read().unwrap().bits.is_some(), "BitIndex should be built after selective queries");
+    for r in &results[1..] {
+        assert_eq!(r, &results[0]);
+    }
+
+    // Verify BitIndex results match exact brute-force filtering on IndexData.
+    let xd = x.data.read().unwrap();
+    for (query, got) in queries.iter().zip(&results[0]) {
+        let toks = parse_tokens(&query.text);
+        let f = Filter::new(query, !toks.is_empty());
+        let (mut want_total, mut want_size) = (0usize, 0i64);
+        for i in 0..xd.info.len() {
+            let info = xd.info[i];
+            if xd.parent[i] < 0 || info & INFO_GONE != 0 {
+                continue;
+            }
+            let name = xd.name(i);
+            if !f.accept(info, name) {
+                continue;
+            }
+            if !toks.is_empty() && fuzzy::match_all(name, name, &toks, None).is_none() {
+                continue;
+            }
+            want_total += 1;
+            want_size += xd.size[i];
+        }
+        assert_eq!((got.total, got.total_size), (want_total, want_size), "{query:?}");
+    }
+}
+
+#[test]
+fn bulk_save_and_read_roundtrip_parity() {
+    // Non-live bulk LE path.
+    let x = big(4096);
+    let mut buf = Vec::new();
+    x.save(&mut buf).unwrap();
+    let y = read_index(&buf[..]).unwrap();
+    let mut br = std::io::BufReader::new(&buf[..]);
+    let z = read_index_buffered(&mut br).unwrap();
+    assert_eq!(*x.data.read().unwrap(), *y.data.read().unwrap());
+    assert_eq!(*x.data.read().unwrap(), *z.data.read().unwrap());
+    assert_eq!(*x.types.lock().unwrap(), *y.types.lock().unwrap());
+    {
+        let yd = y.data.read().unwrap();
+        assert_eq!(yd.names.capacity(), yd.names.len());
+    }
+    for query in [
+        Query::default(),
+        Query { kind: "folders".into(), ..Default::default() },
+        Query { kind: "videos".into(), ..Default::default() },
+        Query { exts: vec!["png".into()], ..Default::default() },
+        q("holiday"),
+    ] {
+        assert_eq!(run(&x, query.clone()), run(&y, query.clone()), "{query:?}");
+    }
+
+    // Live index with gaps and removals.
+    let live = Index::new_live();
+    live.update(|u| {
+        u.grow(2050);
+        u.reserve_names(40_000);
+        u.set(5, "C:\\", -1, 0, true);
+        for i in 16..2048i64 {
+            u.set(i, &format!("entry_{i}.mp4"), 5, i * 10, i % 10 == 0);
+        }
+        for i in (20..2000i64).step_by(7) {
+            u.remove(i);
+        }
+    });
+    let mut lbuf = Vec::new();
+    live.save(&mut lbuf).unwrap();
+    let lback = read_index(&lbuf[..]).unwrap();
+    assert!(lback.is_live());
+    assert_eq!(lback.len(), live.len());
+    assert_eq!(live_run(&live, Query::default()), live_run(&lback, Query::default()));
+    assert_eq!(live_run(&live, q("entry_19")), live_run(&lback, q("entry_19")));
+
+    // Corrupt header claiming huge counts must fail cleanly without OOM.
+    let mut bad = b"KDSIDX2\n".to_vec();
+    for v in [1_000_000_000u64, 1_000_000_000, 0, 0, 0] {
+        put_uvarint(&mut bad, v);
+    }
+    assert!(read_index(&bad[..]).is_err());
+}
+
+#[test]
+fn kind_of_complete_table_parity() {
+    let groups: [(Kind, &str); 5] = [
+        (
+            Kind::Image,
+            "jpg jpeg jpe jfif png gif bmp webp tif tiff heic heif avif svg ico psd jxl raw cr2 cr3 nef arw dng orf rw2 raf",
+        ),
+        (
+            Kind::Video,
+            "mp4 m4v mkv mov avi wmv flv webm mpg mpeg m2ts mts 3gp vob ogv divx",
+        ),
+        (
+            Kind::Audio,
+            "mp3 wav flac aac m4a ogg oga opus wma aif aiff alac mid midi ape",
+        ),
+        (
+            Kind::Document,
+            "pdf doc docx docm odt rtf txt md xls xlsx xlsm ods csv ppt pptx odp epub mobi azw3 pages numbers key tex",
+        ),
+        (
+            Kind::Archive,
+            "zip rar 7z tar gz tgz bz2 xz zst lz4 lzma iso dmg cab",
+        ),
+    ];
+    let mut b = Builder::new(256, 4096);
+    b.add("/", -1, 0, true, 0);
+    for (want, list) in groups {
+        for ext in list.split_whitespace() {
+            let lower = format!("file.{ext}");
+            let upper = format!("file.{}", ext.to_ascii_uppercase());
+            assert_eq!(kind_of(lower.as_bytes()), want, "{lower}");
+            assert_eq!(kind_of(upper.as_bytes()), want, "{upper}");
+            b.add(&upper, 0, 100, false, 0);
+        }
+    }
+    for other in [
+        "file.ts",
+        "file.rs",
+        "file.json",
+        "file.exe",
+        "noext",
+        ".png",
+        "file.abcdefghijkl",
+        "file.a",
+        "file.123456",
+        "file.12345678",
+    ] {
+        assert_eq!(kind_of(other.as_bytes()), Kind::Other, "{other}");
+    }
+    assert_eq!(kind_of(b"bad.\xff\xfe"), Kind::Other);
+    assert_eq!(kind_of("unicode.t\u{0130}f".as_bytes()), Kind::Image);
+    // Builder single-lookup path must assign the exact same kind bits and type stats.
+    let idx = b.finish();
+    let xd = idx.data.read().unwrap();
+    for i in 1..xd.info.len() {
+        let got_kind = (xd.info[i] >> KIND_SHIFT) as usize;
+        assert_eq!(got_kind, kind_of(xd.name(i)) as usize);
+    }
+    assert_eq!(idx.types(0).len(), 94);
+}
+
+#[test]
+fn json_null_list_fields_deserialize_as_empty() {
+    let q: Query = serde_json::from_str(r#"{"text":"abc","exts":null}"#).unwrap();
+    assert!(q.exts.is_empty());
+    let h: Hit = serde_json::from_str(r#"{"name":"a","path":"/","size":1,"parent":0,"match":null}"#).unwrap();
+    assert!(h.matched.is_empty());
+    let r: QueryResult = serde_json::from_str(r#"{"hits":null,"total":0,"totalSize":0,"sort":"size","types":null}"#).unwrap();
+    assert!(r.hits.is_empty() && r.types.is_empty());
+}

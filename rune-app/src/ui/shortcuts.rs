@@ -13,6 +13,16 @@ pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::BrowserBack | Key::BrowserForward) {
         return super::navigation::travel(s, ev.key == Key::BrowserBack, tx);
     }
+    if super::explorer::media_url_dialog_open(s) {
+        return super::explorer::media_window_key(s, ev, tx);
+    }
+    if s.explorer.media_showing()
+        && !dialog_open(s)
+        && s.storage_ui.confirm.is_none()
+        && s.server.trust.is_none()
+    {
+        return super::explorer::media_window_key(s, ev, tx);
+    }
     if s.active_tab == ViewTab::Explorer && !dialog_open(s) && s.storage_ui.confirm.is_none() && s.server.trust.is_none() && super::explorer::key(s, ev, tx) {
         return true;
     }
@@ -35,7 +45,12 @@ pub fn handle_key(s: &mut AppState, ev: &KeyEvent) -> bool {
 
 /// Whether a dialog is open, which keeps the shortcuts for the views underneath quiet.
 fn dialog_open(s: &AppState) -> bool {
-    s.confirm.is_some() || s.act.confirm.is_some() || s.appearance_open || s.popup_request.is_some()
+    s.confirm.is_some()
+        || s.act.confirm.is_some()
+        || s.appearance_open
+        || s.popup_request.is_some()
+        || s.ports.open
+        || super::explorer::dialog_open(s)
 }
 
 /// Ctrl+1 to Ctrl+5 switch tabs: Storage, Activity, History, Events, Explorer. Ctrl+comma opens

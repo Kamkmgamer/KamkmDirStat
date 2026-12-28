@@ -30,6 +30,13 @@ fn is_zero_u64(v: &u64) -> bool {
 fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
+fn null_as_empty_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
 
 /// One folder of the trail from the scan root down to the viewed folder.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -63,7 +70,7 @@ pub struct MapNode {
     pub d: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub i: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "null_as_empty_vec", skip_serializing_if = "Vec::is_empty")]
     pub c: Vec<MapNode>,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub o: i64,
@@ -73,6 +80,7 @@ pub struct MapNode {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct View {
     pub id: usize,
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub trail: Vec<Crumb>,
     pub size: i64,
     pub files: u64,
@@ -81,6 +89,7 @@ pub struct View {
     #[serde(default, skip_serializing_if = "is_false")]
     pub incomplete: bool,
     /// The largest `ENTRY_LIMIT` entries, largest first.
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub entries: Vec<Entry>,
     #[serde(rename = "moreCount", default, skip_serializing_if = "is_zero_usize")]
     pub more_count: usize,
@@ -107,6 +116,29 @@ pub trait Source {
     fn item<'a>(&'a self, n: &'a Self::Node) -> Item<'a>;
     /// A folder's entries, largest first.
     fn children(&self, n: &Self::Node) -> Result<Vec<Self::Node>, String>;
+
+    /// A folder's entries with `size >= threshold` (up to `limit` items), largest first,
+    /// together with the combined size of all remaining entries. Sources backed by sorted
+    /// records can override this to skip decoding entries below `threshold`.
+    fn map_children(
+        &self,
+        n: &Self::Node,
+        threshold: i64,
+        limit: usize,
+    ) -> Result<(Vec<Self::Node>, i64), String> {
+        let kids = self.children(n)?;
+        let mut kept = Vec::new();
+        let mut other = 0i64;
+        for kid in kids {
+            let s = self.item(&kid).size;
+            if s < threshold || kept.len() >= limit {
+                other += s;
+            } else {
+                kept.push(kid);
+            }
+        }
+        Ok((kept, other))
+    }
 }
 
 /// Makes the view of one folder. `trail` names the folders from the scan root down to it,
@@ -117,21 +149,37 @@ pub fn build<S: Source>(
     folder: &S::Node,
     kids: Vec<S::Node>,
 ) -> Result<View, String> {
+    let total = kids.len();
+    build_with_prefix(src, trail, folder, kids, total, 0)
+}
+
+/// Like [`build`], when the caller only decoded a largest-first prefix of `folder`'s
+/// children (`kids`, at least `total_items.min(ENTRY_LIMIT)` items plus any further items
+/// with `size >= (folder.size / MAP_DETAIL).max(1)` up to `MAP_NODE_LIMIT`).
+/// `total_items` is the folder's full child count and `remaining_size` is the combined
+/// size of the undecoded tail `kids.len()..total_items`.
+pub fn build_with_prefix<S: Source>(
+    src: &S,
+    trail: Vec<Crumb>,
+    folder: &S::Node,
+    kids: Vec<S::Node>,
+    total_items: usize,
+    remaining_size: i64,
+) -> Result<View, String> {
     let f = src.item(folder);
     let mut v = View {
         id: f.id,
         trail,
         size: f.size,
         files: f.files,
-        items: kids.len(),
+        items: total_items,
         incomplete: f.incomplete,
-        entries: Vec::with_capacity(kids.len().min(ENTRY_LIMIT)),
+        entries: Vec::with_capacity(total_items.min(ENTRY_LIMIT)),
         ..Default::default()
     };
     for (i, kid) in kids.iter().enumerate() {
         let c = src.item(kid);
         if i >= ENTRY_LIMIT {
-            v.more_count += 1;
             v.more_size += c.size;
             continue;
         }
@@ -143,6 +191,10 @@ pub fn build<S: Source>(
             files: c.files,
             incomplete: c.incomplete,
         });
+    }
+    v.more_count = total_items.saturating_sub(ENTRY_LIMIT);
+    if v.more_count > 0 {
+        v.more_size += remaining_size;
     }
 
     // The map is filled breadth first so shallow levels get detail before deep ones when
@@ -162,14 +214,28 @@ pub fn build<S: Source>(
         kids: Vec::new(),
     }];
     let threshold = (f.size / MAP_DETAIL).max(1);
-    let mut queue: VecDeque<(Option<S::Node>, usize, Option<Vec<S::Node>>)> = VecDeque::new();
-    queue.push_back((None, 0, Some(kids)));
+    let mut queue: VecDeque<(Option<S::Node>, usize, Option<(Vec<S::Node>, i64)>)> = VecDeque::new();
+    queue.push_back((None, 0, Some((kids, remaining_size))));
     let mut budget = MAP_NODE_LIMIT;
     while let Some((node, at, kids)) = queue.pop_front() {
-        let kids = match kids {
-            Some(k) => k,
-            None => src.children(node.as_ref().expect("queued folder"))?,
+        // Once the node budget is exhausted, no queued folder can expand any children: its
+        // entire size goes straight into its own remainder without reading its children.
+        if budget == 0 {
+            if let Some((kids, other)) = kids {
+                flat[at].node.o += other;
+                for kid in kids {
+                    flat[at].node.o += src.item(&kid).size;
+                }
+            } else {
+                flat[at].node.o += flat[at].node.s;
+            }
+            continue;
+        }
+        let (kids, other) = match kids {
+            Some((k, rem)) => (k, rem),
+            None => src.map_children(node.as_ref().expect("queued folder"), threshold, budget)?,
         };
+        flat[at].node.o += other;
         for kid in kids {
             let c = src.item(&kid);
             if c.size < threshold || budget == 0 {
@@ -179,19 +245,24 @@ pub fn build<S: Source>(
             budget -= 1;
             let idx = flat.len();
             let directory = c.directory;
+            let size = c.size;
             flat.push(Flat {
                 node: MapNode {
                     n: c.name.to_string(),
-                    s: c.size,
-                    d: c.directory,
-                    i: if c.directory { c.id } else { 0 },
+                    s: size,
+                    d: directory,
+                    i: if directory { c.id } else { 0 },
                     ..Default::default()
                 },
                 kids: Vec::new(),
             });
             flat[at].kids.push(idx);
             if directory {
-                queue.push_back((Some(kid), idx, None));
+                if budget > 0 {
+                    queue.push_back((Some(kid), idx, None));
+                } else {
+                    flat[idx].node.o = size;
+                }
             }
         }
     }

@@ -37,17 +37,18 @@ fn q(text: &str, kind: &str) -> Query {
 /// anything not beneath the root are left out.
 #[test]
 fn mft_to_index_keeps_what_is_beneath_the_root() {
-    let mut m = ntfs::Index { entries: vec![ntfs::Entry::default(); 32], damaged: 0 };
+    let mut m = ntfs::Index { entries: vec![ntfs::Entry::default(); 32], names: Vec::new(), damaged: 0 };
     let mut set = |r: usize, name: &str, parent: u32, pseq: u16, flags: u8, size: i64| {
         m.entries[r] = ntfs::Entry {
-            name: name.into(),
             parent,
             parent_seq: pseq,
             seq: r as u16,
             flags: ntfs::USED | ntfs::NAMED | flags,
             size,
             links: 0,
+            ..Default::default()
         };
+        m.set_name(r, name);
     };
     set(5, ".", 5, 5, ntfs::DIR, 0);
     set(11, "$Extend", 5, 5, ntfs::DIR, 0);

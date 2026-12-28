@@ -20,7 +20,7 @@ use crate::ui::icons;
 use crate::ui::state::{AppState, MachineTab, ProcSortCol};
 use crate::ui::{fs, fs_bold, fs_medium, h_div};
 use rune::{
-    Color, Cursor, Drag, El, GrowthSpec, Key, LineCap, Phase, ScrollSpec, Shape, ShapeGradient, Tx, canvas, col, el, row,
+    Color, Cursor, Drag, El, GrowthSpec, Key, LineCap, Phase, ScrollSpec, Shape, Tx, canvas, col, el, row,
     memo, text, text_input,
 };
 use std::borrow::Cow;
@@ -29,8 +29,34 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-fn svg_icon(d: &str, size: f32, width: f32, color: Color) -> El {
-    canvas(Shape::new().view_box(16.0, 16.0).stroke_svg(d, width, LineCap::Round, color)).size(size, size)
+fn svg_icon(d: &'static str, size: f32, width: f32, color: Color) -> El {
+    if (width - 1.5).abs() < f32::EPSILON {
+        return icons::svg_stroke(d, size, color);
+    }
+    type CacheKey = (usize, usize, u32, [u32; 4]);
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<CacheKey, Shape>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let key = (
+        d.as_ptr() as usize,
+        d.len(),
+        width.to_bits(),
+        [color.r.to_bits(), color.g.to_bits(), color.b.to_bits(), color.a.to_bits()],
+    );
+    let shape = CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(shape) = cache.get(&key) {
+            return shape.clone();
+        }
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(d, width, LineCap::Round, color);
+        cache.insert(key, shape.clone());
+        shape
+    });
+    canvas(shape).size(size, size)
 }
 
 const ICON_GRIP: &str = "M6 3.5h.01M10 3.5h.01M6 8h.01M10 8h.01M6 12.5h.01M10 12.5h.01";
@@ -57,12 +83,27 @@ fn timed_end(times: &VecDeque<i64>) -> Option<i64> {
 // old samples, even when the sampling rate changes partway through a minute.
 const TRACE_STEP_MS: i64 = 500;
 
+fn trace_point_step(times: &VecDeque<i64>, i: usize, step_ms: i64) -> bool {
+    i == 0 || i + 1 == times.len() || times[i] / step_ms != times[i - 1] / step_ms
+}
+
 fn trace_point(times: &VecDeque<i64>, i: usize) -> bool {
-    i == 0 || i + 1 == times.len() || times[i] / TRACE_STEP_MS != times[i - 1] / TRACE_STEP_MS
+    trace_point_step(times, i, TRACE_STEP_MS)
 }
 
 /// Maps a series onto the last minute, clipping the oldest segment at the left edge.
+#[cfg(test)]
 fn spark_points(times: &VecDeque<i64>, vals: &VecDeque<f32>, w: f32, y: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
+    spark_points_step(times, vals, w, TRACE_STEP_MS, y)
+}
+
+fn spark_points_step(
+    times: &VecDeque<i64>,
+    vals: &VecDeque<f32>,
+    w: f32,
+    step_ms: i64,
+    y: impl Fn(f32) -> f32,
+) -> Vec<[f32; 2]> {
     if vals.len() < 2 {
         return Vec::new();
     }
@@ -74,7 +115,7 @@ fn spark_points(times: &VecDeque<i64>, vals: &VecDeque<f32>, w: f32, y: impl Fn(
     let start = end - SPARK_WINDOW_MS;
     let time_off = times.len().saturating_sub(vals.len());
     let x_at = |t: i64| (((t - start) as f64 / SPARK_WINDOW_MS as f64).clamp(0.0, 1.0) as f32) * w;
-    let mut points = Vec::with_capacity(vals.len().min((SPARK_WINDOW_MS / TRACE_STEP_MS) as usize + 3));
+    let mut points = Vec::with_capacity(vals.len().min((SPARK_WINDOW_MS / step_ms) as usize + 3));
     let mut prev: Option<(i64, f32)> = None;
     for (i, &v) in vals.iter().enumerate() {
         let t = times[time_off + i];
@@ -82,7 +123,7 @@ fn spark_points(times: &VecDeque<i64>, vals: &VecDeque<f32>, w: f32, y: impl Fn(
             prev = Some((t, v));
             continue;
         }
-        if i > 0 && !trace_point(times, time_off + i) {
+        if i > 0 && !trace_point_step(times, time_off + i, step_ms) {
             continue;
         }
         if points.is_empty()
@@ -145,15 +186,14 @@ fn spark(
     let h = h.max(8.0);
     let mut shape = Shape::new().view_box(w, h);
     let mid = (h * 0.5).round() + 0.5;
-    let mut x = 0.0f32;
-    while x < w {
-        shape = shape.line([x, mid], [(x + 2.0).min(w), mid], 1.0, LineCap::Butt, border);
-        x += 5.0;
-    }
+    shape = shape.line([0.0, mid], [w, mid], 1.0, LineCap::Butt, with_alpha(border, 0.7));
     let y = |v| spark_y(v, max, h);
     let single = series.len() == 1;
+    // Narrow per-core sparklines (< 220 pt) cannot resolve 0.5 s buckets; 1 s buckets keep
+    // identical visual fidelity while halving segment and triangle counts at 10 Hz.
+    let step_ms = if w < 220.0 { 1000 } else { TRACE_STEP_MS };
     for (vals, color) in series {
-        let line = spark_points(times, vals, w, y);
+        let line = spark_points_step(times, vals, w, step_ms, y);
         if line.len() < 2 {
             continue;
         }
@@ -162,7 +202,10 @@ fn spark(
             area.push([line[0][0], h]);
             area.extend(line.iter().copied());
             area.push([line[line.len() - 1][0], h]);
-            shape = shape.fill_gradient(area, ShapeGradient::vertical(with_alpha(*color, 0.26), with_alpha(*color, 0.0)));
+            // Use a crisp translucent polygon instead of `fill_gradient`: Rune's polygon
+            // gradient slices every triangle into ~16 horizontal bands (~20,000+ triangles
+            // per 10 Hz frame), while the anti-aliased 1.5 pt stroke cleanly covers the top edge.
+            shape = shape.fill_crisp(area, with_alpha(*color, 0.14));
         }
         shape = shape.stroke(line, 1.5, *color);
     }
@@ -555,12 +598,12 @@ fn sort_header(s: &AppState, label: &str, col_id: ProcSortCol, w: Option<f32>, p
     t
 }
 
-fn proc_row(sample: &Arc<MonitorSample>, index: usize, priv_: &str, pal: Palette) -> El {
+fn proc_row(sample: &Arc<MonitorSample>, index: usize, depth: usize, priv_: &str, pal: Palette) -> El {
     let p = &sample.processes[index];
     let ok = can_end(p, priv_);
     let pid = p.pid;
     let mut name_col = col().grow(1.0).min_w(0.0).h_full().justify_center().gap(1.0).clip_rounded(0.0)
-        .child(text(process_line(&p.name)).font(fs(12.5)).color(pal.text).w_full().truncate());
+        .child(text(if depth == 0 { process_line(&p.name) } else { format!("{}└ {}", "  ".repeat(depth.min(8)), process_line(&p.name)) }).font(fs(12.5)).color(pal.text).w_full().truncate());
     if !p.cmd.is_empty() {
         name_col = name_col.child(text(process_line(&p.cmd)).font(fs(10.5)).color(pal.text_faint).w_full().truncate());
     }
@@ -588,11 +631,49 @@ fn proc_row(sample: &Arc<MonitorSample>, index: usize, priv_: &str, pal: Palette
         .child(text(if p.user.is_empty() { "–".into() } else { process_line(&p.user) }).font(fs(12.0)).color(pal.text_muted).w(COL_USER).truncate())
         .child(text(format!("{:.1}%", p.cpu_pct)).font(fs(12.0)).color(pal.text).w(COL_CPU))
         .child(text(format_bytes(p.mem_bytes)).font(fs(12.0)).color(pal.text).w(COL_MEM))
+        .child(text(p.io_bps.map_or_else(|| "—".into(), |[r,w]| format_rate(r+w)))
+            .help(p.io_bps.map_or_else(|| "No I/O counters".into(), |[r,w]| format!("Read {} · Write {} · Windows includes network and device I/O", format_rate(r), format_rate(w))))
+            .w(86.0).font(fs(12.0)).color(pal.text))
         .child(row().w(COL_ACT).gap(6.0).center_y().child(end).child(kill))
+}
+
+// Iterative DFS also handles partial lists, reused parent PIDs and cycles.
+fn process_tree(sample: &MonitorSample, indices: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    use std::collections::HashMap;
+    let procs = &sample.processes;
+    let by_pid: HashMap<_, _> = indices.iter().map(|&i| (procs[i].pid, i)).collect();
+    let mut children = vec![Vec::new(); procs.len()];
+    let mut roots = Vec::new();
+    for &i in indices {
+        let p = &procs[i];
+        if let Some(&parent) = by_pid.get(&p.ppid).filter(|&&j| j != i && procs[j].start_time <= p.start_time) {
+            children[parent].push(i);
+        } else {
+            roots.push(i);
+        }
+    }
+    let mut seen = vec![false; procs.len()];
+    let mut rows = Vec::new();
+    let mut depths = Vec::new();
+    let mut stack = Vec::new();
+    for &root in roots.iter().chain(indices.iter()) {
+        stack.push((root, 0usize));
+        while let Some((i, depth)) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            rows.push(i);
+            depths.push(depth);
+            stack.extend(children[i].iter().rev().map(|&j| (j, depth + 1)));
+        }
+    }
+    (rows, depths)
 }
 
 fn process_table(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette, width: f32) -> El {
     let list = sorted_process_indices(sample, &s.proc_filter_edit.text, s.proc_sort, s.proc_sort_desc);
+    let (list, depths) =
+        if s.proc_sort == ProcSortCol::Tree { process_tree(sample, &list) } else { (list, Vec::new()) };
     let head = row()
         .w_full()
         .h(32.0)
@@ -605,7 +686,8 @@ fn process_table(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Pale
         .child(sort_header(s, "User", ProcSortCol::User, Some(COL_USER), p))
         .child(sort_header(s, "CPU", ProcSortCol::Cpu, Some(COL_CPU), p))
         .child(sort_header(s, "Memory", ProcSortCol::Memory, Some(COL_MEM), p))
-        .child(el().w(COL_ACT));
+        .child(sort_header(s, "I/O", ProcSortCol::Io, Some(86.0), p))
+        .child(sort_header(s, "Tree", ProcSortCol::Tree, Some(COL_ACT), p));
     let body: El = if list.is_empty() {
         col().w_full().padding(16.0).child(
             text(if s.proc_filter_edit.text.trim().is_empty() {
@@ -647,15 +729,18 @@ fn process_table(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Pale
                         Cow::Owned(format!("p{}:{}", process.pid, process.start_time))
                     },
                     move |_: &AppState, i| {
-                        col().w_full().child(proc_row(&row_sample, rows[i], &privs, p)).child(h_div(p.border))
+                        col()
+                            .w_full()
+                            .child(proc_row(&row_sample, rows[i], depths.get(i).copied().unwrap_or(0), &privs, p))
+                            .child(h_div(p.border))
                     },
                 ),
         )
     };
     // Keep headers and actions aligned on narrow, user-resized cards.
     let table = col().child(head).child(h_div(p.border)).child(body);
-    if width < 680.0 {
-        col().w_full().scroll_x().child(table.w(680.0).h_full())
+    if width < 782.0 {
+        col().w_full().scroll_x().child(table.w(782.0).h_full())
     } else {
         table.w_full()
     }
@@ -684,7 +769,7 @@ fn processes(s: &AppState, sample: &Arc<MonitorSample>, priv_: &str, p: Palette,
                     .on_edit(|s: &mut AppState| &mut s.proc_filter_edit),
             )
     });
-    let table = memo("activity-process-table", (version, &s.proc_filter_edit.text, s.proc_sort as u8, s.proc_sort_desc, priv_, palette, width < 680.0), || {
+    let table = memo("activity-process-table", (version, &s.proc_filter_edit.text, s.proc_sort as u8, s.proc_sort_desc, priv_, palette, width < 782.0), || {
         process_table(s, sample, priv_, p, width)
     });
     let table = if let Some(detail) = super::processes::panel(s, p) {
@@ -745,7 +830,7 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
 
     let mut actions = row().gap(5.0).center_y();
     if ws.monitor_sample.is_some() {
-        actions = actions.child(chart_controls(s, p, content_width < 665.0));
+        actions = actions.child(chart_controls(s, p));
     }
     let elevated_known = hello.map(|h| h.privilege != "none").unwrap_or(s.is_elevated);
     if cfg!(windows) && local && !elevated_known && (hello.is_none() || on_windows(hello)) {
@@ -809,6 +894,44 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
     let head = row().w_full().px(16.0).pt(14.0).pb(6.0).gap(10.0).center_y().child(heading).child(actions);
 
     let mut content = col().w_full().px(16.0).py(10.0).gap(12.0);
+    if let Some(d) = ws.monitor_sample.as_ref().and_then(|sample| sample.disk) {
+        let mut metrics = vec![format!("Read {}", format_rate(d.read)), format!("Write {}", format_rate(d.write))];
+        if let Some(v) = d.active {
+            metrics.push(format!("{v:.0}% active"));
+        }
+        if let Some(v) = d.latency_ms {
+            metrics.push(format!("{v:.1} ms / transfer"));
+        }
+        if let Some(v) = d.mhz {
+            metrics.push(format!("CPU {v:.0} MHz"));
+        }
+        if let Some(v) = d.temp_c {
+            metrics.push(format!("{v:.0} °C"));
+        }
+        content = content.child(
+            row()
+                .key("act-disk")
+                .role("button")
+                .focusable(true)
+                .label("Open disk history")
+                .w_full()
+                .px(12.)
+                .h(32.)
+                .gap(14.)
+                .center_y()
+                .radius(6.)
+                .fill(p.surface)
+                .hover(p.hover)
+                .child(text("Disk").font(fs_bold(12.)).color(p.accent_text))
+                .child(text(metrics.join("   ·   ")).font(fs(12.)).color(p.text).min_w(0.).grow(1.).truncate())
+                .child(icons::chev_right(14., p.text_muted))
+                .on_press(|s: &mut AppState| {
+                    s.history_machine = None;
+                    s.set_tab(super::state::ViewTab::History);
+                    s.history_metric = super::state::HistoryMetric::Disk;
+                }),
+        );
+    }
     if let Some(n) = &mon.notice {
         let (fill, border, fg) = match n.kind {
             NoticeKind::Error => (p.error_surface, p.error, p.error_fg),
@@ -899,24 +1022,17 @@ pub fn view(s: &AppState, p: Palette, content_width: f32) -> El {
         .child(content.scroll(ScrollSpec::default()).key("act-scroll").grow(1.0).min_h(0.0))
 }
 
-fn chart_controls(s: &AppState, p: Palette, compact: bool) -> El {
+fn chart_controls(s: &AppState, p: Palette) -> El {
     let paused = s.act.paused_graph.as_ref().is_some_and(|(machine, _)| *machine == s.machine_tab);
-    let action = |key, label, icon| {
-        let btn = icon_btn(key, label, icon, p);
-        if compact { btn } else {
-            btn.w_fit().px(10.0).gap(6.0).border(1.0, p.border).fill(p.surface)
-                .child(text(label.to_owned()).font(fs_medium(12.0)).color(p.text))
-        }
-    };
     let pause = if paused { svg_icon("M4 2.5 13 8 4 13.5Z", 15.0, 1.5, p.accent_text) }
         else { icons::pause(15.0, p.text_muted) };
-    row().center_y().gap(6.0)
-        .child(action("chart-pause", if paused { "Resume charts" } else { "Pause charts" }, pause)
+    row().center_y().gap(5.0)
+        .child(icon_btn("chart-pause", if paused { "Resume charts" } else { "Pause charts" }, pause, p)
             .checked(paused)
-            .help(if paused { "Return to the live last minute" } else { "Freeze the last minute of charts. Readings and history stay live." })
+            .help(if paused { "Resume charts — return to the live last minute" } else { "Pause charts — freeze the last minute of charts. Readings and history stay live." })
             .on_press(|s: &mut AppState| s.toggle_activity_charts()))
-        .child(action("chart-history", "History", icons::history(15.0, p.text_muted))
-            .help("Explore recorded readings and change the time range")
+        .child(icon_btn("chart-history", "History", icons::history(15.0, p.text_muted), p)
+            .help("History — explore recorded readings and change the time range")
             .on_press(|s: &mut AppState| s.set_tab(crate::ui::state::ViewTab::History)))
 }
 
@@ -966,11 +1082,69 @@ impl<'a> Graphs<'a> {
     }
 }
 
+fn card_data_key(id: &str, sample: &MonitorSample) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    match id {
+        "mem" => {
+            [
+                sample.mem_total,
+                sample.mem_used,
+                sample.mem_available,
+                sample.mem_cached,
+                sample.mem_buffers,
+                sample.mem_free,
+                sample.mem_dirty,
+                sample.mem_shmem,
+                sample.swap_total,
+                sample.swap_used,
+            ]
+            .hash(&mut h);
+            (
+                sample.mem_wired,
+                sample.mem_compressed,
+                sample.commit_used,
+                sample.commit_limit,
+            )
+            .hash(&mut h);
+        }
+        "gpu" => {
+            sample.gpu_note.hash(&mut h);
+            sample.gpus.len().hash(&mut h);
+            for g in &sample.gpus {
+                g.name.hash(&mut h);
+                g.vendor.hash(&mut h);
+                g.util.map(|v| v.round() as i32).hash(&mut h);
+                g.mem_used_bytes.unwrap_or(g.mem_used_mb << 20).hash(&mut h);
+                g.mem_total_bytes.unwrap_or(g.mem_total_mb << 20).hash(&mut h);
+                g.temp_c.map(|v| v.round() as i32).hash(&mut h);
+                g.power_w.map(|v| v.round() as i32).hash(&mut h);
+            }
+        }
+        "net" => {
+            sample.interfaces.len().hash(&mut h);
+            for n in &sample.interfaces {
+                n.name.hash(&mut h);
+                (n.rx_bps as u64).hash(&mut h);
+                (n.tx_bps as u64).hash(&mut h);
+                n.total_rx.hash(&mut h);
+                n.total_tx.hash(&mut h);
+            }
+        }
+        _ => {}
+    }
+    h.finish()
+}
+
 fn card(s: &AppState, id: &'static str, sample: &Arc<MonitorSample>, priv_: &str, r: Rect, p: Palette, graphs: Graphs<'_>) -> El {
     let ws = s.active_ws();
-    let version = (s.machine_tab as u8, ws.mon.display_revision, Arc::as_ptr(sample) as usize);
     if id == "procs" {
-        return processes(s, sample, priv_, p, r.w, version, graphs.palette);
+        let proc_sample = ws.mon.process_sample.as_ref().unwrap_or(sample);
+        let proc_version = (
+            s.machine_tab as u8,
+            ws.mon.process_display_revision,
+            Arc::as_ptr(proc_sample) as usize,
+        );
+        return processes(s, proc_sample, priv_, p, r.w, proc_version, graphs.palette);
     }
     let hello = ws.mon.hello.as_ref();
     let hover = graphs.hover(id, s.act.spark_hover, r.w);
@@ -978,8 +1152,14 @@ fn card(s: &AppState, id: &'static str, sample: &Arc<MonitorSample>, priv_: &str
     let dims = (r.w.to_bits(), r.h.to_bits());
     let metadata = hello.map(|h| (h.platform.as_str(), h.cpu_model.as_str()));
     let graph_version = matches!(id, "tile-cpu" | "tile-mem" | "tile-gpu" | "tile-net" | "cpu").then_some(graphs.version);
+    let local = s.machine_tab == MachineTab::Local;
+    let version = if matches!(id, "mem" | "gpu" | "net") {
+        (s.machine_tab as u8, card_data_key(id, sample), 0usize)
+    } else {
+        (s.machine_tab as u8, ws.mon.display_revision, Arc::as_ptr(sample) as usize)
+    };
     memo(id, (version, dims, metadata, priv_, graphs.palette, graph_version, hover_version), || {
-        card_content(id, sample, priv_, r, p, hello, graphs, hover)
+        card_content(id, sample, priv_, local, r, p, hello, graphs, hover)
     })
 }
 
@@ -987,6 +1167,7 @@ fn card_content(
     id: &'static str,
     sample: &MonitorSample,
     priv_: &str,
+    local: bool,
     r: Rect,
     p: Palette,
     hello: Option<&crate::backend::monitor::MonitorHello>,
@@ -1223,7 +1404,11 @@ fn card_content(
                     );
                 }
             }
-            panel(icons::net(15.0, p.text_faint), "Network interfaces", None, None, body.scroll(ScrollSpec::default()), p)
+            let ports_btn = local.then(|| {
+                small_btn("btn-open-ports".into(), "Ports & connections", true, false, p)
+                    .on_press(crate::ui::ports::open)
+            });
+            panel(icons::net(15.0, p.text_faint), "Network interfaces", None, ports_btn, body.scroll(ScrollSpec::default()), p)
         }
         _ => el(),
     }
@@ -1888,5 +2073,168 @@ mod tests {
         assert!((age - 30_000).abs() <= 100, "age={age}");
         // Hovering in the empty left area before the first recorded sample shows nothing.
         assert!(hover_sample(&six_sec_fast.times, six_sec_fast.cpu.len(), 30_000, 600.0).is_none());
+    }
+
+    #[test]
+    #[ignore = "profiles Activity 10 Hz CPU frame cost"]
+    fn profile_activity_fast_cpu_frames() {
+        use crate::backend::monitor::{MonitorSample, MonitorStatus, ProcessSample};
+        use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+        use rune::render::Kind;
+        use std::time::Instant;
+
+        let mut state = AppState::default();
+        state.active_tab = crate::ui::state::ViewTab::Activity;
+        state.machine_tab = MachineTab::Local;
+        state.settings.activity_refresh_ms = 100;
+        state.settings.sidebar_open = false;
+        state.act.dash.hidden.insert("mem");
+        state.act.dash.hidden.insert("gpu");
+        state.act.dash.hidden.insert("net");
+        state.local.monitor_running = true;
+        let base = 1_700_000_000_000i64;
+        let procs: Vec<ProcessSample> = (0..256)
+            .map(|i| ProcessSample {
+                pid: 100 + i,
+                name: format!("proc_{i}.exe"),
+                user: "khalil".into(),
+                cpu_pct: (i % 20) as f32,
+                mem_bytes: (10 + i as u64) << 20,
+                start_time: 1000 + i as u64,
+                own: true,
+                cmd: format!(r"C:\Program Files\App{i}\proc_{i}.exe"),
+                ..Default::default()
+            })
+            .collect();
+        let make = |tick: i64| {
+            let mut per_core = Vec::with_capacity(8);
+            for core in 0..8 {
+                let phase = tick as f32 * 0.08 + core as f32 * 0.6;
+                per_core.push((35.0 + 30.0 * phase.sin()).clamp(0.0, 100.0));
+            }
+            let cpu = per_core.iter().sum::<f32>() / 8.0;
+            Arc::new(MonitorSample {
+                timestamp_ms: base + tick * 100,
+                uptime_secs: 100_000 + (tick / 10) as u64,
+                cpu_brand: "AMD Ryzen 5 3400G".into(),
+                cpu_pct: cpu,
+                cpu_user_pct: cpu * 0.6,
+                cpu_kernel_pct: cpu * 0.4,
+                per_core,
+                mem_total: 16 << 30,
+                mem_used: 13 << 30,
+                mem_available: 3 << 30,
+                gpus: vec![crate::backend::monitor::GpuSample::new(
+                    "NVIDIA",
+                    "NVIDIA Quadro K2200",
+                    Some(15.0 + ((tick % 20) as f64)),
+                    Some((974u64 << 20) as f64),
+                    Some((4096u64 << 20) as f64),
+                    Some(48.0),
+                    Some(22.0),
+                )],
+                net_rx_bps: 44_000.0 + (tick % 10) as f64 * 1000.0,
+                net_tx_bps: 900_000.0,
+                interfaces: vec![crate::backend::monitor::NetIfaceSample {
+                    name: "Ethernet".into(),
+                    rx_bps: 44_000.0,
+                    tx_bps: 900_000.0,
+                    total_rx: 1 << 30,
+                    total_tx: 2 << 30,
+                }],
+                total_process_count: procs.len(),
+                processes: procs.clone(),
+                processes_complete: true,
+                ..Default::default()
+            })
+        };
+        // Fill a full 60 seconds (600 samples at 10 Hz)
+        for tick in 0..600 {
+            let s = make(tick);
+            crate::ui::activity_state::push_ring(&mut state.local.monitor_ring, &s);
+            state.local.monitor_sample = Some(s);
+            state.local.mon.display_revision = tick as u64 + 1;
+            state.local.mon.last_seq = tick as u64 + 1;
+        }
+
+        let (w, h) = (1920u32, 1080u32);
+        let mut rt = rune::Runtime::new(state, crate::ui::view, (w as f32, h as f32), rune::Env::new(true, 1.0));
+        let mut painter = CpuPainter::new(6);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+
+        // Frame 1 + layout settle
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        painter.fill_masks(&mut rt.text.atlas);
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
+            .srgb_blend(rt.srgb_blend());
+        let first = painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("cpu paint");
+        eprintln!(
+            "Frame 1: instances={}, dirty={}/{}, bin={:.2}ms hash={:.2}ms raster={:.2}ms total={:.2}ms",
+            rt.instances.len(),
+            first.dirty_tiles,
+            first.tiles,
+            first.report.bin_ns as f64 / 1e6,
+            first.hash_ns as f64 / 1e6,
+            first.report.raster_ns as f64 / 1e6,
+            first.report.total_ns as f64 / 1e6,
+        );
+
+        let (mut rects, mut glyphs, mut segs, mut tris, mut imgs, mut other) = (0usize, 0, 0, 0, 0, 0);
+        for inst in &rt.instances {
+            match inst.kind() {
+                Some(Kind::Rect) => rects += 1,
+                Some(Kind::Glyph) => glyphs += 1,
+                Some(Kind::Segment) => segs += 1,
+                Some(Kind::Triangle) => tris += 1,
+                Some(Kind::Image) => imgs += 1,
+                _ => other += 1,
+            }
+        }
+        eprintln!("Instance breakdown: Rect={rects} Glyph={glyphs} Segment={segs} Triangle={tris} Image={imgs} Other={other}");
+
+        let iters = 20usize;
+        let (mut sum_apply_ms, mut sum_frame_ms, mut sum_paint_ms, mut sum_bin_ms, mut sum_hash_ms, mut sum_raster_ms, mut sum_dirty) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0usize);
+        for i in 0..iters {
+            let tick = 600 + i as i64;
+            let sample = make(tick);
+            let t0 = Instant::now();
+            rt.update(|state, _| {
+                state.apply_monitor_status(
+                    MachineTab::Local,
+                    MonitorStatus {
+                        running: true,
+                        seq: tick as u64 + 1,
+                        sample: Some(sample),
+                        ..Default::default()
+                    },
+                );
+            });
+            sum_apply_ms += t0.elapsed().as_secs_f64() * 1000.0;
+
+            let t1 = Instant::now();
+            rt.frame(0.1);
+            sum_frame_ms += t1.elapsed().as_secs_f64() * 1000.0;
+
+            let t2 = Instant::now();
+            painter.fill_masks(&mut rt.text.atlas);
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color())
+                .srgb_blend(rt.srgb_blend());
+            let painted = painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("cpu paint");
+            sum_paint_ms += t2.elapsed().as_secs_f64() * 1000.0;
+            sum_bin_ms += painted.report.bin_ns as f64 / 1e6;
+            sum_hash_ms += painted.hash_ns as f64 / 1e6;
+            sum_raster_ms += painted.report.raster_ns as f64 / 1e6;
+            sum_dirty += painted.dirty_tiles;
+        }
+        let n = iters as f64;
+        eprintln!("=== Activity 10 Hz steady-state (1920x1080, avg over {iters} frames) ===");
+        eprintln!("  apply_monitor_status: {:6.3} ms", sum_apply_ms / n);
+        eprintln!("  rt.frame (view+lay):  {:6.3} ms", sum_frame_ms / n);
+        eprintln!("  cpu paint wall:       {:6.3} ms (bin={:.3}ms hash={:.3}ms raster={:.3}ms dirty={:.0}/{})",
+            sum_paint_ms / n, sum_bin_ms / n, sum_hash_ms / n, sum_raster_ms / n, sum_dirty as f64 / n, first.tiles);
+        eprintln!("  est wall/tick:        {:6.3} ms (NOTE: raster runs across up to 6 CPU threads!)",
+            (sum_apply_ms + sum_frame_ms + sum_paint_ms) / n);
     }
 }

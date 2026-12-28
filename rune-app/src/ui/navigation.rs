@@ -212,6 +212,8 @@ pub(super) fn travel(s: &mut AppState, back: bool, tx: &mut Tx) -> bool {
             }
             return true;
         }
+    } else if s.explorer.media_showing() && explorer::side_button(s, back) {
+        return true;
     } else if s.active_tab == ViewTab::Explorer && explorer::side_button(s, back) {
         return true;
     } else if s.active_tab == ViewTab::Storage {

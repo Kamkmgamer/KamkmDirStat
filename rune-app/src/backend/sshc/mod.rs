@@ -39,7 +39,10 @@ mod tests;
 
 pub use config::{endpoint, resolve, resolve_with_config};
 pub use hosttrust::{HostKeyCheck, Trust, trusted_hosts_path};
-pub use session::{ExecCanceller, ExecChannel, ExecStatus, ExecStdin, ExecStdout, Output, Session};
+pub use session::{
+    ExecCanceller, ExecChannel, ExecStatus, ExecStdin, ExecStdout, Output, Session, SshPtyChannel,
+    SshPtyWriter,
+};
 pub use sftp::{FileKind, RemoteEntry, RemoteStat, Sftp};
 
 use std::sync::OnceLock;
@@ -58,6 +61,8 @@ pub const CANCELLED: &str = "Cancelled.";
 /// alias in `host` with the real host name.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Connection {
+    /// One SSH-config jump host. Its credentials are resolved independently.
+    pub jump: Option<Box<Connection>>,
     pub host: String,
     /// Empty means 22.
     pub port: String,
@@ -125,7 +130,7 @@ pub fn trust_host_key(check: &HostKeyCheck, always: bool) -> Result<(), String> 
 
 /// The runtime that drives every connection. Two worker threads are plenty: the work is
 /// network-bound, and blocking calls run their own futures on the calling thread.
-fn rt() -> &'static tokio::runtime::Runtime {
+pub(crate) fn rt() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()

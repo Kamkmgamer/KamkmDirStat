@@ -142,11 +142,24 @@ pub(crate) fn empty_recycle_bin() -> Result<(), String> {
 /// Moves p to the Recycle Bin. Windows asks first when p is too large for the bin, rather
 /// than deleting it for good.
 pub(crate) fn move_to_trash(p: &str) -> Result<(), String> {
-    if p.encode_utf16().count() >= MAX_PATH {
-        return Err("The path is too long for the Recycle Bin. Use Delete permanently instead.".into());
+    move_many_to_trash(&[p])
+}
+
+/// Moves multiple paths to the Recycle Bin in a single `SHFileOperationW` shell transaction.
+pub(crate) fn move_many_to_trash(paths: &[&str]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut from: Vec<u16> = Vec::with_capacity(paths.iter().map(|p| p.len() + 1).sum::<usize>() + 1);
+    for &p in paths {
+        let before = from.len();
+        from.extend(std::ffi::OsStr::new(p).encode_wide());
+        if from.len() - before >= MAX_PATH {
+            return Err("The path is too long for the Recycle Bin. Use Delete permanently instead.".into());
+        }
+        from.push(0);
     }
     // The list of paths ends with two zeros.
-    let mut from = wide(p);
     from.push(0);
     let flags = FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0 | FOF_WANTNUKEWARNING.0;
     let mut op = SHFILEOPSTRUCTW {

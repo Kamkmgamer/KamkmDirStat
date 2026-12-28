@@ -291,6 +291,8 @@ pub struct WorktreeCandidate {
 pub struct CleanupPlan {
     pub entries: Vec<CleanItem>,
     pub worktrees: Vec<WorktreeCandidate>,
+    /// Candidate installer files in Downloads whose on-disk age is checked on the worker thread.
+    pub installers: Vec<CleanTarget>,
     /// The user's folder is part of the scan.
     pub home_in: bool,
     pub roots: Vec<String>,
@@ -416,14 +418,14 @@ static PROJECT_RULES: &[ProjectRule] = &[
     ProjectRule {
         name: "node_modules folders",
         detail: "JavaScript dependencies, installed again by npm, pnpm, yarn or bun install",
-        matches: |f, n| same_name(&f.t.nodes[n].name, "node_modules"),
+        matches: |f, n| same_name(f.t.name(n), "node_modules"),
     },
     ProjectRule {
         name: "Rust build output",
         detail: "target folders of Cargo projects, made again by cargo build",
         matches: |f, n| {
-            same_name(&f.t.nodes[n].name, "target")
-                && f.t.nodes[n].parent.is_some_and(|p| f.child(Some(p), "Cargo.toml").is_some())
+            same_name(f.t.name(n), "target")
+                && f.t.parent(n).is_some_and(|p| f.child(Some(p), "Cargo.toml").is_some())
         },
     },
     ProjectRule {
@@ -432,18 +434,18 @@ static PROJECT_RULES: &[ProjectRule] = &[
         matches: |f, n| {
             [".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache", ".angular"]
                 .iter()
-                .any(|s| same_name(&f.t.nodes[n].name, s))
+                .any(|s| same_name(f.t.name(n), s))
         },
     },
     ProjectRule {
         name: "Python virtual environments",
         detail: ".venv and venv folders, made again from the project's requirements",
         matches: |f, n| {
-            let name = &f.t.nodes[n].name;
+            let name = f.t.name(n);
             if !same_name(name, ".venv") && !same_name(name, "venv") {
                 return false;
             }
-            f.child(Some(n), "pyvenv.cfg").is_some_and(|c| !f.t.nodes[c].is_dir)
+            f.child(Some(n), "pyvenv.cfg").is_some_and(|c| !f.t.is_dir(c))
         },
     },
 ];
@@ -485,13 +487,13 @@ pub fn plan_cleanup(tree: &ScanTree, env: &CleanupEnv) -> Result<CleanupPlan, St
     if !tree.is_local {
         return Err(REMOTE_REFUSED.into());
     }
-    if tree.nodes.get(tree.root).is_none() {
+    if tree.root >= tree.len() {
         return Err("Scan this computer first.".into());
     }
     let mut f = Finder::new(tree, env);
     f.fixed_rules();
     f.projects();
-    f.installers();
+    let installers = f.installer_candidates();
     f.android_emulators();
     let worktrees = f.worktree_candidates();
     if let Some(trash) = f.trash_target() {
@@ -500,6 +502,7 @@ pub fn plan_cleanup(tree: &ScanTree, env: &CleanupEnv) -> Result<CleanupPlan, St
     Ok(CleanupPlan {
         entries: std::mem::take(&mut f.entries),
         worktrees,
+        installers,
         home_in: f.home.is_some(),
         roots: scan_roots(tree),
         scan_key: scan_key(tree),
@@ -525,7 +528,7 @@ struct Finder<'a> {
 
 impl<'a> Finder<'a> {
     fn new(t: &'a ScanTree, env: &'a CleanupEnv) -> Self {
-        let n = t.nodes.len();
+        let n = t.len();
         let mut f = Finder {
             t,
             env,
@@ -537,14 +540,16 @@ impl<'a> Finder<'a> {
             bases: Vec::new(),
             entries: Vec::new(),
         };
-        let root = &t.nodes[t.root];
-        if is_abs(&root.full_path) {
-            f.roots.push((t.root, clean_path(&root.full_path)));
+        let root_path = t.path_of(t.root);
+        if is_abs(&root_path) {
+            f.roots.push((t.root, clean_path(&root_path)));
         } else {
-            for &c in &root.children {
-                let node = &t.nodes[c];
-                if node.is_dir && !node.deleted && is_abs(&node.full_path) {
-                    f.roots.push((c, clean_path(&node.full_path)));
+            for c in t.children(t.root) {
+                if t.is_dir(c) && !t.deleted(c) {
+                    let cp = t.path_of(c);
+                    if is_abs(&cp) {
+                        f.roots.push((c, clean_path(&cp)));
+                    }
                 }
             }
         }
@@ -563,7 +568,7 @@ impl<'a> Finder<'a> {
                         }
                     }
                     if let Some(c) = cur
-                        && t.nodes[c].is_dir
+                        && t.is_dir(c)
                     {
                         f.home = Some(c);
                     }
@@ -574,12 +579,12 @@ impl<'a> Finder<'a> {
     }
 
     fn kids(&self, n: usize) -> impl Iterator<Item = usize> + '_ {
-        self.t.nodes[n].children.iter().copied().filter(|&c| !self.t.nodes[c].deleted)
+        self.t.children(n).filter(|&c| !self.t.deleted(c))
     }
 
     fn child(&self, n: Option<usize>, name: &str) -> Option<usize> {
         let n = n?;
-        self.kids(n).find(|&c| same_name(&self.t.nodes[c].name, name))
+        self.kids(n).find(|&c| same_name(self.t.name(c), name))
     }
 
     fn is_root(&self, n: usize) -> bool {
@@ -604,7 +609,7 @@ impl<'a> Finder<'a> {
             let mut next = Vec::new();
             for &n in &nodes {
                 if seg == "*" {
-                    next.extend(self.kids(n).filter(|&c| self.t.nodes[c].is_dir));
+                    next.extend(self.kids(n).filter(|&c| self.t.is_dir(c)));
                 } else if let Some(c) = self.child(Some(n), seg) {
                     next.push(c);
                 }
@@ -621,30 +626,44 @@ impl<'a> Finder<'a> {
             if self.claimed[i] {
                 return true;
             }
-            p = self.t.nodes[i].parent;
+            p = self.t.parent(i);
         }
         self.holders[n]
     }
 
     fn mark(&mut self, n: usize) {
         self.claimed[n] = true;
-        let mut p = self.t.nodes[n].parent;
+        let mut p = self.t.parent(n);
         while let Some(i) = p {
             if self.holders[i] {
                 break;
             }
             self.holders[i] = true;
-            p = self.t.nodes[i].parent;
+            p = self.t.parent(i);
         }
     }
 
     fn target(&self, n: usize, kind: TargetKind) -> CleanTarget {
-        let node = &self.t.nodes[n];
-        let mut t = CleanTarget::new(kind, self.path(n), node.size);
+        let dir = self.path(n);
+        let is_dir = self.t.is_dir(n);
+        let mut t = CleanTarget::new(kind, dir.clone(), self.t.size(n));
         t.node_id = Some(n);
-        t.files = if node.is_dir { node.files } else { 1 };
+        t.files = if is_dir { self.t.files(n) } else { 1 };
         if matches!(kind, TargetKind::RemoveContents | TargetKind::EmptyBin) {
-            t.children = self.kids(n).map(|c| (c, clean_path(&self.t.path_of(c)))).collect();
+            let sep = crate::backend::cleanup::SEP;
+            let has_sep = dir.ends_with(sep);
+            t.children = self
+                .kids(n)
+                .map(|c| {
+                    let name = self.t.name(c);
+                    let child_path = if has_sep {
+                        format!("{dir}{name}")
+                    } else {
+                        format!("{dir}{sep}{name}")
+                    };
+                    (c, child_path)
+                })
+                .collect();
         }
         t
     }
@@ -652,8 +671,12 @@ impl<'a> Finder<'a> {
     /// Records the folder n as a target, unless it overlaps one found earlier or is a scanned
     /// folder itself.
     fn claim(&mut self, n: usize, kind: TargetKind) -> Option<CleanTarget> {
-        let node = &self.t.nodes[n];
-        if !node.is_dir || node.size == 0 || node.parent.is_none() || self.is_root(n) || self.overlaps(n) {
+        if !self.t.is_dir(n)
+            || self.t.size(n) == 0
+            || self.t.parent(n).is_none()
+            || self.is_root(n)
+            || self.overlaps(n)
+        {
             return None;
         }
         self.mark(n);
@@ -687,20 +710,19 @@ impl<'a> Finder<'a> {
     }
 
     fn projects(&mut self) {
+        let t = self.t;
         let has = |list: &[&str], name: &str| list.iter().any(|s| same_name(s, name));
         if let Some(home) = self.home {
-            let kids: Vec<usize> = self.kids(home).collect();
-            for c in kids {
-                let node = &self.t.nodes[c];
-                if node.is_dir && (node.name.starts_with('.') || has(HOME_SKIPS, &node.name)) {
+            for c in t.children(home).filter(|&c| !t.deleted(c)) {
+                let name = t.name(c);
+                if t.is_dir(c) && (name.starts_with('.') || has(HOME_SKIPS, name)) {
                     self.skip[c] = true;
                 }
             }
             // Other people's folders beside the user's own are theirs.
-            if let Some(p) = self.t.nodes[home].parent {
-                let kids: Vec<usize> = self.kids(p).collect();
-                for c in kids {
-                    if c != home && self.t.nodes[c].is_dir {
+            if let Some(p) = t.parent(home) {
+                for c in t.children(p).filter(|&c| !t.deleted(c)) {
+                    if c != home && t.is_dir(c) {
                         self.skip[c] = true;
                     }
                 }
@@ -718,25 +740,27 @@ impl<'a> Finder<'a> {
         for (n, p) in self.roots.clone() {
             stack.push((n, (self.env.system_top)(&p)));
         }
+        let mut kids_buf: Vec<usize> = Vec::new();
         while let Some((n, top)) = stack.pop() {
-            let kids: Vec<usize> = self.kids(n).collect();
-            for c in kids.into_iter().rev() {
-                let node = &self.t.nodes[c];
-                if !node.is_dir || self.skip[c] || self.claimed[c] || same_name(&node.name, ".git") {
+            kids_buf.clear();
+            kids_buf.extend(t.children(n));
+            for &c in kids_buf.iter().rev() {
+                let name = t.name(c);
+                if t.deleted(c) || !t.is_dir(c) || self.skip[c] || self.claimed[c] || same_name(name, ".git") {
                     continue;
                 }
-                if top && has(skips, &node.name) {
+                if top && has(skips, name) {
                     continue;
                 }
                 // Claude Code keeps worktrees in .claude/worktrees of each project.
-                if same_name(&node.name, "worktrees") && same_name(&self.t.nodes[n].name, ".claude") {
+                if same_name(name, "worktrees") && same_name(t.name(n), ".claude") {
                     self.bases.push(c);
                     continue;
                 }
                 match PROJECT_RULES.iter().position(|r| (r.matches)(self, c)) {
                     Some(i) => {
-                        if let Some(t) = self.claim(c, TargetKind::RemovePath) {
-                            found[i].push(t);
+                        if let Some(target) = self.claim(c, TargetKind::RemovePath) {
+                            found[i].push(target);
                         }
                     }
                     None => stack.push((c, false)),
@@ -770,12 +794,12 @@ impl<'a> Finder<'a> {
     }
 
     fn look_worktrees(&mut self, tool: &str, n: usize, depth: usize, out: &mut Vec<WorktreeCandidate>) {
-        let kids: Vec<usize> = self.kids(n).collect();
-        for c in kids {
-            if !self.t.nodes[c].is_dir || self.overlaps(c) {
+        let t = self.t;
+        for c in t.children(n) {
+            if t.deleted(c) || !t.is_dir(c) || self.overlaps(c) {
                 continue;
             }
-            if self.child(Some(c), ".git").is_some_and(|g| !self.t.nodes[g].is_dir) {
+            if self.child(Some(c), ".git").is_some_and(|g| !t.is_dir(g)) {
                 self.mark(c);
                 out.push(WorktreeCandidate { tool: tool.into(), target: self.target(c, TargetKind::RemoveWorktree) });
             } else if depth < 3 {
@@ -784,28 +808,38 @@ impl<'a> Finder<'a> {
         }
     }
 
-    fn installers(&mut self) {
+    fn installer_candidates(&self) -> Vec<CleanTarget> {
         let Some(downloads) = self.child(self.home, "Downloads") else {
-            return;
+            return Vec::new();
         };
-        let mut e = CleanItem::new(CleanGroup::System, "Old installers", "Installers in Downloads not changed for 30 days", "");
-        let kids: Vec<usize> = self.kids(downloads).collect();
-        for c in kids {
-            let node = &self.t.nodes[c];
-            let lower = node.name.to_lowercase();
-            if node.is_dir || !INSTALLER_EXTS.iter().any(|ext| lower.ends_with(ext) && lower.len() > ext.len()) {
+        let dir = self.path(downloads);
+        let sep = crate::backend::cleanup::SEP;
+        let has_sep = dir.ends_with(sep);
+        let mut out = Vec::new();
+        for c in self.t.children(downloads) {
+            if self.t.deleted(c) || self.t.is_dir(c) {
                 continue;
             }
-            let t = self.target(c, TargetKind::RemovePath);
-            let Ok(meta) = fs::symlink_metadata(&t.path) else {
+            let name = self.t.name(c);
+            let nb = name.as_bytes();
+            let is_installer = INSTALLER_EXTS.iter().any(|ext| {
+                let eb = ext.as_bytes();
+                nb.len() > eb.len() && nb[nb.len() - eb.len()..].eq_ignore_ascii_case(eb)
+            });
+            if !is_installer {
                 continue;
+            }
+            let path = if has_sep {
+                format!("{dir}{name}")
+            } else {
+                format!("{dir}{sep}{name}")
             };
-            if !meta.is_file() || meta.file_type().is_symlink() || modified_within(&meta, INSTALLER_AGE) {
-                continue;
-            }
-            e.targets.push(t);
+            let mut t = CleanTarget::new(TargetKind::RemovePath, path, self.t.size(c));
+            t.node_id = Some(c);
+            t.files = 1;
+            out.push(t);
         }
-        self.add(e);
+        out
     }
 
     fn android_emulators(&mut self) {
@@ -819,18 +853,20 @@ impl<'a> Finder<'a> {
             "The emulators are deleted with their data; Android Studio can make new ones.",
         );
         let mut running = 0;
-        let kids: Vec<usize> = self.kids(avd).collect();
-        for c in kids {
-            let node = &self.t.nodes[c];
-            if !node.is_dir || !node.name.to_lowercase().ends_with(".avd") {
+        let t = self.t;
+        for c in t.children(avd).filter(|&c| !t.deleted(c)) {
+            if !t.is_dir(c) || !t.name(c).to_lowercase().ends_with(".avd") {
                 continue;
             }
-            if self.kids(c).any(|k| self.t.nodes[k].name.to_lowercase().ends_with(".lock")) {
+            if t.children(c)
+                .filter(|&k| !t.deleted(k))
+                .any(|k| t.name(k).to_lowercase().ends_with(".lock"))
+            {
                 running += 1;
                 continue;
             }
-            if let Some(t) = self.claim(c, TargetKind::RemoveAvd) {
-                e.targets.push(t);
+            if let Some(target) = self.claim(c, TargetKind::RemoveAvd) {
+                e.targets.push(target);
             }
         }
         if running > 0 {
@@ -853,7 +889,7 @@ impl<'a> Finder<'a> {
 
     fn trash_target(&mut self) -> Option<CleanItem> {
         let n = self.trash_node()?;
-        if self.t.nodes[n].size == 0 || self.overlaps(n) {
+        if self.t.size(n) == 0 || self.overlaps(n) {
             return None;
         }
         self.mark(n);
@@ -869,6 +905,37 @@ fn modified_within(meta: &fs::Metadata, d: Duration) -> bool {
         Ok(t) => SystemTime::now().duration_since(t).map(|age| age < d).unwrap_or(true),
         Err(_) => false,
     }
+}
+
+/// Checks installer candidates on disk (worker thread) and returns the Old installers item
+/// for files older than [`INSTALLER_AGE`].
+pub(crate) fn installer_item(candidates: &[CleanTarget], cancel: &AtomicBool) -> Option<CleanItem> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut e = CleanItem::new(
+        CleanGroup::System,
+        "Old installers",
+        "Installers in Downloads not changed for 30 days",
+        "",
+    );
+    for t in candidates {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&t.path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() || modified_within(&meta, INSTALLER_AGE) {
+            continue;
+        }
+        e.targets.push(t.clone());
+    }
+    if e.targets.is_empty() {
+        return None;
+    }
+    e.finish();
+    (e.size > 0).then_some(e)
 }
 
 // ---------------------------------------------------------------------------------------------

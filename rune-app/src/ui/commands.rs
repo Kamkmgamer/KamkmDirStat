@@ -19,6 +19,8 @@ pub struct Commands {
 type Action = (&'static str, &'static str, &'static str);
 const ACTIONS: &[Action] = &[
     ("palette", "Find a command", "Ctrl+K"),
+    ("terminal", "Toggle terminal", "Ctrl+J"),
+    ("media-url", "Play media URL (Open network stream)", "Ctrl+N"),
     ("explorer", "Open Explorer", "Ctrl+5"),
     ("activity", "Open Activity", "Ctrl+2"),
     ("storage", "Open Storage", "Ctrl+1"),
@@ -30,6 +32,13 @@ const ACTIONS: &[Action] = &[
     ("keys", "Customize shortcuts", ""),
     ("updates", "Manage updates", ""),
     ("drives", "Refresh drives", ""),
+    ("ports", "Inspect open ports and connections", ""),
+    ("compare", "Compare folders in split pane", ""),
+    ("compress", "Compress selected Explorer items…", ""),
+    ("storage-tools", "Storage tools, advanced search, reports, schedules and alerts", ""),
+    ("insights", "Open Storage Insights (timeline & duplicates)", ""),
+    ("sessions", "Explorer tab sessions", ""),
+    ("shelf", "Toggle Explorer Shelf", ""),
     ("balanced", "Use Balanced profile", ""),
     ("performance", "Use Performance profile", ""),
     ("saver", "Use Power saver profile", ""),
@@ -83,6 +92,31 @@ fn run_action(s: &mut AppState, id: &str) -> bool {
         "history" => s.set_tab(ViewTab::History),
         "events" => s.set_tab(ViewTab::Events),
         "drives" => s.refresh_drives(),
+        "terminal" => {
+            s.terminal.open = !s.terminal.open;
+            s.terminal.focused = s.terminal.open;
+        }
+        "media-url" => super::explorer::open_media_url_dialog_state(s),
+        "ports" => super::ports::open(s),
+        "compare" => super::explorer::run_folder_compare(s),
+        "compress" => super::explorer::compress_selected(s),
+        "storage-tools" => super::storage::tools::open(s),
+        "insights" => {
+            s.tools.open = false;
+            s.machine_tab = crate::ui::state::MachineTab::Local;
+            s.set_tab(ViewTab::Storage);
+            if super::storage::insights::available(s) {
+                super::storage::insights::toggle(s);
+            } else {
+                super::storage_state::toast(s, "Scan a drive or folder first to open Storage Insights.");
+            }
+        }
+        "sessions" => super::explorer::open_sessions_dialog(s),
+        "shelf" => {
+            s.machine_tab = crate::ui::state::MachineTab::Local;
+            s.set_tab(ViewTab::Explorer);
+            super::explorer::toggle_shelf(s);
+        }
         "sidebar" => {
             s.settings.sidebar_open = !s.settings.sidebar_open;
             s.save_prefs();
@@ -118,6 +152,10 @@ fn run(s: &mut AppState, id: &str, tx: &mut Tx) {
     }
     if id == "palette" {
         open(s, tx);
+    } else if id == "terminal" {
+        super::terminal::toggle(s, tx);
+    } else if id == "media-url" {
+        super::explorer::open_media_url_dialog(s, tx);
     } else {
         run_action(s, id);
     }
@@ -201,6 +239,7 @@ fn record(s: &mut AppState, id: &str, e: &KeyEvent) {
         "Ctrl+F",
         "Ctrl+Shift+N",
         "Ctrl+Shift+C",
+        "Ctrl+Shift+S",
         "Ctrl+Shift+T",
         "Ctrl+Shift+1",
         "Ctrl+Shift+2",
@@ -225,6 +264,15 @@ fn record(s: &mut AppState, id: &str, e: &KeyEvent) {
     s.save_prefs();
 }
 
+/// Returns true when `e` matches the user's bound terminal toggle shortcut (default `Ctrl+J` / `⌘J`).
+pub fn is_terminal_toggle(s: &AppState, e: &KeyEvent) -> bool {
+    let Some(combo) = chord(e) else { return false };
+    ACTIONS
+        .iter()
+        .find(|a| a.0 == "terminal")
+        .is_some_and(|a| binding(s, a) == combo)
+}
+
 /// Some(false) leaves typing to the palette field without triggering shortcuts behind it.
 pub fn capture(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
     if s.server.trust.is_some()
@@ -232,6 +280,8 @@ pub fn capture(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         || s.storage_ui.confirm.is_some()
         || s.act.confirm.is_some()
         || s.popup_request.is_some()
+        || s.ports.open
+        || super::explorer::dialog_open(s)
         || s.explorer.media_showing()
     {
         return None;
@@ -267,6 +317,19 @@ pub fn capture(s: &mut AppState, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
             _ => return Some(false),
         }
         return Some(true);
+    }
+    // The terminal toggle shortcut (Ctrl+J / ⌘J) always opens or hides the terminal,
+    // even while the terminal itself holds keyboard focus.
+    if is_terminal_toggle(s, e) {
+        super::terminal::toggle(s, tx);
+        return Some(true);
+    }
+    // While the terminal is open and focused inside the main window, route all other keys to it
+    // so shell chords (Ctrl+C, Ctrl+K, Ctrl+L, Ctrl+W, Ctrl+R, etc.) never fire app shortcuts.
+    if !s.terminal.is_popped_out()
+        && let Some(used) = super::terminal::capture_key(s, e, tx)
+    {
+        return Some(used);
     }
     let combo = chord(e)?;
     if let Some(a) = ACTIONS.iter().find(|a| binding(s, a) == combo) {
@@ -480,14 +543,14 @@ mod tests {
     #[test]
     fn rebinding_cannot_steal_clipboard_or_other_app_keys() {
         let mut s = AppState::default();
-        for key in ['c', '2', 'z'] {
+        for key in ['c', '2', 'z', 'j'] {
             record(&mut s, "palette", &command(key));
             assert!(!s.commands.message.is_empty());
             assert!(s.settings.keybindings.is_empty());
         }
-        record(&mut s, "palette", &command('j'));
-        assert_eq!(s.settings.keybindings["palette"], "Ctrl+J");
-        record(&mut s, "history", &command('j'));
+        record(&mut s, "palette", &command('g'));
+        assert_eq!(s.settings.keybindings["palette"], "Ctrl+G");
+        record(&mut s, "history", &command('g'));
         assert!(!s.settings.keybindings.contains_key("history"));
     }
 

@@ -14,6 +14,7 @@ pub(super) fn select_machine(s: &mut AppState, tab: MachineTab) {
         return;
     }
     s.machine_tab = tab;
+    storage_state::ensure_active_map(s);
     if s.history_machine.is_none() && matches!(s.active_tab, ViewTab::History | ViewTab::Events) {
         s.refresh_history_source();
     }

@@ -57,7 +57,7 @@ fn remote_file(path: &str) -> Result<&str, String> {
         || path.split('/').any(|s| matches!(s, "." | ".."))
     {
         return Err(
-            "Enter an absolute remote path to a single file, such as /home/me/report.txt.".into(),
+            "Enter an absolute remote file or folder path, such as /home/me/report.txt.".into(),
         );
     }
     Ok(path)
@@ -87,6 +87,10 @@ fn status(s: &mut AppState, text: impl Into<String>, error: bool, busy: bool) {
 }
 
 pub fn pick(s: &mut AppState, tx: &mut Tx, upload: bool) {
+    pick_item(s, tx, upload, false)
+}
+
+pub fn pick_item(s: &mut AppState, tx: &mut Tx, upload: bool, folder: bool) {
     if !ready(s) || !s.server.transfers.enabled || s.server.transfers.active() {
         return;
     }
@@ -103,7 +107,9 @@ pub fn pick(s: &mut AppState, tx: &mut Tx, upload: bool) {
     s.server.transfers.progress = None;
     status(s, "Waiting for the local file picker…", false, true);
     let options = FileDialogOptions {
-        title: if upload {
+        title: if folder {
+            if upload { "Upload this folder’s contents".into() } else { "Download into this folder".into() }
+        } else if upload {
             "Choose a file to upload".into()
         } else {
             "Save downloaded file".into()
@@ -126,7 +132,7 @@ pub fn pick(s: &mut AppState, tx: &mut Tx, upload: bool) {
             return;
         }
         match result {
-            Ok(Some(local)) => start(s, transfer, remote, local, upload),
+            Ok(Some(local)) => start(s, transfer, remote, Operation::Copy { local, upload, folder }),
             Ok(None) => {
                 s.server.transfers.active = None;
                 status(s, "File selection cancelled.", false, false);
@@ -137,14 +143,91 @@ pub fn pick(s: &mut AppState, tx: &mut Tx, upload: bool) {
             }
         }
     };
-    if upload {
+    if folder {
+        tx.open_folder(options, chosen);
+    } else if upload {
         tx.open_file(options, chosen);
     } else {
         tx.save_file(options, chosen);
     }
 }
 
-fn start(s: &mut AppState, transfer: Arc<Transfer>, remote: String, local: PathBuf, upload: bool) {
+pub fn dropped(s: &mut AppState, files: &[PathBuf]) {
+    if !ready(s) || !s.server.transfers.enabled || s.server.transfers.active() {
+        return;
+    }
+    let [local] = files else {
+        status(s, "Drop one file or folder at a time.", true, false);
+        return;
+    };
+    let Some(name) = local.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let dest = format!("{}/{}", s.server.transfers.remote_path.text.trim_end_matches('/'), name);
+    if !s.server.transfers.remote_path.text.starts_with('/') || remote_file(&dest).is_err() {
+        status(
+            s,
+            "Enter an absolute destination folder on the server first.",
+            true,
+            false,
+        );
+        return;
+    }
+    let transfer = Arc::new(Transfer::default());
+    s.server.transfers.active = Some(transfer.clone());
+    start(
+        s,
+        transfer,
+        dest,
+        Operation::Copy {
+            local: local.clone(),
+            upload: true,
+            folder: local.is_dir(),
+        },
+    );
+}
+
+pub fn mkdir(s: &mut AppState) {
+    if !ready(s) || !s.server.transfers.enabled || s.server.transfers.active() {
+        return;
+    }
+    let Ok(path) = remote_file(&s.server.transfers.remote_path.text).map(str::to_owned) else {
+        status(s, "Enter a new absolute folder path.", true, false);
+        return;
+    };
+    let transfer = Arc::new(Transfer::default());
+    s.server.transfers.active = Some(transfer.clone());
+    start(s, transfer, path, Operation::CreateDirectory);
+}
+
+pub fn drop_destination(s: &mut AppState, files: &[PathBuf]) {
+    if !ready(s) || !s.server.transfers.enabled || s.server.transfers.active() {
+        return;
+    }
+    let [directory] = files else {
+        status(s, "Drop one local folder to receive the download.", true, false);
+        return;
+    };
+    let remote = match remote_file(&s.server.transfers.remote_path.text) {
+        Ok(path) => path.to_owned(),
+        Err(e) => {
+            status(s, e, true, false);
+            return;
+        }
+    };
+    let transfer = Arc::new(Transfer::default());
+    s.server.transfers.active = Some(transfer.clone());
+    start(s, transfer, remote, Operation::DownloadInto(directory.clone()));
+}
+
+enum Operation {
+    CreateDirectory,
+    DownloadInto(PathBuf),
+    Copy { local: PathBuf, upload: bool, folder: bool },
+}
+
+fn start(s: &mut AppState, transfer: Arc<Transfer>, remote: String, operation: Operation) {
+    s.server.transfers.progress = None;
     let Some(session) = s
         .server
         .machine
@@ -162,10 +245,10 @@ fn start(s: &mut AppState, transfer: Arc<Transfer>, remote: String, local: PathB
     };
     status(
         s,
-        if upload {
-            "Uploading…"
-        } else {
-            "Downloading…"
+        match &operation {
+            Operation::CreateDirectory => "Creating folder…",
+            Operation::Copy { upload: true, .. } => "Uploading…",
+            Operation::Copy { upload: false, .. } | Operation::DownloadInto(_) => "Downloading…",
         },
         false,
         true,
@@ -181,10 +264,20 @@ fn start(s: &mut AppState, transfer: Arc<Transfer>, remote: String, local: PathB
                         state.done = done;
                         state.total = total;
                     };
-                    let result = if upload {
-                        sftp.upload_new(&local, &remote, &mut progress, &transfer.cancel)
-                    } else {
-                        sftp.download_new(&remote, &local, &mut progress, &transfer.cancel)
+                    let result = match operation {
+                        Operation::DownloadInto(directory) => {
+                            sftp.download_into(&remote, &directory, &mut progress, &transfer.cancel)
+                        }
+                        Operation::CreateDirectory => sftp.create_folder(&remote, &transfer.cancel).map(|()| 0),
+                        Operation::Copy { local, upload, folder: true } => {
+                            sftp.transfer_folder(&local, &remote, upload, &mut progress, &transfer.cancel)
+                        }
+                        Operation::Copy { local, upload: true, .. } => {
+                            sftp.upload_new(&local, &remote, &mut progress, &transfer.cancel)
+                        }
+                        Operation::Copy { local, upload: false, .. } => {
+                            sftp.download_new(&remote, &local, &mut progress, &transfer.cancel)
+                        }
                     };
                     sftp.close();
                     result

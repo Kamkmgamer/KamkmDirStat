@@ -1,6 +1,6 @@
 //! An in-process SSH server for the scan tests (the Go tests' `execServer` and
 //! `latencyFixture`): password login, exec requests answered by canned replies or, on Unix,
-//! by the local `/bin/sh` with a chosen PATH, and a read-only SFTP server for a local folder
+//! by the local `/bin/sh` with a chosen PATH, and a normally read-only SFTP server for a local folder
 //! with an optional delay per folder listing and a limit on open channels.
 
 use crate::backend::sshc::{self, Connection, Session};
@@ -49,6 +49,7 @@ pub enum Exec {
 pub struct Opts {
     /// The folder served over SFTP as "/" (use "/" to serve real paths).
     pub root: Option<PathBuf>,
+    pub writable: bool,
     pub exec: Exec,
     /// Delay of every folder listing.
     pub list_delay: Duration,
@@ -186,7 +187,14 @@ impl server::Handler for Handler {
         match (name, &self.opts.root, self.channels.remove(&id)) {
             ("sftp", Some(root), Some((channel, slot))) => {
                 session.channel_success(id)?;
-                let s = SftpServer { root: root.clone(), handles: HashMap::new(), next: 0, delay: self.opts.list_delay, _slot: slot };
+                let s = SftpServer {
+                    writable: self.opts.writable,
+                    root: root.clone(),
+                    handles: HashMap::new(),
+                    next: 0,
+                    delay: self.opts.list_delay,
+                    _slot: slot,
+                };
                 russh_sftp::server::run(channel.into_stream(), s).await;
             }
             _ => {
@@ -311,8 +319,9 @@ async fn run_shell(channel: Channel<Msg>, command: String, path: String, env: Ve
     let _ = write.close().await;
 }
 
-/// A read-only SFTP server for a local folder.
+/// Writes are opt-in and only support creating new entries.
 struct SftpServer {
+    writable: bool,
     root: PathBuf,
     handles: HashMap<String, Open>,
     next: u64,
@@ -332,6 +341,20 @@ impl SftpServer {
             p.push(part);
         }
         p
+    }
+
+    fn destination(&self, name: &str) -> Result<PathBuf, StatusCode> {
+        if !self.writable {
+            return Err(StatusCode::PermissionDenied);
+        }
+        let relative = crate::backend::archive::normalize_entry_path(name.trim_start_matches('/'))
+            .map_err(|_| StatusCode::PermissionDenied)?;
+        let file = self.root.join(relative);
+        let parent = file.parent().ok_or(StatusCode::PermissionDenied)?.canonicalize().map_err(io_status)?;
+        if !parent.starts_with(self.root.canonicalize().map_err(io_status)?) {
+            return Err(StatusCode::PermissionDenied);
+        }
+        Ok(file)
     }
 
     fn add(&mut self, open: Open) -> String {
@@ -403,8 +426,46 @@ impl russh_sftp::server::Handler for SftpServer {
         Ok(Attrs { id, attrs: FileAttributes::from(&meta) })
     }
 
-    async fn open(&mut self, id: u32, filename: String, _flags: OpenFlags, _attrs: FileAttributes) -> Result<Handle, StatusCode> {
-        let f = std::fs::File::open(self.local(&filename)).map_err(io_status)?;
+    async fn mkdir(&mut self, id: u32, path: String, _attrs: FileAttributes) -> Result<Status, StatusCode> {
+        std::fs::create_dir(self.destination(&path)?).map_err(io_status)?;
+        Ok(Status { id, status_code: StatusCode::Ok, error_message: "Ok".into(), language_tag: "en-US".into() })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: russh_sftp::protocol::SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, StatusCode> {
+        use std::io::{Seek, Write};
+        let Some(Open::File(f)) = self.handles.get_mut(&*String::from_utf8_lossy(handle.as_bytes())) else {
+            return Err(StatusCode::Failure);
+        };
+        f.seek(std::io::SeekFrom::Start(offset)).map_err(io_status)?;
+        f.write_all(&data).map_err(io_status)?;
+        Ok(Status { id, status_code: StatusCode::Ok, error_message: "Ok".into(), language_tag: "en-US".into() })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        flags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, StatusCode> {
+        let f = if flags.contains(OpenFlags::WRITE) {
+            if !flags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE) {
+                return Err(StatusCode::PermissionDenied);
+            }
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.destination(&filename)?)
+                .map_err(io_status)?
+        } else {
+            std::fs::File::open(self.local(&filename)).map_err(io_status)?
+        };
         let handle = self.add(Open::File(f));
         Ok(Handle { id, handle: handle.into() })
     }

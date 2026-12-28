@@ -104,6 +104,9 @@ pub struct NetIfaceSample {
 /// One process.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ProcessSample {
+    /// Process I/O can include devices and network traffic on Windows.
+    #[serde(default)]
+    pub io_bps: Option<[f64; 2]>,
     pub pid: u32,
     pub name: String,
     /// The owner's account name (never a raw SID or UID unless the name cannot be found).
@@ -166,9 +169,21 @@ impl MonitorHello {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+pub struct DiskSample {
+    pub read: f64,
+    pub write: f64,
+    pub active: Option<f64>,
+    pub latency_ms: Option<f64>,
+    pub mhz: Option<f64>,
+    pub temp_c: Option<f64>,
+}
+
 /// One sample of the whole machine.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MonitorSample {
+    #[serde(default)]
+    pub disk: Option<DiskSample>,
     pub timestamp_ms: i64,
     pub host_name: String,
     pub os_name: String,
@@ -1071,6 +1086,12 @@ pub(crate) type ActionHandler = Box<dyn FnMut(&MonitorAction) -> Result<String, 
 pub(crate) trait NativeSampler {
     fn hello(&self) -> MonitorHello;
     fn sample(&mut self) -> MonitorSample;
+    /// Periodic sample called by `run_native`. Samplers may skip expensive sub-queries
+    /// (such as full process enumeration) between slower cadences when running at high
+    /// refresh rates.
+    fn sample_periodic(&mut self) -> MonitorSample {
+        self.sample()
+    }
     fn handler(&self) -> ActionHandler;
 }
 
@@ -1094,7 +1115,7 @@ pub(crate) fn run_native<S: NativeSampler>(ctx: &RunContext, mut sampler: S) -> 
         let mut handle = sampler.handler();
         std::thread::Builder::new().name("monitor-actions".into()).spawn(move || {
             while !ctx.cancel.is_cancelled() {
-                if let Some(a) = ctx.next_action(Duration::from_millis(100)) {
+                if let Some(a) = ctx.next_action(Duration::from_millis(500)) {
                     let id = a.id;
                     let outcome = handle(&a);
                     drop(a); // the password goes with it
@@ -1111,7 +1132,7 @@ pub(crate) fn run_native<S: NativeSampler>(ctx: &RunContext, mut sampler: S) -> 
         }
         let mut next = Instant::now();
         loop {
-            if !ctx.publish_sample(sampler.sample()) {
+            if !ctx.publish_sample(sampler.sample_periodic()) {
                 return Err(RunError::Canceled);
             }
             next += interval();
@@ -1431,7 +1452,7 @@ impl Default for SysinfoSampler {
 impl SysinfoSampler {
     pub fn new() -> Self {
         use sysinfo::System;
-        let mut sys = System::new_all();
+        let mut sys = System::new();
         sys.refresh_cpu_all();
         let host_name = System::host_name().unwrap_or_else(|| "This PC".into());
         let os_name = System::long_os_version().unwrap_or_else(|| host_name.clone());
@@ -1448,13 +1469,21 @@ impl SysinfoSampler {
     }
 
     pub fn sample(&mut self) -> MonitorSample {
-        use sysinfo::{ProcessesToUpdate, System};
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f64().max(0.1);
         self.last_tick = now;
         self.sys.refresh_cpu_all();
         self.sys.refresh_memory();
-        self.sys.refresh_processes(ProcessesToUpdate::All, true);
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cpu()
+                .with_memory()
+                .with_user(UpdateKind::OnlyIfNotSet)
+                .with_exe(UpdateKind::OnlyIfNotSet),
+        );
         self.networks.refresh(true);
 
         let per_core: Vec<f32> = self.sys.cpus().iter().map(|c| c.cpu_usage()).collect();
@@ -1490,6 +1519,7 @@ impl SysinfoSampler {
                     .map(|u| self.users.get_user_by_id(u).map(|u| u.name().to_string()).unwrap_or_else(|| u.to_string()))
                     .unwrap_or_default();
                 ProcessSample {
+                    io_bps: None,
                     pid: pid.as_u32(),
                     name: p.name().to_string_lossy().to_string(),
                     user,

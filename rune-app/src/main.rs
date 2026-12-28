@@ -220,6 +220,11 @@ fn build_app() -> App<AppState> {
                 demo_scene(state, ViewTab::Explorer);
                 ui::explorer::demo(state);
             }),
+            ("terminal", |state| {
+                demo_scene(state, ViewTab::Explorer);
+                ui::explorer::demo(state);
+                ui::terminal::demo(state);
+            }),
             ("activity", |s| demo_scene(s, ViewTab::Activity)),
             ("activity-fast", demo_fast_activity),
             #[cfg(feature = "profile-instance")]
@@ -416,7 +421,9 @@ fn build_app() -> App<AppState> {
         .on_popup_menu(|s: &mut AppState, req, _| s.popup_request = Some(req))
         // Windows: closing the window hides it in the notification area; Exit there quits.
         .on_close_request(shell::on_close_request)
+        .on_focus(|s, focused, _| ui::terminal::on_main_focus(s, focused))
         .on_quit(|s, _| shell::shutdown(s))
+        .on_ime(ui::terminal::on_ime)
         .on_key_capture(|s, ev, tx| {
             if let Some(used) = ui::commands::capture(s, ev, tx) {
                 return used;
@@ -702,6 +709,21 @@ mod tests {
     fn entry_id(rt: &Runtime<AppState>, name: &str) -> usize {
         let v = rt.state.local.storage.view.as_ref().expect("a folder is shown");
         v.entries.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("no entry {name}")).id
+    }
+
+    #[test]
+    fn storage_tools_can_be_opened_and_closed_in_the_native_view() {
+        let mut rt = storage_runtime();
+        tap(&mut rt, "tab-Storage");
+        tap(&mut rt, "storage-tools");
+        assert!(rt.state.tools.open);
+        for page in ["tools-Search", "tools-Analyze", "tools-Hardware", "tools-Automation"] {
+            tap(&mut rt, page);
+            let scroll = page.replace("tools-", "tools-scroll-");
+            assert!(rt.find(&scroll).is_some(), "could not switch to {page}");
+        }
+        tap(&mut rt, "tools-close");
+        assert!(!rt.state.tools.open);
     }
 
     #[test]
@@ -1136,8 +1158,7 @@ mod tests {
 
         // 5. Full Rune UI frame layout on Storage view (20 runs)
         let mut state = AppState::default();
-        let root = &tree.nodes[tree.root];
-        let (files, nodes, bytes) = (root.files, tree.nodes.len(), root.size);
+        let (files, nodes, bytes) = (tree.files(tree.root), tree.len(), tree.size(tree.root));
         ui::storage_state::set_tree(&mut state, MachineTab::Local, tree, None);
         state.active_tab = ViewTab::Storage;
         let mut rt = Runtime::new(state, ui::view, (1320.0, 850.0), Env::new(true, 1.0));
@@ -1394,5 +1415,75 @@ mod tests {
         tap_settled(&mut rt, "sort-CPU");
         settle(&mut rt);
         assert!(at_top(&rt, "proc-1"), "sorting by CPU shows the busiest process first: {:?}", rt.find("proc-1"));
+    }
+
+    /// Even when Activity refreshes at 0.1 s, the Processes section stays steady between its
+    /// slower updates so rows do not jump while reading or clicking.
+    #[test]
+    fn processes_section_stays_steady_during_fast_activity_updates() {
+        use backend::monitor::{MonitorSample, MonitorStatus, ProcessSample};
+
+        let mut state = AppState::default();
+        state.active_tab = ViewTab::Activity;
+        state.machine_tab = MachineTab::Local;
+        state.settings.activity_refresh_ms = 100;
+        state.local.monitor_running = true;
+
+        let make = |t: i64, cpu: f32, p1: f32, p2: f32| std::sync::Arc::new(MonitorSample {
+            timestamp_ms: t,
+            cpu_pct: cpu,
+            per_core: vec![cpu; 4],
+            mem_total: 16 << 30,
+            mem_used: 8 << 30,
+            processes_complete: true,
+            total_process_count: 2,
+            processes: vec![
+                ProcessSample { pid: 1, name: "alpha.exe".into(), user: "you".into(), cpu_pct: p1, mem_bytes: 100, start_time: 10, own: true, ..Default::default() },
+                ProcessSample { pid: 2, name: "beta.exe".into(), user: "you".into(), cpu_pct: p2, mem_bytes: 100, start_time: 10, own: true, ..Default::default() },
+            ],
+            ..Default::default()
+        });
+
+        state.apply_monitor_status(MachineTab::Local, MonitorStatus {
+            running: true, seq: 1, sample: Some(make(1_000, 20.0, 80.0, 10.0)), ..Default::default()
+        });
+        let mut rt = Runtime::new(state, ui::view, (1320.0, 2400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (_, y1_before) = rt.find("proc-1").expect("alpha is rendered");
+        let (_, y2_before) = rt.find("proc-2").expect("beta is rendered");
+        assert!(y1_before < y2_before, "alpha starts above beta");
+
+        // A fast 0.1 s sample swaps CPU leaders: live monitor_sample updates immediately,
+        // while the rendered Processes list keeps its order until the slower cadence elapses.
+        rt.update(|state, _| {
+            // Anchor the timer right before the 0.1 s tick so slow debug builds never expire 2 s mid-test.
+            state.local.mon.reset_process_timer_for_test(std::time::Duration::from_millis(100));
+            state.apply_monitor_status(MachineTab::Local, MonitorStatus {
+                running: true, seq: 2, sample: Some(make(1_100, 90.0, 5.0, 95.0)), ..Default::default()
+            });
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.local.monitor_sample.as_ref().unwrap().cpu_pct, 90.0);
+        let (_, y1_mid) = rt.find("proc-1").expect("alpha stays rendered");
+        let (_, y2_mid) = rt.find("proc-2").expect("beta stays rendered");
+        assert!(y1_mid < y2_mid, "rows must not jump during fast 0.1 s ticks: y1={y1_mid}, y2={y2_mid}");
+
+        // Once 2 seconds elapse, Processes refreshes and beta moves above alpha.
+        rt.update(|state, _| {
+            state.local.mon.reset_process_timer_for_test(std::time::Duration::from_secs(2));
+            state.apply_monitor_status(MachineTab::Local, MonitorStatus {
+                running: true, seq: 3, sample: Some(make(1_200, 90.0, 5.0, 95.0)), ..Default::default()
+            });
+        });
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, y1_after) = rt.find("proc-1").expect("alpha after refresh");
+        let (_, y2_after) = rt.find("proc-2").expect("beta after refresh");
+        assert!(y2_after < y1_after, "beta should move above alpha once Processes refreshes: y1={y1_after}, y2={y2_after}");
     }
 }

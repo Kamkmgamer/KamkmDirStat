@@ -243,7 +243,83 @@ pub fn panel(s: &AppState, p: Palette) -> El {
         actions = actions.child(button("btn-scan-remote", &label_, Some(icons::scan(15.0, p.text_muted)), 0, p).on_press(sv::scan));
     }
 
-    let mut panel = col().w_full().gap(18.0).child(server).child(auth).child(scan).child(actions);
+    let mut panel = col().w_full().gap(12.);
+    if f.connected && sv::switchable(s) {
+        panel = panel.child(
+            row()
+                .gap(5.)
+                .w_full()
+                .child(button("ssh-add", "Add server", None, 0, p).on_press(sv::park))
+                .child(button("ssh-disconnect", "Disconnect", None, 0, p).on_press(sv::disconnect)),
+        );
+    }
+    if !f.parked.is_empty() {
+        panel = panel.child(text("Other connections").font(fs_bold(12.)).color(p.text));
+        for (i, parked) in f.parked.iter().enumerate() {
+            let status = parked.machine.monitor_status();
+            let info = if status.running {
+                status
+                    .sample
+                    .map(|m| format!("CPU {:.0}% · {} memory", m.cpu_pct, crate::format::format_bytes(m.mem_used)))
+                    .unwrap_or_else(|| "Waiting for metrics".into())
+            } else {
+                "Monitor stopped".into()
+            };
+            panel = panel
+                .child(
+                    row()
+                        .gap(6.)
+                        .center_y()
+                        .child(
+                            button(&format!("server-switch-{i}"), &parked.label, None, 0, p)
+                                .grow(1.)
+                                .min_w(0.)
+                                .disabled(!sv::switchable(s))
+                                .on_press(move |s: &mut AppState| sv::resume(s, i)),
+                        )
+                        .child(
+                            button(&format!("server-close-{i}"), "×", None, 0, p)
+                                .help("Disconnect this server")
+                                .on_press(move |s: &mut AppState| sv::close_parked(s, i)),
+                        ),
+                )
+                .child(text(info).font(fs(11.5)).color(p.text_muted));
+        }
+    }
+    panel = panel.child(server).child(auth).child(scan).child(actions);
+    if let Some(m) = &f.machine {
+        let key = m.status().machine;
+        let scans: Vec<_> =
+            f.history.iter().filter(|r| r.machine == key && r.path == f.scan_opts.path).take(8).collect();
+        if !scans.is_empty() {
+            panel = panel.child(text("Scan history · this session").font(fs_bold(12.)).color(p.text));
+        }
+        for (i, r) in scans.iter().enumerate() {
+            let change = if r.incomplete {
+                " · incomplete".to_string()
+            } else if let Some(old) = scans.get(i + 1).filter(|o| !o.incomplete && o.mode == r.mode) {
+                let delta = r.size.saturating_sub(old.size);
+                format!(
+                    " · {}{}",
+                    if delta >= 0 { "+" } else { "−" },
+                    crate::format::format_bytes(delta.unsigned_abs())
+                )
+            } else {
+                String::new()
+            };
+            panel = panel.child(
+                text(format!(
+                    "{} · {}{}",
+                    crate::ui::history_state::date_time_label(r.at),
+                    crate::format::format_bytes(r.size.max(0) as u64),
+                    change
+                ))
+                .font(fs(11.))
+                .color(p.text_muted)
+                .wrap(),
+            );
+        }
+    }
     if let Some(transfers) = features::transfers(s, p) {
         panel = panel.child(transfers);
     }
@@ -268,7 +344,7 @@ pub fn status_box(s: &AppState, p: Palette) -> El {
     }
     if s.server.scan_active
         && s.remote.scanning
-        && let Some(cur) = s.remote.scan_progress.as_ref().map(|p| p.snapshot_full().current_path).filter(|c| !c.is_empty())
+        && let Some(cur) = s.remote.scan_progress.as_ref().map(|p| p.current_path()).filter(|c| !c.is_empty())
     {
         b = b.child(text(cur).font(fs(11.0)).color(p.text_faint).w_full().truncate_head());
     }

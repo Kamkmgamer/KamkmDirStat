@@ -375,3 +375,32 @@ fn live_server_tab() {
     }
     s.server.machine.clone().unwrap().close();
 }
+
+#[test]
+fn switching_servers_keeps_connections_independent_and_resets_transfer_grants() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let a = start(Opts { root: Some(first.path().to_owned()), exec: Exec::Refuse, ..Default::default() });
+    let b = start(Opts { root: Some(second.path().to_owned()), exec: Exec::Refuse, ..Default::default() });
+    let mut s = AppState::default();
+    form(&mut s, a.port, "/first");
+    connect_and_trust(&mut s, &a.fingerprint);
+    s.server.transfers.enabled = true;
+    let original = s.server.who.clone();
+    sv::park(&mut s);
+    assert!(!s.server.connected);
+    assert!(!s.server.transfers.enabled);
+    assert!(s.server.parked[0].machine.session().is_some());
+    form(&mut s, b.port, "/second");
+    connect_and_trust(&mut s, &b.fingerprint);
+    let next = s.server.who.clone();
+    assert_ne!(original, next);
+    sv::resume(&mut s, 0);
+    assert_eq!(s.server.who, original);
+    assert_eq!(s.server.parked[0].label, next);
+    assert_eq!(s.server.scan_opts.path, "/first");
+    assert!(s.server.password_edit.text.is_empty());
+    assert!(!s.server.transfers.enabled);
+    sv::shutdown(&mut s);
+    assert!(s.server.parked.is_empty());
+}

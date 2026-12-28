@@ -153,11 +153,14 @@ pub const NAMED: u8 = 1 << 3;
 pub const SHORT_NAME: u8 = 1 << 4;
 
 /// What the scan keeps per record. Records are numbered by their position in the table.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Packed to exactly 24 bytes with filenames stored in [`Index::names`] (zero per-record
+/// heap allocations).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Entry {
-    pub name: String,
     pub size: i64,
     pub parent: u32,
+    pub name_off: u32,
+    pub name_len: u16,
     /// The parent's expected sequence number.
     pub parent_seq: u16,
     pub seq: u16,
@@ -165,6 +168,8 @@ pub struct Entry {
     /// Further names (hard links) not counted again, up to 255.
     pub links: u8,
 }
+
+const _: () = assert!(std::mem::size_of::<Entry>() == 24);
 
 /// Information found in an extension record, which belongs to its base record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -183,7 +188,73 @@ struct Extra {
 #[derive(Debug, Default)]
 pub struct Index {
     pub entries: Vec<Entry>,
+    /// Contiguous UTF-8 arena holding every record's filename referenced by `(name_off, name_len)`.
+    pub names: Vec<u8>,
     pub damaged: usize,
+}
+
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    let mut i = max.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+impl Index {
+    /// Returns the UTF-8 filename of record `r` (empty if unnamed).
+    #[inline]
+    pub fn name(&self, r: usize) -> &str {
+        let b = self.name_bytes(r);
+        // SAFETY: only valid UTF-8 is appended to `self.names`.
+        unsafe { std::str::from_utf8_unchecked(b) }
+    }
+
+    /// Returns the raw UTF-8 filename bytes of record `r`.
+    #[inline]
+    pub fn name_bytes(&self, r: usize) -> &[u8] {
+        let e = &self.entries[r];
+        if e.name_len == 0 {
+            return &[];
+        }
+        let off = e.name_off as usize;
+        let len = e.name_len as usize;
+        &self.names[off..off + len]
+    }
+
+    /// Sets the filename of record `r` by appending to the contiguous name arena.
+    pub fn set_name(&mut self, r: usize, name: &str) {
+        if name.is_empty() {
+            self.clear_name(r);
+            return;
+        }
+        let off = self.names.len();
+        if off > u32::MAX as usize {
+            self.clear_name(r);
+            return;
+        }
+        let max_len = (u16::MAX as usize).min((u32::MAX as usize) - off);
+        let len = if name.len() <= max_len {
+            name.len()
+        } else {
+            floor_char_boundary(name, max_len)
+        };
+        if len == 0 {
+            self.clear_name(r);
+            return;
+        }
+        self.names.extend_from_slice(&name.as_bytes()[..len]);
+        self.entries[r].name_off = off as u32;
+        self.entries[r].name_len = len as u16;
+    }
+
+    /// Clears the filename of record `r`.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn clear_name(&mut self, r: usize) {
+        self.entries[r].name_off = 0;
+        self.entries[r].name_len = 0;
+    }
 }
 
 fn u16_at(b: &[u8], i: usize) -> u16 {
@@ -293,6 +364,7 @@ impl<'a> Volume<'a> {
         let bytes = AtomicI64::new(0);
         let damaged = AtomicI64::new(0);
         let extras: Mutex<Vec<Extra>> = Mutex::new(Vec::new());
+        let worker_parts: Mutex<Vec<(Vec<u8>, Vec<(usize, usize)>)>> = Mutex::new(Vec::new());
 
         std::thread::scope(|scope| {
             // The reader: large sequential reads of each run of the table.
@@ -340,20 +412,33 @@ impl<'a> Volume<'a> {
                     }
                 }
             });
-            for _ in 0..4 {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(4, 12);
+            for _ in 0..workers {
                 let spare_tx = spare_tx.clone();
-                let (chunk_rx, entries, extras) = (&chunk_rx, &entries, &extras);
+                let (chunk_rx, entries, extras, worker_parts) =
+                    (&chunk_rx, &entries, &extras, &worker_parts);
                 let (parsed, files, bytes, damaged) = (&parsed, &files, &bytes, &damaged);
                 scope.spawn(move || {
                     let mut local_extras = Vec::new();
+                    let mut parsed_entries = Vec::new();
+                    let mut local_names = Vec::new();
+                    let mut local_chunks = Vec::new();
                     loop {
                         let next = chunk_rx.lock().unwrap().recv();
                         let Ok((first, mut data)) = next else { break };
                         let count = data.len() / rs;
-                        let mut parsed_entries = vec![Entry::default(); count];
+                        parsed_entries.clear();
+                        parsed_entries.resize(count, Entry::default());
                         let (mut f, mut b, mut d) = (0i64, 0i64, 0i64);
                         for (i, e) in parsed_entries.iter_mut().enumerate() {
-                            let (extra, kind) = parse_record(&mut data[i * rs..(i + 1) * rs], e);
+                            let (extra, kind) = parse_record(
+                                &mut data[i * rs..(i + 1) * rs],
+                                e,
+                                &mut local_names,
+                            );
                             match kind {
                                 RecordKind::Damaged => d += 1,
                                 RecordKind::Extension => local_extras.push(extra),
@@ -366,10 +451,9 @@ impl<'a> Volume<'a> {
                         }
                         {
                             let mut all = entries.lock().unwrap();
-                            for (i, e) in parsed_entries.into_iter().enumerate() {
-                                all[first + i] = e;
-                            }
+                            all[first..first + count].copy_from_slice(&parsed_entries);
                         }
+                        local_chunks.push((first, count));
                         let _ = spare_tx.send(data);
                         files.fetch_add(f, Ordering::Relaxed);
                         bytes.fetch_add(b, Ordering::Relaxed);
@@ -379,7 +463,12 @@ impl<'a> Volume<'a> {
                             progress(p, files.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed));
                         }
                     }
-                    extras.lock().unwrap().append(&mut local_extras);
+                    if !local_extras.is_empty() {
+                        extras.lock().unwrap().append(&mut local_extras);
+                    }
+                    if !local_names.is_empty() {
+                        worker_parts.lock().unwrap().push((local_names, local_chunks));
+                    }
                 });
             }
             drop(spare_tx);
@@ -387,8 +476,52 @@ impl<'a> Volume<'a> {
         if let Some(e) = read_err.into_inner().unwrap() {
             return Err(e);
         }
+        let mut entries = entries.into_inner().unwrap();
+        let parts = worker_parts.into_inner().unwrap();
+        let total_name_bytes: usize = parts.iter().map(|(n, _)| n.len()).sum();
+        let mut parts_iter = parts.into_iter();
+        let mut names = if let Some((mut first_names, _)) = parts_iter.next() {
+            // Reuse worker 0's buffer directly (base_off == 0 needs no entry offset adjustment).
+            first_names.reserve(total_name_bytes.saturating_sub(first_names.len()));
+            first_names
+        } else {
+            Vec::new()
+        };
+        for (part_names, chunks) in parts_iter {
+            let base_off = names.len();
+            if base_off.saturating_add(part_names.len()) <= u32::MAX as usize {
+                names.extend_from_slice(&part_names);
+                drop(part_names);
+                let base_u32 = base_off as u32;
+                for (first, count) in chunks {
+                    for e in &mut entries[first..first + count] {
+                        if e.name_len > 0 {
+                            e.name_off += base_u32;
+                        }
+                    }
+                }
+            } else {
+                // Defensive: total names exceed 4 GiB; pack what fits and clear the rest.
+                for (first, count) in chunks {
+                    for e in &mut entries[first..first + count] {
+                        if e.name_len > 0 {
+                            let s = e.name_off as usize;
+                            let l = e.name_len as usize;
+                            if names.len().saturating_add(l) <= u32::MAX as usize {
+                                e.name_off = names.len() as u32;
+                                names.extend_from_slice(&part_names[s..s + l]);
+                            } else {
+                                e.name_off = 0;
+                                e.name_len = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut idx = Index {
-            entries: entries.into_inner().unwrap(),
+            entries,
+            names,
             damaged: damaged.load(Ordering::Relaxed) as usize,
         };
         idx.apply_extras(extras.into_inner().unwrap());
@@ -429,7 +562,7 @@ fn apply_fixups(record: &mut [u8]) -> bool {
 }
 
 /// Calls `f` with each attribute's type and bytes until `f` returns false.
-fn each_attribute(record: &[u8], mut f: impl FnMut(u32, &[u8]) -> bool) {
+fn each_attribute<'a>(record: &'a [u8], mut f: impl FnMut(u32, &'a [u8]) -> bool) {
     let mut offset = usize::from(u16_at(record, 0x14));
     let used = (u32_at(record, 0x18) as usize).min(record.len());
     while offset + 16 <= used {
@@ -453,7 +586,7 @@ fn each_attribute(record: &[u8], mut f: impl FnMut(u32, &[u8]) -> bool) {
 }
 
 /// A resident attribute's value, or None if it does not fit.
-fn resident_value(a: &[u8]) -> Option<&[u8]> {
+fn resident_value<'a>(a: &'a [u8]) -> Option<&'a [u8]> {
     if a[8] != 0 {
         return None;
     }
@@ -507,15 +640,18 @@ impl Index {
     /// fragmented files and big folders keep some attributes in extension records.
     fn apply_extras(&mut self, extras: Vec<Extra>) {
         for x in extras {
-            let Some(e) = self.entries.get_mut(x.base as usize) else {
+            let base = x.base as usize;
+            if base >= self.entries.len() {
                 continue;
-            };
-            if x.has_data && e.flags & DIR == 0 {
-                e.size = x.size;
+            }
+            if x.has_data && self.entries[base].flags & DIR == 0 {
+                self.entries[base].size = x.size;
             }
             // A long name in an extension record replaces a short name from the base record.
-            if !x.name.is_empty() && (e.flags & NAMED == 0 || (e.flags & SHORT_NAME != 0 && !x.short)) {
-                e.name = x.name;
+            let flags = self.entries[base].flags;
+            if !x.name.is_empty() && (flags & NAMED == 0 || (flags & SHORT_NAME != 0 && !x.short)) {
+                self.set_name(base, &x.name);
+                let e = &mut self.entries[base];
                 e.parent = x.parent;
                 e.parent_seq = x.pseq;
                 e.flags = (e.flags & !SHORT_NAME) | NAMED;
@@ -524,7 +660,7 @@ impl Index {
                 }
             }
             if x.link {
-                e.flags |= LINK;
+                self.entries[base].flags |= LINK;
             }
         }
     }
@@ -539,9 +675,9 @@ enum RecordKind {
     Directory,
 }
 
-/// Fills `e` from one MFT record, or returns what an extension record adds to its base
-/// record.
-fn parse_record(record: &mut [u8], e: &mut Entry) -> (Extra, RecordKind) {
+/// Fills `e` from one MFT record (appending its UTF-8 filename to `names`), or returns what
+/// an extension record adds to its base record.
+fn parse_record(record: &mut [u8], e: &mut Entry, names: &mut Vec<u8>) -> (Extra, RecordKind) {
     if &record[0..4] != b"FILE" {
         return (Extra::default(), RecordKind::Unused); // never used, or cleared
     }
@@ -554,7 +690,7 @@ fn parse_record(record: &mut [u8], e: &mut Entry) -> (Extra, RecordKind) {
         return (Extra::default(), RecordKind::Unused);
     }
     let base = u64_at(record, 0x20) & 0xFFFF_FFFF_FFFF;
-    let mut name = String::new();
+    let mut name_raw: &[u8] = &[];
     let mut parent: u64 = 0;
     let mut name_space: i32 = -1;
     let mut long_names = 0i32;
@@ -589,8 +725,7 @@ fn parse_record(record: &mut [u8], e: &mut Entry) -> (Extra, RecordKind) {
                 {
                     return true;
                 }
-                let units: Vec<u16> = (0..length).map(|i| u16_at(v, 0x42 + 2 * i)).collect();
-                name = String::from_utf16_lossy(&units);
+                name_raw = &v[0x42..0x42 + 2 * length];
                 parent = u64_at(v, 0);
                 name_space = i32::from(ns);
                 if u32_at(v, 0x38) & ATTRIBUTE_REPARSE_POINT != 0 {
@@ -625,7 +760,7 @@ fn parse_record(record: &mut [u8], e: &mut Entry) -> (Extra, RecordKind) {
     if base != 0 {
         let mut x = Extra { base: base as u32, size, has_data, link, ..Extra::default() };
         if name_space >= 0 {
-            x.name = name;
+            x.name = decode_utf16_le_name(name_raw);
             x.parent = (parent & 0xFFFF_FFFF_FFFF) as u32;
             x.pseq = (parent >> 48) as u16;
             x.short = short;
@@ -640,7 +775,9 @@ fn parse_record(record: &mut [u8], e: &mut Entry) -> (Extra, RecordKind) {
         ..Entry::default()
     };
     if name_space >= 0 {
-        e.name = name;
+        let (off, len) = decode_utf16_le_into(name_raw, names);
+        e.name_off = off;
+        e.name_len = len;
         e.parent = (parent & 0xFFFF_FFFF_FFFF) as u32;
         e.parent_seq = (parent >> 48) as u16;
         e.flags |= NAMED;
@@ -657,6 +794,87 @@ fn parse_record(record: &mut [u8], e: &mut Entry) -> (Extra, RecordKind) {
         return (Extra::default(), RecordKind::Directory);
     }
     (Extra::default(), RecordKind::File)
+}
+
+/// Decodes a UTF-16LE filename directly into a contiguous UTF-8 byte arena `out` with zero
+/// per-record heap allocations, returning `(offset, byte_len)`.
+pub(crate) fn decode_utf16_le_into(bytes: &[u8], out: &mut Vec<u8>) -> (u32, u16) {
+    let start = out.len();
+    let units_len = bytes.len() / 2;
+    if units_len == 0 || start > u32::MAX as usize {
+        return (0, 0);
+    }
+    let mut ascii = true;
+    for chunk in bytes.chunks_exact(2) {
+        if chunk[1] != 0 || chunk[0] >= 0x80 {
+            ascii = false;
+            break;
+        }
+    }
+    if ascii {
+        let cap_len = units_len.min(u16::MAX as usize);
+        if start.saturating_add(cap_len) > u32::MAX as usize {
+            return (0, 0);
+        }
+        out.reserve(cap_len);
+        for chunk in bytes.chunks_exact(2).take(cap_len) {
+            out.push(chunk[0]);
+        }
+        return (start as u32, (out.len() - start) as u16);
+    }
+    let mut enc = [0u8; 4];
+    for res in std::char::decode_utf16(
+        bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]])),
+    ) {
+        let ch = res.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let encoded = ch.encode_utf8(&mut enc).as_bytes();
+        let next_len = (out.len() - start) + encoded.len();
+        if next_len > u16::MAX as usize || out.len().saturating_add(encoded.len()) > u32::MAX as usize {
+            break;
+        }
+        out.extend_from_slice(encoded);
+    }
+    let written = out.len() - start;
+    if written == 0 {
+        (0, 0)
+    } else {
+        (start as u32, written as u16)
+    }
+}
+
+/// Decodes a UTF-16LE filename (at most 255 code units on NTFS) without heap-allocating a
+/// temporary `Vec<u16>`, taking a direct ASCII fast path for the common case.
+pub(crate) fn decode_utf16_le_name(bytes: &[u8]) -> String {
+    let len = bytes.len() / 2;
+    let mut ascii = true;
+    for chunk in bytes.chunks_exact(2) {
+        if chunk[1] != 0 || chunk[0] >= 0x80 {
+            ascii = false;
+            break;
+        }
+    }
+    if ascii {
+        let mut out = Vec::with_capacity(len);
+        for chunk in bytes.chunks_exact(2) {
+            out.push(chunk[0]);
+        }
+        // SAFETY: every byte pushed is < 0x80 (valid ASCII / UTF-8).
+        return unsafe { String::from_utf8_unchecked(out) };
+    }
+    if len <= 256 {
+        let mut units = [0u16; 256];
+        for (dst, chunk) in units[..len].iter_mut().zip(bytes.chunks_exact(2)) {
+            *dst = u16::from_le_bytes([chunk[0], chunk[1]]);
+        }
+        return String::from_utf16_lossy(&units[..len]);
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 fn is_link_tag(tag: u32) -> bool {

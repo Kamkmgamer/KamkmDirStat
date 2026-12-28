@@ -13,6 +13,19 @@ use rune::{PointerPress, PopupItem, PopupMenu, Tx};
 
 /// The menu's entries for `t`, as (id, label), with "-" for a separator.
 pub fn item_entries(s: &AppState, t: &ItemRef) -> Vec<(&'static str, String)> {
+    if st::sw(s).meta.archive_path.is_some() {
+        let mut items: Vec<(&'static str, String)> = Vec::new();
+        if t.dir {
+            items.push(("open", "Open".into()));
+        }
+        if t.nav {
+            items.push(("show-folder", "Show in its folder".into()));
+        }
+        items.push(("browse-archive-explorer", "Browse archive in Explorer".into()));
+        items.push(("-", String::new()));
+        items.push(("copy-path", "Copy path".into()));
+        return items;
+    }
     let local = st::sw(s).is_local();
     let fm = file_manager_name();
     let mut items: Vec<(&'static str, String)> = Vec::new();
@@ -37,6 +50,24 @@ pub fn item_entries(s: &AppState, t: &ItemRef) -> Vec<(&'static str, String)> {
         items.push(("reveal", format!("Show in {fm}")));
         if !st::sw(s).meta.demo {
             items.push(("browse", "Browse in KamkmDirStat".into()));
+            if !t.dir && crate::backend::archive::is_archive_path(std::path::Path::new(&t.name)) {
+                items.push(("-", String::new()));
+                items.push(("open-archive", "Open archive".into()));
+                items.push(("inspect-archive-storage", "Inspect archive in Storage".into()));
+                items.push(("extract-here", "Extract here".into()));
+                items.push(("extract-folder", "Extract to folder".into()));
+                items.push(("verify-archive", "Test archive".into()));
+            }
+            if !t.name.is_empty() {
+                items.push(("compress", "Compress…".into()));
+                if !t.dir
+                    && !crate::backend::convert::available_targets(std::path::Path::new(&t.name))
+                        .is_empty()
+                {
+                    items.push(("convert", "Convert to…".into()));
+                }
+                items.push(("locks", "Who is using this?".into()));
+            }
         }
     }
     items.push(("-", String::new()));
@@ -73,6 +104,56 @@ pub fn run_entry(s: &mut AppState, t: &ItemRef, id: &str, tx: &mut Tx) {
             let Some(results) = st::sw(s).results.as_ref() else { return };
             match st::item_path(results, t, true) {
                 Ok(path) => super::explorer::browse_hit(s, &path, t.dir),
+                Err(error) => st::toast_error(s, error),
+            }
+        }
+        "browse-archive-explorer" => {
+            if let Some(arch) = st::sw(s).meta.archive_path.clone() {
+                super::explorer::open_archive(s, arch);
+            }
+        }
+        "open-archive" | "inspect-archive-storage" | "extract-here" | "extract-folder"
+        | "verify-archive" | "compress" | "convert" | "locks"
+            if st::sw(s).is_local() && !st::sw(s).meta.demo =>
+        {
+            let Some(results) = st::sw(s).results.as_ref() else { return };
+            match st::item_path(results, t, true) {
+                Ok(path) => {
+                    let pb = std::path::PathBuf::from(&path);
+                    match id {
+                        "open-archive" => super::explorer::open_archive(s, pb),
+                        "inspect-archive-storage" => {
+                            super::explorer::inspect_archive_in_storage(s, pb, None);
+                        }
+                        "extract-here" => super::explorer::start_extract(
+                            s,
+                            pb,
+                            crate::backend::archive::ExtractDestination::Here,
+                            Vec::new(),
+                            None,
+                            false,
+                        ),
+                        "extract-folder" => super::explorer::start_extract(
+                            s,
+                            pb,
+                            crate::backend::archive::ExtractDestination::Subfolder,
+                            Vec::new(),
+                            None,
+                            false,
+                        ),
+                        "verify-archive" => super::explorer::start_verify(s, pb, None),
+                        "compress" => {
+                            let dest = pb
+                                .parent()
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or_else(|| pb.clone());
+                            super::explorer::open_create_dialog(s, vec![pb], dest);
+                        }
+                        "convert" => super::explorer::open_convert_dialog(s, vec![pb]),
+                        "locks" => super::explorer::open_file_locks(s, pb),
+                        _ => {}
+                    }
+                }
                 Err(error) => st::toast_error(s, error),
             }
         }

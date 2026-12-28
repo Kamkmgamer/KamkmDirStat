@@ -134,6 +134,17 @@ pub struct ExplorerMacro {
     pub view: ExplorerView,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorerSession {
+    pub name: String,
+    pub tabs: Vec<String>,
+    #[serde(default)]
+    pub active: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpdatePolicy {
     Off,
@@ -182,6 +193,8 @@ pub fn refresh_ms(value: u64) -> u64 {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(default)]
+    pub storage_tools: StorageTools,
+    #[serde(default)]
     pub chart_smoothing: ChartSmoothing,
     #[serde(default)]
     pub restore_session: bool,
@@ -213,6 +226,10 @@ pub struct Settings {
     pub thumbnails: bool,
     #[serde(default)]
     pub explorer_macros: BTreeMap<u8, ExplorerMacro>,
+    #[serde(default)]
+    pub file_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub explorer_sessions: Vec<ExplorerSession>,
     #[serde(default)]
     pub mode: AppearanceMode,
     #[serde(default = "default_theme_id")]
@@ -345,6 +362,7 @@ impl Default for Settings {
             close_to_tray: true,
             keybindings: BTreeMap::new(),
             show_fps: false,
+            storage_tools: StorageTools::default(),
             keep_scan_history: false,
             remember_folder_views: false,
             folder_views: BTreeMap::new(),
@@ -355,6 +373,8 @@ impl Default for Settings {
             explorer_view: ExplorerView::default(),
             thumbnails: true,
             explorer_macros: BTreeMap::new(),
+            file_tags: BTreeMap::new(),
+            explorer_sessions: Vec::new(),
             mode: AppearanceMode::System,
             theme: default_theme_id(),
             custom_themes: Vec::new(),
@@ -759,6 +779,24 @@ mod tests {
         assert_eq!(s.history_metric, "cpu");
         assert_eq!(s.last_target, "local");
         assert!(s.window.is_none());
+        assert!(s.file_tags.is_empty());
+        assert!(s.explorer_sessions.is_empty());
+    }
+
+    #[test]
+    fn file_tags_and_explorer_sessions_round_trip() {
+        let mut s = Settings::default();
+        s.file_tags.insert("c:\\work\\notes.txt".into(), "blue".into());
+        s.explorer_sessions.push(ExplorerSession {
+            name: "Dev".into(),
+            tabs: vec!["C:\\Projects".into(), "C:\\Docs".into()],
+            active: 1,
+            split: Some("C:\\Exports".into()),
+        });
+        let raw = serde_json::to_vec(&s).unwrap();
+        let restored = parse_settings(&raw).unwrap();
+        assert_eq!(restored.file_tags.get("c:\\work\\notes.txt").map(String::as_str), Some("blue"));
+        assert_eq!(restored.explorer_sessions, s.explorer_sessions);
     }
 
     #[test]
@@ -766,6 +804,37 @@ mod tests {
         assert_eq!(parse_hex_color("#0F10a2"), Some((0x0f, 0x10, 0xa2)));
         for s in ["", "#fff", "0f1012", "#0f101", "#0f10123", "#0g1012", "#+f1012", "rgb(1,2,3)"] {
             assert_eq!(parse_hex_color(s), None, "parsed {s:?}");
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct StorageTools {
+    pub operation_log: bool,
+    pub recent_operations: Vec<String>,
+    pub exclusions: String,
+    pub queries: Vec<String>,
+    pub tag_colors: BTreeMap<String, String>,
+    pub limits: [u8; 3],
+    pub free_percent: u8,
+    pub schedule_days: u8,
+    pub roots: Vec<String>,
+    pub due: i64,
+}
+impl Default for StorageTools {
+    fn default() -> Self {
+        Self {
+            operation_log: false,
+            recent_operations: Vec::new(),
+            exclusions: String::new(),
+            queries: Vec::new(),
+            tag_colors: BTreeMap::new(),
+            limits: [90, 90, 95],
+            free_percent: 0,
+            schedule_days: 0,
+            roots: vec![],
+            due: 0,
         }
     }
 }

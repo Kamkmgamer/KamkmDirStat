@@ -34,6 +34,14 @@ pub fn on_key_capture(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if overlay_open(s) {
         return false;
     }
+    if s.active_tab == ViewTab::Storage && s.tools.open && s.machine_tab == super::state::MachineTab::Local {
+        if ev.key == rune::Key::Escape {
+            super::storage::tools::close(s);
+            tx.blur();
+            return true;
+        }
+        return false;
+    }
     let m = ev.mods;
     if ev.is_command('f') && !m.shift && !m.alt {
         if !st::find_available(s) {

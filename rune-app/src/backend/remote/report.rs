@@ -49,6 +49,14 @@ pub fn remote_report_command(root: &str, one_file_system: bool) -> String {
     )
 }
 
+fn null_as_empty_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub(crate) struct ReportMessage {
@@ -58,9 +66,11 @@ pub(crate) struct ReportMessage {
     pub view: View,
     pub search: QueryResult,
     pub progress: RemoteProgress,
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub errors: Vec<String>,
     #[serde(rename = "errorCount")]
     pub error_count: usize,
+    #[serde(default, deserialize_with = "null_as_empty_vec")]
     pub features: Vec<String>,
 }
 
@@ -70,31 +80,8 @@ pub(crate) fn read_report_message<R: Read>(src: &mut R) -> Result<(ReportMessage
     let data = read_frame(&mut counting, FrameEncoding::Gzip);
     let n = counting.count;
     let data = data?;
-    let mut value: serde_json::Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-    nulls_to_lists(&mut value);
-    let message: ReportMessage = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let message: ReportMessage = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
     Ok((message, n))
-}
-
-/// The list fields of the report messages. The native helper is written in Go, which sends
-/// an empty list as `null` (`"errors":null` when nothing failed); Go reads that back as an
-/// empty list, so this does too.
-const LIST_FIELDS: [&str; 9] = ["errors", "features", "trail", "entries", "c", "hits", "types", "match", "exts"];
-
-fn nulls_to_lists(v: &mut serde_json::Value) {
-    match v {
-        serde_json::Value::Object(map) => {
-            for (k, item) in map.iter_mut() {
-                if item.is_null() && LIST_FIELDS.contains(&k.as_str()) {
-                    *item = serde_json::Value::Array(Vec::new());
-                } else {
-                    nulls_to_lists(item);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(nulls_to_lists),
-        _ => {}
-    }
 }
 
 /// The connection to a running report program: its stdout, its stdin, and a function that
